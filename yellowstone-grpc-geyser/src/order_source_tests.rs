@@ -2103,6 +2103,86 @@ mod tracked_account_history_v1 {
         c.2.await.expect("client task");
     }
     #[tokio::test]
+    async fn p1_dead_before_rooted_emits_gap_instead_of_replace_seal() {
+        let b = SubscriberChannels::new(64, 64, 64);
+        b.observe_callback(99);
+        let mut c = spawn(b.clone());
+        let old = ready(&mut c, &paired(request(true))).await;
+        let slot100 = ingress_accounts(&b, 100);
+        publish(&b, 100, slot100, 1);
+        through_bank(&mut c).await;
+        let mut fork_account = fixtures::simple_message_account(
+            Pubkey::new_from_array([1; 32]),
+            Pubkey::default(),
+        );
+        {
+            let raw = Arc::make_mut(&mut fork_account);
+            raw.slot = 101;
+            raw.bank_id = Some(9001);
+            raw.account.write_version = 10;
+        }
+        b.observe_callback(101);
+        let mut guard = b.history.enter(
+            101,
+            Some(9001),
+            Some(fork_account.account.pubkey.to_bytes()),
+            false,
+            false,
+            true,
+        );
+        guard.attach(&fork_account);
+        drop(guard);
+        b.history.retain(&fork_account);
+        let mut replacement = request(true);
+        let order = replacement.order_writes.as_mut().expect("order");
+        order.request_version = Some(2);
+        order.previous_epoch = old.context.as_ref().map(|c| c.source_epoch.clone());
+        order.tracked_keys.push(vec![2; 32]);
+        order.request_sha256 = request_digest(order);
+        replacement
+            .accounts
+            .get_mut("accounts")
+            .expect("accounts")
+            .account
+            .push(Pubkey::new_from_array([2; 32]).to_string());
+        replacement = paired(replacement);
+        c.0.send(Some((None, filter(&replacement))))
+            .expect("replace");
+        assert!(matches!(
+            read(&mut c.1).await.message,
+            FilteredUpdateOneof::OwnerRejectExemption(_)
+        ));
+        // Dead hits ingress before the client loop consumes the broadcast Dead,
+        // then Rooted marks (101, 9001) abandoned before tick() runs.
+        drop(b.history.enter(101, None, None, true, false, false));
+        b.history.rooted(100, Some(99), 100);
+        b.history.rooted(102, Some(100), 102);
+        let first = tokio::time::timeout(Duration::from_secs(3), c.1.recv())
+            .await
+            .expect("tick must emit gap instead of hanging")
+            .expect("stream open")
+            .expect("first gap update");
+        let second = read(&mut c.1).await;
+        assert!(
+            matches!(
+                first.as_subscribe_update().update_oneof,
+                Some(UpdateOneof::OrderGap(ref g)) if g.slot == Some(101) && g.bank_id == Some(9001)
+            ),
+            "expected OrderGap for Dead bank (101, 9001), got {:?}",
+            first.as_subscribe_update().update_oneof
+        );
+        assert!(
+            matches!(
+                second.as_subscribe_update().update_oneof,
+                Some(UpdateOneof::TrackedHistoryGap(ref g)) if g.slot == Some(101) && g.bank_id == Some(9001)
+            ),
+            "expected TrackedHistoryGap for Dead bank (101, 9001), got {:?}",
+            second.as_subscribe_update().update_oneof
+        );
+        c.0.send(None).expect("disconnect");
+        c.2.await.expect("client task");
+    }
+    #[tokio::test]
     async fn history_and_order_only_share_original_watcher_limit() {
         let mut b = SubscriberChannels::new(64, 64, 64);
         b.observe_callback(99);

@@ -73,6 +73,7 @@ struct BankIngress {
     gate: AtomicUsize,
     count: AtomicU64,
     late: AtomicBool,
+    dead: AtomicBool,
     retired: AtomicBool,
     abandoned: AtomicBool,
     state: Mutex<BankState>,
@@ -333,6 +334,7 @@ impl HistoryRegistry {
                 for (bank, b) in &s.banks {
                     if bank.0 == slot {
                         b.late.store(true, Ordering::Release);
+                        b.dead.store(true, Ordering::Release);
                     }
                 }
             }
@@ -372,6 +374,7 @@ impl HistoryRegistry {
                         gate: AtomicUsize::new(if abandoned { CLOSED } else { 0 }),
                         count: AtomicU64::new(0),
                         late: AtomicBool::new(abandoned),
+                        dead: AtomicBool::new(false),
                         retired: AtomicBool::new(abandoned),
                         abandoned: AtomicBool::new(abandoned),
                         state: Mutex::new(BankState::default()),
@@ -711,6 +714,7 @@ impl HistoryRegistry {
                     for (bank, b) in &s.banks {
                         if bank.0 == slot.slot {
                             b.late.store(true, Ordering::Release);
+                            b.dead.store(true, Ordering::Release);
                         }
                     }
                 }
@@ -881,7 +885,7 @@ impl HistoryWatch {
         let w = s.watches.get(&self.id).context("history watcher missing")?;
         if let Some((bank, _)) = s.banks.iter().find(|(bank, b)| {
             b.late.load(Ordering::Acquire)
-                && !b.abandoned.load(Ordering::Acquire)
+                && (!b.abandoned.load(Ordering::Acquire) || b.dead.load(Ordering::Acquire))
                 && w.plan(bank.0).is_some()
         }) {
             return Err(HistoryFault {
@@ -2128,5 +2132,72 @@ mod tracked_account_history_v1 {
         assert!(!is_abandoned(&roots, (105, 105)));
         assert!(is_abandoned(&roots, (105, 999)));
         assert!(!is_abandoned(&roots, (106, 106)));
+    }
+    #[test]
+    fn p1_dead_via_enter_remains_visible_after_rooted_abandonment() {
+        use yellowstone_grpc_proto::prelude::OrderGapReason;
+        let (r, w, _) = setup();
+        let bank101 = slot_account(101, 1, 1);
+        enqueue(&r, &bank101, true);
+        drop(r.enter(101, None, None, true, false, false));
+        r.rooted(102, Some(100), 102);
+        let err = w
+            .check()
+            .expect_err("Dead via enter must remain visible after Rooted abandonment");
+        let fault = err
+            .downcast_ref::<HistoryFault>()
+            .expect("HistoryFault error");
+        assert_eq!(fault.reason, OrderGapReason::SourceAfterSeal);
+        assert_eq!(fault.bank, Some((101, 1)));
+        let ingress = r
+            .bank((101, 1))
+            .expect("registry lock")
+            .expect("bank (101, 1) present");
+        assert!(
+            ingress.abandoned.load(Ordering::Acquire),
+            "bank is still marked abandoned; check() fails it rather than pending()"
+        );
+        assert!(
+            w.pending(103).is_err(),
+            "pending() fails via check() instead of reporting Ok(true)"
+        );
+    }
+    #[test]
+    fn p1_dead_via_observe_source_remains_visible_after_rooted_abandonment() {
+        use yellowstone_grpc_proto::prelude::OrderGapReason;
+        let (r, w, _) = setup();
+        let bank101 = slot_account(101, 1, 1);
+        enqueue(&r, &bank101, true);
+        r.observe_source(&SourceMessage::Slot(Arc::new(
+            crate::plugin::message::MessageSlot {
+                slot: 101,
+                parent: Some(100),
+                status: SlotStatus::Dead,
+                dead_error: Some(String::from("dead fork")),
+                created_at: prost_types::Timestamp::default(),
+                bank_id: None,
+            },
+        )));
+        r.rooted(102, Some(100), 102);
+        let err = w
+            .check()
+            .expect_err("Dead via observe_source must remain visible after Rooted abandonment");
+        let fault = err
+            .downcast_ref::<HistoryFault>()
+            .expect("HistoryFault error");
+        assert_eq!(fault.reason, OrderGapReason::SourceAfterSeal);
+        assert_eq!(fault.bank, Some((101, 1)));
+        let ingress = r
+            .bank((101, 1))
+            .expect("registry lock")
+            .expect("bank (101, 1) present");
+        assert!(
+            ingress.abandoned.load(Ordering::Acquire),
+            "bank is still marked abandoned; check() fails it rather than pending()"
+        );
+        assert!(
+            w.pending(103).is_err(),
+            "pending() fails via check() instead of reporting Ok(true)"
+        );
     }
 }
