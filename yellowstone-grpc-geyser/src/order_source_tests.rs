@@ -1988,6 +1988,121 @@ mod tracked_account_history_v1 {
         c.2.await.expect("client task");
     }
     #[tokio::test]
+    async fn paired_replace_unblocks_after_abandoned_fork_is_rooted() {
+        let b = SubscriberChannels::new(64, 64, 64);
+        b.observe_callback(99);
+        let mut c = spawn(b.clone());
+        let old = ready(&mut c, &paired(request(true))).await;
+        let slot100 = ingress_accounts(&b, 100);
+        publish(&b, 100, slot100, 1);
+        let out100 = through_bank(&mut c).await;
+        assert!(
+            !out100.iter().any(|u| matches!(
+                u.as_subscribe_update().update_oneof,
+                Some(UpdateOneof::OrderGap(_) | UpdateOneof::TrackedHistoryGap(_))
+            )),
+            "no gap on canonical bank 100"
+        );
+        // Abandoned fork bank (101, 9001): reaches account ingress / processed only, never confirmed.
+        let mut fork_account = fixtures::simple_message_account(
+            Pubkey::new_from_array([1; 32]),
+            Pubkey::default(),
+        );
+        {
+            let raw = Arc::make_mut(&mut fork_account);
+            raw.slot = 101;
+            raw.bank_id = Some(9001);
+            raw.account.write_version = 10;
+        }
+        b.observe_callback(101);
+        let mut guard = b.history.enter(
+            101,
+            Some(9001),
+            Some(fork_account.account.pubkey.to_bytes()),
+            false,
+            false,
+            true,
+        );
+        guard.attach(&fork_account);
+        drop(guard);
+        b.history.retain(&fork_account);
+        let mut replacement = request(true);
+        let order = replacement.order_writes.as_mut().expect("order");
+        order.request_version = Some(2);
+        order.previous_epoch = old.context.as_ref().map(|c| c.source_epoch.clone());
+        order.tracked_keys.push(vec![2; 32]);
+        order.request_sha256 = request_digest(order);
+        replacement
+            .accounts
+            .get_mut("accounts")
+            .expect("accounts")
+            .account
+            .push(Pubkey::new_from_array([2; 32]).to_string());
+        replacement = paired(replacement);
+        c.0.send(Some((None, filter(&replacement))))
+            .expect("replace");
+        assert!(matches!(
+            read(&mut c.1).await.message,
+            FilteredUpdateOneof::OwnerRejectExemption(_)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), c.1.recv())
+                .await
+                .is_err(),
+            "replace must not ack or seal while fork bank 101 is unresolved"
+        );
+        let new_content = ingress_accounts(&b, 102);
+        publish(&b, 102, new_content, 1);
+        for _ in 0..5 {
+            assert!(
+                !matches!(read(&mut c.1).await.message, FilteredUpdateOneof::Order(_)),
+                "no B seal, ack, or gap before Rooted"
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), c.1.recv())
+                .await
+                .is_err(),
+            "still no ack or seal before Rooted"
+        );
+        b.history.rooted(100, Some(99), 100);
+        b.history.rooted(102, Some(100), 102);
+        let oe = tokio::time::timeout(Duration::from_secs(3), c.1.recv())
+            .await
+            .expect("replace must unblock after Rooted")
+            .expect("stream open")
+            .expect("order epoch seal");
+        let he = read(&mut c.1).await;
+        let oa = read(&mut c.1).await;
+        let ha = read(&mut c.1).await;
+        assert!(
+            matches!(oe.as_subscribe_update().update_oneof, Some(UpdateOneof::OrderEpochSeal(e)) if e.reason == Some(1)),
+            "expected OrderEpochSeal after Rooted"
+        );
+        assert!(
+            matches!(he.as_subscribe_update().update_oneof, Some(UpdateOneof::TrackedHistoryEpochSeal(e)) if e.reason == Some(1) && e.end_slot_exclusive == Some(102)),
+            "expected TrackedHistoryEpochSeal after Rooted"
+        );
+        assert!(
+            matches!(oa.as_subscribe_update().update_oneof, Some(UpdateOneof::OrderCoverageAck(a)) if a.active_from_slot == Some(102) && a.keys[0].active_from_slot == Some(100)),
+            "expected OrderCoverageAck after Rooted"
+        );
+        assert!(
+            matches!(ha.as_subscribe_update().update_oneof, Some(UpdateOneof::TrackedHistoryAck(a)) if a.switch_slot == Some(102)),
+            "expected TrackedHistoryAck after Rooted"
+        );
+        let out102 = through_bank(&mut c).await;
+        assert!(
+            !out102.iter().any(|u| matches!(
+                u.as_subscribe_update().update_oneof,
+                Some(UpdateOneof::OrderGap(_) | UpdateOneof::TrackedHistoryGap(_))
+            )),
+            "no gap after replace cutover"
+        );
+        c.0.send(None).expect("disconnect");
+        c.2.await.expect("client task");
+    }
+    #[tokio::test]
     async fn history_and_order_only_share_original_watcher_limit() {
         let mut b = SubscriberChannels::new(64, 64, 64);
         b.observe_callback(99);

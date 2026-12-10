@@ -612,6 +612,7 @@ impl HistoryRegistry {
             self.broken.store(true, Ordering::Release);
         }
     }
+    pub fn rooted(&self, _slot: u64, _parent: Option<u64>, _bank_id: u64) {}
     pub fn observe_source(&self, message: &SourceMessage) {
         if !self.enabled() {
             return;
@@ -1834,5 +1835,188 @@ mod tracked_account_history_v1 {
                 99
             )
             .is_err());
+    }
+    fn slot_account(slot: u64, bank_id: u64, wv: u64) -> Arc<MessageAccount> {
+        let mut a = account(wv);
+        let raw = Arc::make_mut(&mut a);
+        raw.slot = slot;
+        raw.bank_id = Some(bank_id);
+        a
+    }
+    #[test]
+    fn abandoned_skipped_slot_unblocks_pending_seal_and_gc() {
+        let (r, w, _) = setup();
+        drop(r.enter(100, Some(100), None, false, false, false));
+        r.fence((100, 100));
+        w.complete((100, 100)).expect("complete canonical 100");
+        let fork = slot_account(101, 9001, 1);
+        let weak = Arc::downgrade(&fork);
+        enqueue(&r, &fork, true);
+        drop(fork);
+        drop(r.enter(102, Some(102), None, false, false, false));
+        r.fence((102, 102));
+        w.complete((102, 102)).expect("complete canonical 102");
+        assert!(
+            w.pending(103).expect("pending before rooted"),
+            "skipped fork remains pending before Rooted"
+        );
+        r.rooted(100, Some(99), 100);
+        r.rooted(102, Some(100), 102);
+        assert!(
+            !w.pending(103).expect("pending after rooted"),
+            "skipped fork must not block pending after Rooted"
+        );
+        w.seal_through(103).expect("seal_through after rooted");
+        assert!(
+            weak.upgrade().is_none(),
+            "abandoned fork payload must be released"
+        );
+        r.gc(200);
+        w.check().expect("check ok after gc of retired abandoned bank");
+        drop(w);
+        assert_eq!(live_bytes(&r), 0, "all leases released after last watch drop");
+    }
+    #[test]
+    fn abandoned_sibling_fork_unblocks_while_canonical_stays_pending() {
+        let (r, w, _) = setup();
+        let sibling = slot_account(101, 1, 1);
+        let weak = Arc::downgrade(&sibling);
+        enqueue(&r, &sibling, true);
+        drop(sibling);
+        drop(r.enter(101, Some(2), None, false, false, false));
+        r.rooted(101, Some(100), 2);
+        assert!(
+            weak.upgrade().is_none(),
+            "abandoned sibling payload must be released"
+        );
+        assert!(
+            w.pending(102).expect("canonical bank still pending"),
+            "canonical bank (101, 2) must stay pending until complete"
+        );
+        r.fence((101, 2));
+        w.complete((101, 2)).expect("complete canonical (101, 2)");
+        assert!(
+            !w.pending(102).expect("pending after canonical completes"),
+            "abandoned sibling (101, 1) must not block pending"
+        );
+        w.seal_through(102)
+            .expect("seal_through succeeds with abandoned sibling");
+        w.check().expect("check ok with abandoned sibling");
+        drop(w);
+        assert_eq!(live_bytes(&r), 0);
+    }
+    #[test]
+    fn late_callback_for_already_abandoned_bank_is_ignored_without_payload_charge() {
+        let (r, w, _) = setup();
+        r.rooted(102, Some(100), 102);
+        let before = live_bytes(&r);
+        let mut first = slot_account(101, 7, 1);
+        Arc::make_mut(&mut first).account.data = bytes::Bytes::from(vec![5; 64 * 1024]);
+        let weak1 = Arc::downgrade(&first);
+        enqueue(&r, &first, true);
+        drop(first);
+        assert!(
+            !w.pending(103).expect("pending after late abandoned bank"),
+            "late abandoned bank must not become pending"
+        );
+        w.check()
+            .expect("check must stay ok after late abandoned bank");
+        assert!(
+            weak1.upgrade().is_none(),
+            "late abandoned bank payload must not be retained"
+        );
+        let after_first = live_bytes(&r);
+        assert_eq!(
+            after_first,
+            before + NODE_BYTES,
+            "late abandoned bank charges only index node, zero callback/payload bytes"
+        );
+        let mut second = slot_account(101, 7, 2);
+        Arc::make_mut(&mut second).account.data = bytes::Bytes::from(vec![6; 64 * 1024]);
+        let weak2 = Arc::downgrade(&second);
+        enqueue(&r, &second, true);
+        drop(second);
+        assert!(weak2.upgrade().is_none());
+        assert_eq!(
+            live_bytes(&r),
+            after_first,
+            "subsequent callbacks for abandoned bank must not grow budget"
+        );
+        w.check()
+            .expect("check stays ok after repeated late abandoned callbacks");
+        drop(w);
+        assert_eq!(live_bytes(&r), 0);
+    }
+    #[test]
+    fn undecided_interval_remains_pending_conservatively() {
+        let (r, w, _) = setup();
+        let bank103 = slot_account(103, 77, 1);
+        enqueue(&r, &bank103, true);
+        r.rooted(105, Some(104), 105);
+        assert!(
+            w.pending(104).expect("pending for undecided slot 103"),
+            "slot 103 outside observed (104, 105] must conservatively remain pending"
+        );
+        r.rooted(104, None, 104);
+        assert!(
+            w.pending(104).expect("pending after parent=None rooted"),
+            "rooted with parent=None must not record or abandon"
+        );
+        w.check().expect("check ok in undecided state");
+    }
+    #[test]
+    fn rooted_canonical_bank_remains_pending_until_complete() {
+        let (r, w, _) = setup();
+        drop(r.enter(100, Some(100), None, false, false, false));
+        r.rooted(100, Some(99), 100);
+        assert!(
+            w.pending(101).expect("canonical rooted bank still pending"),
+            "Rooted does not substitute for complete on canonical bank"
+        );
+        assert!(
+            w.seal_through(101).is_err(),
+            "seal_through must reject incomplete canonical bank"
+        );
+        r.fence((100, 100));
+        w.complete((100, 100)).expect("complete canonical");
+        assert!(
+            !w.pending(101).expect("canonical bank cleared after complete"),
+            "canonical bank clears after complete"
+        );
+        w.seal_through(101).expect("seal_through after complete");
+    }
+    #[test]
+    fn gc_prunes_roots_below_floor_and_refunds_leases() {
+        let (r, w, _) = setup();
+        let base = live_bytes(&r);
+        r.rooted(100, Some(99), 100);
+        r.rooted(101, Some(100), 101);
+        r.rooted(105, Some(101), 105);
+        assert_eq!(
+            live_bytes(&r),
+            base + 3 * NODE_BYTES,
+            "each recorded root charges NODE_BYTES"
+        );
+        r.gc(102);
+        assert_eq!(
+            live_bytes(&r),
+            base + NODE_BYTES,
+            "gc(102) must prune roots 100 and 101 and refund their leases"
+        );
+        let skipped = slot_account(103, 888, 1);
+        enqueue(&r, &skipped, true);
+        assert!(
+            !w.pending(106)
+                .expect("retained root 105 still abandons slot 103"),
+            "root 105 with parent 101 still covers skipped slot 103 after gc(102)"
+        );
+        r.gc(106);
+        assert_eq!(
+            live_bytes(&r),
+            base + NODE_BYTES,
+            "gc(106) prunes root 105 leaving only bank 103 tombstone lease"
+        );
+        drop(w);
+        assert_eq!(live_bytes(&r), 0);
     }
 }
