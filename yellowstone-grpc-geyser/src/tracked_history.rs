@@ -382,6 +382,10 @@ impl HistoryRegistry {
                     }),
                 );
             }
+            let b = Arc::clone(s.banks.get(&bank).context("history Bank missing")?);
+            if b.abandoned.load(Ordering::Acquire) {
+                return Ok(Ingress::default());
+            }
             let tracked = key.filter(|k| {
                 s.watches.values().any(|w| {
                     !w.failed
@@ -398,7 +402,6 @@ impl HistoryRegistry {
             } else {
                 None
             };
-            let b = Arc::clone(s.banks.get(&bank).context("history Bank missing")?);
             if after_epoch_seal {
                 b.late.store(true, Ordering::Release);
             }
@@ -2199,5 +2202,29 @@ mod tracked_account_history_v1 {
             w.pending(103).is_err(),
             "pending() fails via check() instead of reporting Ok(true)"
         );
+    }
+    #[test]
+    fn p2_abandoned_late_callback_does_not_reserve_callback_lease_under_tight_budget() {
+        let (r, w, _) = setup();
+        r.rooted(102, Some(100), 102);
+        let first = slot_account(101, 7, 1);
+        enqueue(&r, &first, true);
+        let remaining = RETAINED_BYTES - live_bytes(&r);
+        let filler = r
+            .reserve(remaining - (2 * NODE_BYTES - 1))
+            .expect("fill budget to leave 2*NODE_BYTES - 1 bytes");
+        let before = live_bytes(&r);
+        let second = slot_account(101, 7, 2);
+        enqueue(&r, &second, true);
+        w.check()
+            .expect("abandoned late callback must not fail check with ResourceLimit");
+        assert_eq!(
+            live_bytes(&r),
+            before,
+            "abandoned late callback must not change live_bytes"
+        );
+        drop(filler);
+        drop(w);
+        assert_eq!(live_bytes(&r), 0);
     }
 }
