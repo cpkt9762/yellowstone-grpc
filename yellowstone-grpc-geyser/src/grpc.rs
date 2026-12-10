@@ -2316,12 +2316,16 @@ impl GrpcService {
                                 HeldMessage::Pass => None,
                             }
                         };
+                        let rejected_weight = std::cell::Cell::new(0u32);
                         let try_send = |update: FilteredUpdate| match stream_tx.try_send(Ok(update)) {
                             Ok(()) => {
                                 metrics::incr_grpc_message_sent_counter(&session.subscriber_id);
                                 Ok(())
                             }
-                            Err(TrySendError::Full(_)) => Err(TrySendFailure::Full),
+                            Err(TrySendError::Full(item)) => {
+                                rejected_weight.set(stream_tx.admitted_weight_of(&item));
+                                Err(TrySendFailure::Full)
+                            }
                             Err(TrySendError::Closed(_)) => Err(TrySendFailure::Closed),
                         };
                         let sealed_content_sent = match sealed_block {
@@ -2347,7 +2351,28 @@ impl GrpcService {
                                 }
                             }
                             Err(TrySendFailure::Full) => {
-                                error!("client #{}: lagged to send an update", session.subscriber_id);
+                                let message_kind = match message {
+                                    Message::DeshredUpdateParent(_) => "deshred_update_parent",
+                                    Message::EntryUpdateParent(_) => "entry_update_parent",
+                                    Message::Slot(_) => "slot",
+                                    Message::Account(_) => "account",
+                                    Message::Transaction(_) => "transaction",
+                                    Message::DeshredTransaction(_) => "deshred_transaction",
+                                    Message::Entry(_) => "entry",
+                                    Message::BlockFooter(_) => "block_footer",
+                                    Message::BlockMeta(_) => "block_meta",
+                                    Message::Block(_) => "block",
+                                };
+                                error!(
+                                    "client #{}: lagged to send an update (queue_weight={}, capacity={}, rejected_weight={}, kind={}, slot={}, batch_len={})",
+                                    session.subscriber_id,
+                                    stream_tx.current_weight(),
+                                    stream_tx.capacity(),
+                                    rejected_weight.get(),
+                                    message_kind,
+                                    message.get_slot(),
+                                    messages.len(),
+                                );
                                 task_tracker.spawn(async move {
                                     let _ = stream_tx.send(Err(Status::internal("lagged to send an update"))).await;
                                 });

@@ -573,6 +573,16 @@ where
         self.try_send(item)
     }
 
+    /// Returns the total weight capacity of the channel.
+    pub fn capacity(&self) -> usize {
+        self.shared.capacity
+    }
+
+    /// Returns the weight `item` would be accounted for if admitted to the channel.
+    pub fn admitted_weight_of(&self, item: &T) -> u32 {
+        self.admitted_weight(item)
+    }
+
     /// Returns the weight currently held by the channel.
     ///
     /// This includes capacity partially reserved by senders waiting for room, so it can be
@@ -813,6 +823,15 @@ mod tests {
             "zero B queue admission/wait/cancel/dequeue must not clone credit ownership"
         );
     }
+    #[test]
+    fn capacity_and_admitted_weight_of_match_channel_accounting() {
+        let (sender, _receiver) = load_aware_channel(10, TestWeigher);
+        assert_eq!(sender.capacity(), 10);
+        assert_eq!(sender.admitted_weight_of(&TestItem(0)), 1);
+        assert_eq!(sender.admitted_weight_of(&TestItem(5)), 5);
+        assert_eq!(sender.admitted_weight_of(&TestItem(100)), 10);
+    }
+
     #[tokio::test]
     async fn test_basic_send_and_receive() {
         let (sender, mut receiver) = load_aware_channel(10, TestWeigher);
