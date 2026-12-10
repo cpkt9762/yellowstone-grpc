@@ -682,8 +682,14 @@ impl HistoryRegistry {
             return;
         }
         let result = (|| -> Result<()> {
+            let mut _scratch_lease = None;
             let mut abandoned = Vec::new();
             abandoned.try_reserve_exact(BANK_INDEX_LIMIT)?;
+            let scratch_bytes = abandoned
+                .capacity()
+                .checked_mul(std::mem::size_of::<Arc<BankIngress>>())
+                .context("history rooted scratch size overflow")?;
+            _scratch_lease = Some(self.reserve(scratch_bytes)?);
             self.rooted_mark(slot, parent, bank_id, &mut abandoned)?;
             for bank in abandoned {
                 self.release_bank(&bank)?;
@@ -2256,6 +2262,44 @@ mod tracked_account_history_v1 {
             weak.upgrade().is_none(),
             "abandoned bank payload released after release_bank"
         );
+        drop(w);
+        assert_eq!(live_bytes(&r), 0);
+    }
+    #[test]
+    fn p4_rooted_accounts_scratch_and_fails_closed_when_budget_exhausted() {
+        use yellowstone_grpc_proto::prelude::OrderGapReason;
+        let (r, w, _) = setup();
+        let before = live_bytes(&r);
+        r.rooted(102, Some(100), 102);
+        assert_eq!(
+            live_bytes(&r),
+            before + NODE_BYTES,
+            "rooted scratch must be refunded, leaving only the root entry lease"
+        );
+        w.check().expect("rooted with ample budget stays healthy");
+        let remaining = RETAINED_BYTES - live_bytes(&r);
+        let filler = r
+            .reserve(remaining - (CLEANUP_SCRATCH_BYTES - 1))
+            .expect("leave less than CLEANUP_SCRATCH_BYTES free");
+        let before_fail = live_bytes(&r);
+        r.rooted(105, Some(102), 105);
+        let err = w
+            .check()
+            .expect_err("rooted scratch exhaustion must fail closed");
+        let fault = err
+            .downcast_ref::<HistoryFault>()
+            .expect("HistoryFault on scratch exhaustion");
+        assert_eq!(fault.reason, OrderGapReason::ResourceLimit);
+        assert_eq!(
+            live_bytes(&r),
+            before_fail,
+            "failed scratch reserve must not charge a root entry"
+        );
+        assert!(
+            !r.state.lock().expect("state").roots.contains_key(&105),
+            "no root entry inserted when scratch reserve fails"
+        );
+        drop(filler);
         drop(w);
         assert_eq!(live_bytes(&r), 0);
     }
