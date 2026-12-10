@@ -444,6 +444,12 @@ impl GeyserPlugin for Plugin {
                 matches!(status, SlotStatus::Confirmed | SlotStatus::Rooted),
                 false,
             );
+            if matches!(status, SlotStatus::Rooted) {
+                inner
+                    .broadcast_channel
+                    .history
+                    .rooted(slot, parent, bank_id);
+            }
             if matches!(status, SlotStatus::Processed) {
                 let shm_guard = inner.shm_state.load();
                 if let Some(ref writer) = shm_guard.writer {

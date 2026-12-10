@@ -74,6 +74,7 @@ struct BankIngress {
     count: AtomicU64,
     late: AtomicBool,
     retired: AtomicBool,
+    abandoned: AtomicBool,
     state: Mutex<BankState>,
     _lease: Arc<RetentionLease>,
 }
@@ -110,6 +111,16 @@ impl BankIngress {
         Ok(false)
     }
 }
+type RootEntry = (u64, u64, Arc<RetentionLease>);
+
+fn is_abandoned(roots: &BTreeMap<u64, RootEntry>, bank: Bank) -> bool {
+    let (slot, bank_id) = bank;
+    let Some((&root_slot, &(root_bank_id, parent_slot, _))) = roots.range(slot..).next() else {
+        return false;
+    };
+    parent_slot < slot && !(root_slot == slot && root_bank_id == bank_id)
+}
+
 #[derive(Debug, Default)]
 struct State {
     next: u64,
@@ -118,6 +129,7 @@ struct State {
     watches: BTreeMap<u64, Watch>,
     banks: BTreeMap<Bank, Arc<BankIngress>>,
     authoritative: BTreeMap<u64, (u64, Arc<RetentionLease>)>,
+    roots: BTreeMap<u64, RootEntry>,
     floor: u64,
 }
 #[derive(Debug)]
@@ -353,13 +365,15 @@ impl HistoryRegistry {
             if !s.banks.contains_key(&bank) {
                 ensure!(s.banks.len() < 16384, "history Bank index limit");
                 let lease = self.reserve(NODE_BYTES)?;
+                let abandoned = is_abandoned(&s.roots, bank);
                 s.banks.insert(
                     bank,
                     Arc::new(BankIngress {
-                        gate: AtomicUsize::new(0),
+                        gate: AtomicUsize::new(if abandoned { CLOSED } else { 0 }),
                         count: AtomicU64::new(0),
-                        late: AtomicBool::new(false),
-                        retired: AtomicBool::new(false),
+                        late: AtomicBool::new(abandoned),
+                        retired: AtomicBool::new(abandoned),
+                        abandoned: AtomicBool::new(abandoned),
                         state: Mutex::new(BankState::default()),
                         _lease: lease,
                     }),
@@ -404,7 +418,7 @@ impl HistoryRegistry {
                 return Ok(Ingress::default());
             }
             drop(s);
-            let guard = Ingress {
+            let mut guard = Ingress {
                 registry: Some(Arc::clone(self)),
                 ingress: Some(Arc::clone(&b)),
                 ordinal,
@@ -417,6 +431,12 @@ impl HistoryRegistry {
                     .state
                     .lock()
                     .map_err(|_| anyhow::anyhow!("history Bank mutex poisoned"))?;
+                if b.abandoned.load(Ordering::Acquire) {
+                    drop(payload);
+                    guard.key = None;
+                    guard.lease = None;
+                    return Ok(guard);
+                }
                 ensure!(
                     !b.retired.load(Ordering::Acquire),
                     "history stopped during callback admission"
@@ -612,7 +632,55 @@ impl HistoryRegistry {
             self.broken.store(true, Ordering::Release);
         }
     }
-    pub fn rooted(&self, _slot: u64, _parent: Option<u64>, _bank_id: u64) {}
+    pub fn rooted(&self, slot: u64, parent: Option<u64>, bank_id: u64) {
+        if !self.enabled() {
+            return;
+        }
+        let Some(parent) = parent else {
+            return;
+        };
+        if parent >= slot {
+            return;
+        }
+        let result = (|| -> Result<()> {
+            let mut abandoned = Vec::new();
+            abandoned.try_reserve_exact(BANK_INDEX_LIMIT)?;
+            {
+                let mut s = self
+                    .state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
+                if slot < s.floor {
+                    return Ok(());
+                }
+                if let std::collections::btree_map::Entry::Vacant(entry) = s.roots.entry(slot) {
+                    let lease = self.reserve(NODE_BYTES)?;
+                    entry.insert((bank_id, parent, lease));
+                }
+                let range = (
+                    std::ops::Bound::Excluded((parent, u64::MAX)),
+                    std::ops::Bound::Included((slot, u64::MAX)),
+                );
+                for (&bank, ingress) in s.banks.range(range) {
+                    if is_abandoned(&s.roots, bank) {
+                        ingress.abandoned.store(true, Ordering::Release);
+                        ingress.late.store(true, Ordering::Release);
+                        if !ingress.retired.load(Ordering::Acquire) {
+                            abandoned.push(Arc::clone(ingress));
+                        }
+                    }
+                }
+            }
+            for bank in abandoned {
+                self.release_bank(&bank)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.broken.store(true, Ordering::Release);
+            log::warn!("tracked history rooted failed: {error}");
+        }
+    }
     pub fn observe_source(&self, message: &SourceMessage) {
         if !self.enabled() {
             return;
@@ -710,6 +778,13 @@ impl HistoryRegistry {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
                 s.floor = s.floor.max(floor);
+                while s
+                    .roots
+                    .first_key_value()
+                    .is_some_and(|(&slot, _)| slot < s.floor)
+                {
+                    s.roots.pop_first();
+                }
                 banks.extend(
                     s.banks
                         .iter()
@@ -747,8 +822,10 @@ impl Ingress {
         };
         match ingress.state.lock() {
             Ok(mut b) => {
-                b.awaiting
-                    .insert(Arc::as_ptr(account) as usize, (self.ordinal, key));
+                if !ingress.abandoned.load(Ordering::Acquire) {
+                    b.awaiting
+                        .insert(Arc::as_ptr(account) as usize, (self.ordinal, key));
+                }
                 self.attached = true;
             }
             Err(_) => registry.broken.store(true, Ordering::Release),
@@ -794,11 +871,11 @@ impl HistoryWatch {
             .lock()
             .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
         let w = s.watches.get(&self.id).context("history watcher missing")?;
-        if let Some((bank, _)) = s
-            .banks
-            .iter()
-            .find(|(bank, b)| b.late.load(Ordering::Acquire) && w.plan(bank.0).is_some())
-        {
+        if let Some((bank, _)) = s.banks.iter().find(|(bank, b)| {
+            b.late.load(Ordering::Acquire)
+                && !b.abandoned.load(Ordering::Acquire)
+                && w.plan(bank.0).is_some()
+        }) {
             return Err(HistoryFault {
                 reason: yellowstone_grpc_proto::prelude::OrderGapReason::SourceAfterSeal,
                 bank: Some(*bank),
@@ -907,9 +984,12 @@ impl HistoryWatch {
             .lock()
             .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
         let w = s.watches.get(&self.id).context("watcher missing")?;
-        Ok(s.banks
-            .keys()
-            .any(|bank| bank.0 < before && w.plan(bank.0).is_some() && !w.completed.contains(bank)))
+        Ok(s.banks.iter().any(|(bank, ingress)| {
+            bank.0 < before
+                && w.plan(bank.0).is_some()
+                && !w.completed.contains(bank)
+                && !ingress.abandoned.load(Ordering::Acquire)
+        }))
     }
     pub fn ready(&self, bank: Bank) -> Result<bool> {
         self.check()?;
@@ -973,9 +1053,12 @@ impl HistoryWatch {
             .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
         let w = s.watches.get(&self.id).context("watcher missing")?;
         ensure!(
-            !s.banks.keys().any(|bank| bank.0 < cutoff
-                && w.plan(bank.0).is_some()
-                && !w.completed.contains(bank)),
+            !s.banks.iter().any(|(bank, ingress)| {
+                bank.0 < cutoff
+                    && w.plan(bank.0).is_some()
+                    && !w.completed.contains(bank)
+                    && !ingress.abandoned.load(Ordering::Acquire)
+            }),
             "callback entered before epoch seal fence"
         );
         s.watches
@@ -1072,6 +1155,7 @@ impl Drop for HistoryWatch {
                 detached = Some((
                     std::mem::take(&mut s.banks),
                     std::mem::take(&mut s.authoritative),
+                    std::mem::take(&mut s.roots),
                 ));
                 self.registry
                     .cleanup_pending
@@ -2018,5 +2102,23 @@ mod tracked_account_history_v1 {
         );
         drop(w);
         assert_eq!(live_bytes(&r), 0);
+    }
+    #[test]
+    fn is_abandoned_pure_decision_boundaries() {
+        let r = HistoryRegistry::default();
+        let mut roots = BTreeMap::new();
+        assert!(!is_abandoned(&roots, (101, 1)));
+        roots.insert(102, (102, 100, r.reserve(NODE_BYTES).expect("root 102")));
+        roots.insert(105, (105, 104, r.reserve(NODE_BYTES).expect("root 105")));
+        assert!(!is_abandoned(&roots, (100, 100)));
+        assert!(!is_abandoned(&roots, (100, 999)));
+        assert!(is_abandoned(&roots, (101, 9001)));
+        assert!(!is_abandoned(&roots, (102, 102)));
+        assert!(is_abandoned(&roots, (102, 999)));
+        assert!(!is_abandoned(&roots, (103, 1)));
+        assert!(!is_abandoned(&roots, (104, 1)));
+        assert!(!is_abandoned(&roots, (105, 105)));
+        assert!(is_abandoned(&roots, (105, 999)));
+        assert!(!is_abandoned(&roots, (106, 106)));
     }
 }
