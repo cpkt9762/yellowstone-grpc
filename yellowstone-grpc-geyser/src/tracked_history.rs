@@ -632,6 +632,39 @@ impl HistoryRegistry {
             self.broken.store(true, Ordering::Release);
         }
     }
+    fn rooted_mark(
+        &self,
+        slot: u64,
+        parent: u64,
+        bank_id: u64,
+        out: &mut Vec<Arc<BankIngress>>,
+    ) -> Result<()> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
+        if slot < s.floor {
+            return Ok(());
+        }
+        if let std::collections::btree_map::Entry::Vacant(entry) = s.roots.entry(slot) {
+            let lease = self.reserve(NODE_BYTES)?;
+            entry.insert((bank_id, parent, lease));
+        }
+        let range = (
+            std::ops::Bound::Excluded((parent, u64::MAX)),
+            std::ops::Bound::Included((slot, u64::MAX)),
+        );
+        for (&bank, ingress) in s.banks.range(range) {
+            if is_abandoned(&s.roots, bank) {
+                ingress.abandoned.store(true, Ordering::Release);
+                ingress.late.store(true, Ordering::Release);
+                if !ingress.retired.load(Ordering::Acquire) {
+                    out.push(Arc::clone(ingress));
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn rooted(&self, slot: u64, parent: Option<u64>, bank_id: u64) {
         if !self.enabled() {
             return;
@@ -645,32 +678,7 @@ impl HistoryRegistry {
         let result = (|| -> Result<()> {
             let mut abandoned = Vec::new();
             abandoned.try_reserve_exact(BANK_INDEX_LIMIT)?;
-            {
-                let mut s = self
-                    .state
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
-                if slot < s.floor {
-                    return Ok(());
-                }
-                if let std::collections::btree_map::Entry::Vacant(entry) = s.roots.entry(slot) {
-                    let lease = self.reserve(NODE_BYTES)?;
-                    entry.insert((bank_id, parent, lease));
-                }
-                let range = (
-                    std::ops::Bound::Excluded((parent, u64::MAX)),
-                    std::ops::Bound::Included((slot, u64::MAX)),
-                );
-                for (&bank, ingress) in s.banks.range(range) {
-                    if is_abandoned(&s.roots, bank) {
-                        ingress.abandoned.store(true, Ordering::Release);
-                        ingress.late.store(true, Ordering::Release);
-                        if !ingress.retired.load(Ordering::Acquire) {
-                            abandoned.push(Arc::clone(ingress));
-                        }
-                    }
-                }
-            }
+            self.rooted_mark(slot, parent, bank_id, &mut abandoned)?;
             for bank in abandoned {
                 self.release_bank(&bank)?;
             }
