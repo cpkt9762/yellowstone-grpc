@@ -623,18 +623,21 @@ impl HistoryRegistry {
             self.broken.store(true, Ordering::Release);
         }
     }
+    fn authoritative_locked(&self, bank: Bank) -> Result<()> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
+        if s.watches.is_empty() {
+            return Ok(());
+        }
+        self.record_authoritative(&mut s, bank)
+    }
     pub fn authoritative(&self, bank: Bank) {
         if !self.enabled() {
             return;
         }
-        let result = (|| -> Result<()> {
-            let mut s = self
-                .state
-                .lock()
-                .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
-            self.record_authoritative(&mut s, bank)
-        })();
-        if result.is_err() {
+        if self.authoritative_locked(bank).is_err() {
             self.broken.store(true, Ordering::Release);
         }
     }
@@ -649,6 +652,9 @@ impl HistoryRegistry {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("history mutex poisoned"))?;
+        if s.watches.is_empty() {
+            return Ok(());
+        }
         if slot < s.floor {
             return Ok(());
         }
@@ -2302,5 +2308,37 @@ mod tracked_account_history_v1 {
         drop(filler);
         drop(w);
         assert_eq!(live_bytes(&r), 0);
+    }
+    #[test]
+    fn p5_rooted_mark_and_authoritative_skip_insert_after_last_watch_drops() {
+        let (r, w, p) = setup();
+        drop((w, p));
+        assert_eq!(live_bytes(&r), 0, "baseline clean after last watch drops");
+        let mut out = Vec::new();
+        out.try_reserve_exact(BANK_INDEX_LIMIT)
+            .expect("reserve scratch");
+        r.rooted_mark(102, 100, 102, &mut out)
+            .expect("rooted_mark succeeds with no active watches");
+        assert!(out.is_empty());
+        assert_eq!(
+            live_bytes(&r),
+            0,
+            "rooted_mark must not leak root lease after last watch drops"
+        );
+        assert!(
+            r.state.lock().expect("state").roots.is_empty(),
+            "roots map must remain empty after last watch drops"
+        );
+        r.authoritative_locked((102, 102))
+            .expect("authoritative_locked succeeds with no active watches");
+        assert_eq!(
+            live_bytes(&r),
+            0,
+            "authoritative must not leak lease after last watch drops"
+        );
+        assert!(
+            r.state.lock().expect("state").authoritative.is_empty(),
+            "authoritative map must remain empty after last watch drops"
+        );
     }
 }
