@@ -809,7 +809,9 @@ impl HistoryRegistry {
             }
             for bank in banks {
                 ensure!(
-                    bank.retired.load(Ordering::Acquire) || bank.ready()?,
+                    bank.retired.load(Ordering::Acquire)
+                        || bank.abandoned.load(Ordering::Acquire)
+                        || bank.ready()?,
                     "history GC of incomplete Bank"
                 );
             }
@@ -2224,6 +2226,36 @@ mod tracked_account_history_v1 {
             "abandoned late callback must not change live_bytes"
         );
         drop(filler);
+        drop(w);
+        assert_eq!(live_bytes(&r), 0);
+    }
+    #[test]
+    fn p3_gc_between_rooted_mark_and_release_accepts_abandoned_bank() {
+        let (r, w, _) = setup();
+        let fork = slot_account(101, 1, 1);
+        let weak = Arc::downgrade(&fork);
+        enqueue(&r, &fork, true);
+        drop(fork);
+        let mut out = Vec::new();
+        out.try_reserve_exact(BANK_INDEX_LIMIT)
+            .expect("reserve scratch");
+        r.rooted_mark(102, 100, 102, &mut out)
+            .expect("rooted_mark succeeds");
+        assert_eq!(out.len(), 1, "one abandoned bank queued for release");
+        assert!(
+            !out[0].retired.load(Ordering::Acquire),
+            "bank not yet retired before release loop"
+        );
+        r.gc(102);
+        w.check()
+            .expect("gc between rooted_mark and release_bank must not break registry");
+        for bank in out {
+            r.release_bank(&bank).expect("release abandoned bank");
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "abandoned bank payload released after release_bank"
+        );
         drop(w);
         assert_eq!(live_bytes(&r), 0);
     }
