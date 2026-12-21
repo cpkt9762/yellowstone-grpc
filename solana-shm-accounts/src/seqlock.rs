@@ -15,14 +15,26 @@ fn current_time_ns() -> u64 {
     }
 }
 
-pub fn seqlock_write_begin(header: &AccountSlotHeader) {
-    let version = header.seqlock_ver.load(Ordering::Relaxed);
-    header.seqlock_ver.store(version.wrapping_add(1), Ordering::Release);
+#[must_use]
+pub fn seqlock_write_begin(header: &AccountSlotHeader) -> u64 {
+    let cur = header.seqlock_ver.load(Ordering::Relaxed);
+    // Stale-odd recovery: if a prior writer crashed or panicked mid-write (or a mapping was
+    // reopened with an odd version), advance by +2 so the version remains odd throughout this
+    // write and strictly advances past any prior observation.
+    let begin_version = if cur & 1 == 1 {
+        cur.wrapping_add(2)
+    } else {
+        cur.wrapping_add(1)
+    };
+    header.seqlock_ver.store(begin_version, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Release);
+    begin_version
 }
 
-pub fn seqlock_write_end(header: &AccountSlotHeader) {
-    let version = header.seqlock_ver.load(Ordering::Relaxed);
-    header.seqlock_ver.store(version.wrapping_add(1), Ordering::Release);
+pub fn seqlock_write_end(header: &AccountSlotHeader, begin_version: u64) {
+    header
+        .seqlock_ver
+        .store(begin_version.wrapping_add(1), Ordering::Release);
 }
 
 pub fn seqlock_read_begin(
@@ -63,6 +75,8 @@ fn check_writer_health(shm_header: &ShmHeader) -> Result<(), ShmError> {
 
     let pid = shm_header.writer_pid.load(Ordering::Relaxed);
     if pid > 0 {
+        // SAFETY: `libc::kill(pid, 0)` performs an existence/permission check without sending a
+        // signal; `pid` is bounded to positive values.
         let result = unsafe { libc::kill(pid as i32, 0) };
         if result != 0 {
             return Err(ShmError::WriterDead(pid));
@@ -116,16 +130,31 @@ mod seqlock_tests {
         let header = make_test_slot_header();
         let shm_header = make_test_shm_header();
 
-        seqlock_write_begin(&header);
+        let begin_ver = seqlock_write_begin(&header);
+        assert_eq!(begin_ver, 1);
         assert_eq!(header.seqlock_ver.load(Ordering::Acquire), 1);
 
-        seqlock_write_end(&header);
+        seqlock_write_end(&header, begin_ver);
         assert_eq!(header.seqlock_ver.load(Ordering::Acquire), 2);
 
         let version = seqlock_read_begin(&header, &shm_header)
             .expect("single-thread read_begin should succeed");
         assert_eq!(version, 2);
         assert!(seqlock_read_validate(&header, version));
+    }
+
+    #[test]
+    fn seqlock_stale_odd_recovery_keeps_write_odd_and_end_even() {
+        let header = make_test_slot_header();
+        header.seqlock_ver.store(5, Ordering::Release);
+
+        let begin_ver = seqlock_write_begin(&header);
+        assert_eq!(begin_ver, 7);
+        assert_eq!(begin_ver & 1, 1);
+        assert_eq!(header.seqlock_ver.load(Ordering::Acquire), 7);
+
+        seqlock_write_end(&header, begin_ver);
+        assert_eq!(header.seqlock_ver.load(Ordering::Acquire), 8);
     }
 
     #[test]
@@ -148,10 +177,10 @@ mod seqlock_tests {
         let writer = thread::spawn(move || {
             for next in 1..=WRITER_ITERATIONS {
                 writer_shm_header.writer_heartbeat.store(current_time_ns(), Ordering::Relaxed);
-                seqlock_write_begin(&writer_header);
+                let begin_ver = seqlock_write_begin(&writer_header);
                 writer_payload.primary.store(next, Ordering::Relaxed);
                 writer_payload.mirror.store(next, Ordering::Relaxed);
-                seqlock_write_end(&writer_header);
+                seqlock_write_end(&writer_header, begin_ver);
             }
 
             writer_shm_header.writer_heartbeat.store(current_time_ns(), Ordering::Relaxed);
