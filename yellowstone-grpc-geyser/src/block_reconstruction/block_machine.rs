@@ -160,6 +160,13 @@ impl BankBuffer {
     fn add_event(&mut self, event: Message) {
         match &event {
             Message::Account(message_account) => {
+                if message_account.owner_reject_exempt {
+                    // Fork-local account stream only: retain every admitted write for
+                    // Confirmed/Finalized, without altering ordinary dedup, sysvar
+                    // readiness, block account count, or SubscribeUpdateBlock.accounts.
+                    self.original_messages.push(event);
+                    return;
+                }
                 let write_version = message_account.account.write_version;
                 self.account_write_version_map
                     .entry(message_account.account.pubkey)
@@ -253,7 +260,7 @@ impl BankBuffer {
                     created_bank_index = dedup_messages.len();
                     continue;
                 }
-                Message::Account(account) => {
+                Message::Account(account) if !account.owner_reject_exempt => {
                     let Some(write_version) =
                         self.account_write_version_map.get(&account.account.pubkey)
                     else {
@@ -286,6 +293,7 @@ impl BankBuffer {
         ));
 
         FrozenBank {
+            order_source_valid: std::sync::atomic::AtomicBool::new(true),
             bank_id: self.bank_id,
             slot: self.slot,
             original_messages: Arc::new(dedup_messages),
@@ -299,6 +307,7 @@ impl BankBuffer {
 }
 
 pub struct FrozenBank {
+    order_source_valid: std::sync::atomic::AtomicBool,
     bank_id: BankId,
     slot: Slot,
     // The bank's content in arrival order, without its `CreatedBank`.
@@ -313,6 +322,11 @@ pub struct FrozenBank {
 }
 
 impl FrozenBank {
+    pub fn order_source_valid(&self) -> bool {
+        self.order_source_valid
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn get_message_block(&self) -> Arc<MessageBlock> {
         Arc::clone(&self.pre_computed_message_block)
     }
@@ -472,6 +486,7 @@ impl<'storage> Iterator for ReplayIter<'storage> {
 /// let replayed_slots = storage.replay_from_slot(from_slot, min_commitment);
 /// ```
 pub struct BlockMachineStorage {
+    pub(crate) order_integrity: Option<Arc<crate::order_integrity::OrderIntegrity>>,
     // Bank instances still accumulating content, keyed by bank_id.
     banks: FoldHashMap<BankId, BankBuffer>,
     // Every bank_id ever seen for a slot, so the losers can be found once a winner is known.
@@ -546,6 +561,7 @@ impl BlockMachineStorage {
     #[allow(rustdoc::private_intra_doc_links)]
     pub fn new(replayed_capacity: usize) -> Self {
         Self {
+            order_integrity: None,
             banks: FoldHashMap::with_capacity(replayed_capacity),
             slot_to_banks: FoldHashMap::with_capacity(replayed_capacity),
             discarded_bank_ids: FoldHashMap::new(),
@@ -568,7 +584,22 @@ impl BlockMachineStorage {
     pub fn add(&mut self, message: Message) {
         self.observe_slot(message.get_slot());
         match message {
-            Message::Slot(message_slot) => self.handle_slot_status(&message_slot),
+            Message::Slot(message_slot) => {
+                if matches!(
+                    message_slot.status,
+                    SlotStatus::Confirmed | SlotStatus::Finalized
+                ) {
+                    if let (Some(integrity), Some(bank_id)) =
+                        (&self.order_integrity, message_slot.bank_id)
+                    {
+                        if integrity.has_watchers() {
+                            integrity.note_authoritative(message_slot.slot, bank_id);
+                            integrity.note_pending((message_slot.slot, bank_id));
+                        }
+                    }
+                }
+                self.handle_slot_status(&message_slot)
+            }
             Message::Account(_) | Message::Transaction(_) | Message::Entry(_) => {
                 self.handle_block_data(message);
             }
@@ -729,6 +760,15 @@ impl BlockMachineStorage {
             return;
         };
         if self.discarded_bank_ids.contains_key(&bank_id) {
+            if matches!(
+                message_slot.status,
+                SlotStatus::Confirmed | SlotStatus::Finalized
+            ) {
+                if let Some(integrity) = self.order_integrity.as_ref().filter(|i| i.has_watchers())
+                {
+                    integrity.note_conflict(message_slot.slot);
+                }
+            }
             log::warn!(
                 "commitment update for slot {} targets bank_id {bank_id}, which was already discarded as a loser -- dropping",
                 message_slot.slot
@@ -773,6 +813,11 @@ impl BlockMachineStorage {
                         existing_level,
                         Some(CommitmentLevel::Confirmed) | Some(CommitmentLevel::Finalized)
                     ) {
+                        if let Some(integrity) =
+                            self.order_integrity.as_ref().filter(|i| i.has_watchers())
+                        {
+                            integrity.note_conflict(slot);
+                        }
                         log::warn!(
                             "commitment update for slot {slot} targets bank_id {bank_id}, but bank_id {existing} was already {existing_level:?} for this slot -- dropping",
                         );
@@ -785,6 +830,9 @@ impl BlockMachineStorage {
                 }
             } else {
                 self.resolved_bank_per_slot.insert(slot, bank_id);
+            }
+            if let Some(integrity) = self.order_integrity.as_ref().filter(|i| i.has_watchers()) {
+                integrity.resolve_pending_slot(slot, bank_id);
             }
             self.discard_losing_banks(slot, bank_id);
         }
@@ -883,6 +931,13 @@ impl BlockMachineStorage {
         }
 
         self.try_infer_sole_candidate_winner(slot);
+        if level != CommitmentLevel::Processed {
+            if let Some(integrity) = self.order_integrity.as_ref().filter(|i| i.has_watchers()) {
+                if let Some(&bank_id) = self.resolved_bank_per_slot.get(&slot) {
+                    integrity.note_pending((slot, bank_id));
+                }
+            }
+        }
         if inherited && !already_at_level && self.resolved_bank_per_slot.contains_key(&slot) {
             metrics::missed_status_message_inc(commitment_slot_status(level));
         }
@@ -1000,6 +1055,9 @@ impl BlockMachineStorage {
     /// resolved winner and the slot already has a known commitment floor -- e.g. inherited
     /// from a descendant before this bank even sealed -- its delivery is emitted now too.
     fn on_bank_sealed(&mut self, slot: Slot, bank_id: BankId, frozen: Arc<FrozenBank>) {
+        if let Some(integrity) = self.order_integrity.as_ref().filter(|i| i.has_watchers()) {
+            integrity.register_bank((slot, bank_id));
+        }
         self.min_slot = Some(self.min_slot.map_or(slot, |m| m.min(slot)));
         self.add_replay_candidate(slot, frozen);
         self.try_infer_sole_candidate_winner(slot);
@@ -1079,6 +1137,12 @@ impl BlockMachineStorage {
             self.num_buffered_finalized_slot += 1;
         }
         for update in to_emit {
+            if update.commitment == CommitmentLevel::Confirmed {
+                if let Some(integrity) = self.order_integrity.as_ref().filter(|i| i.has_watchers())
+                {
+                    integrity.note_authoritative(update.slot, update.bank_id);
+                }
+            }
             self.ready_queue.push_back((update, Arc::clone(frozen)));
         }
         if newly_finalized {
@@ -1099,6 +1163,14 @@ impl BlockMachineStorage {
             // reconstruction, so it's ignored here rather than buffered.
             return;
         };
+        if let Some(integrity) = self.order_integrity.as_ref().filter(|i| i.has_watchers()) {
+            integrity.note_late((slot, bank_id));
+            if let Some(frozen) = self.replay_candidate(slot, bank_id) {
+                frozen
+                    .order_source_valid
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         if self.discarded_bank_ids.contains_key(&bank_id) {
             return;
         }
@@ -1122,6 +1194,14 @@ impl BlockMachineStorage {
     fn handle_block_meta(&mut self, block_meta: Arc<MessageBlockMeta>) {
         let bank_id = block_meta.bank_id;
         let slot = block_meta.slot;
+        if let Some(integrity) = self.order_integrity.as_ref().filter(|i| i.has_watchers()) {
+            integrity.note_late((slot, bank_id));
+            if let Some(frozen) = self.replay_candidate(slot, bank_id) {
+                frozen
+                    .order_source_valid
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         if self.discarded_bank_ids.contains_key(&bank_id) {
             return;
         }
@@ -1143,6 +1223,14 @@ impl BlockMachineStorage {
     fn handle_block_footer(&mut self, block_footer: Arc<MessageBlockFooter>) {
         let bank_id = block_footer.bank_id;
         let slot = block_footer.slot;
+        if let Some(integrity) = self.order_integrity.as_ref().filter(|i| i.has_watchers()) {
+            integrity.note_late((slot, bank_id));
+            if let Some(frozen) = self.replay_candidate(slot, bank_id) {
+                frozen
+                    .order_source_valid
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         if self.discarded_bank_ids.contains_key(&bank_id) {
             return;
         }
@@ -1312,6 +1400,7 @@ mod tests {
             },
             slot,
             is_startup: false,
+            owner_reject_exempt: false,
             created_at: ts(),
             bank_id: Some(bank_id),
         }))
@@ -1340,6 +1429,7 @@ mod tests {
             },
             slot,
             is_startup: true,
+            owner_reject_exempt: false,
             created_at: ts(),
             bank_id: None,
         }))
@@ -2438,6 +2528,131 @@ mod tests {
             drain_ready(&mut storage),
             vec![(10, CommitmentLevel::Processed, 2)],
             "bank 2 got its own Processed and must be delivered"
+        );
+    }
+
+    #[test]
+    fn owner_reject_stream_keeps_every_write_without_changing_blocks_or_normal_dedup() {
+        let mut storage = BlockMachineStorage::new(16);
+        let key = Pubkey::new_unique();
+        storage.add(make_account_msg(10, 1, key, 1));
+        for write_version in [2, 3] {
+            let mut message = make_account_msg(10, 1, key, write_version);
+            if let Message::Account(account) = &mut message {
+                Arc::make_mut(account).owner_reject_exempt = true;
+            }
+            storage.add(message);
+        }
+        drive_bank_to_processed(&mut storage, 10, 1, Some(9));
+        storage.add(make_commitment_msg(10, Some(9), SlotStatus::Finalized, 1));
+        let mut commitments = Vec::new();
+        while let Some((update, frozen)) = storage.pop_ready_block() {
+            commitments.push(update.commitment);
+            let messages = frozen.messages();
+            let versions = messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Account(account) if account.account.pubkey == key => {
+                        Some((account.account.write_version, account.owner_reject_exempt))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(versions, [(1, false), (2, true), (3, true)]);
+            let block = frozen.get_message_block();
+            assert!(!block
+                .accounts
+                .iter()
+                .any(|account| account.owner_reject_exempt));
+            assert_eq!(
+                block.updated_account_count as usize,
+                MUST_HAVE_SYSVAR_ACCOUNTS.len() + 1
+            );
+            assert_eq!(
+                block
+                    .accounts
+                    .iter()
+                    .find(|account| account.account.pubkey == key)
+                    .expect("ordinary write retained")
+                    .account
+                    .write_version,
+                1
+            );
+        }
+        assert_eq!(
+            commitments,
+            [
+                CommitmentLevel::Processed,
+                CommitmentLevel::Confirmed,
+                CommitmentLevel::Finalized
+            ]
+        );
+    }
+
+    #[test]
+    fn order_writes_v1_late_drop_and_replay_gc_keep_b_visible_without_changing_a() {
+        let integrity = Arc::new(crate::order_integrity::OrderIntegrity::new(
+            Default::default(),
+        ));
+        let watch = integrity.register().expect("B watcher before callbacks");
+        let mut storage = BlockMachineStorage::new(1);
+        storage.order_integrity = Some(Arc::clone(&integrity));
+        drive_bank_to_processed(&mut storage, 10, 7, Some(9));
+        watch
+            .bind((10, 7), &[4; 16])
+            .expect("source registered before any broadcast");
+        while storage.pop_ready_block().is_some() {}
+        storage.add(make_account_msg(10, 7, Pubkey::new_unique(), 2));
+        assert!(
+            storage.pop_ready_block().is_none(),
+            "old late account remains dropped from A"
+        );
+        assert_eq!(integrity.take_notifications(), vec![(10, 7)]);
+        assert!(!storage
+            .replay_candidate(10, 7)
+            .expect("frozen bank")
+            .order_source_valid());
+        storage.evict_slot(10);
+        assert!(storage.replay_candidate(10, 7).is_none());
+        // A new late kind after GC still references the already promised B epoch.
+        // A watch remains sticky after its first late event; no unbounded duplicate notices.
+        storage.add(make_block_meta_msg(10, 9, 7));
+        assert_eq!(
+            watch.epoch((10, 7)).expect("history survives GC"),
+            Some(vec![4; 16])
+        );
+        assert!(integrity.take_notifications().is_empty());
+        drop(watch);
+    }
+
+    #[test]
+    fn revision_r5_authoritative_identity_survives_reconstruction_gc() {
+        let integrity = Arc::new(crate::order_integrity::OrderIntegrity::new(
+            Default::default(),
+        ));
+        let watch = integrity.register().expect("watch");
+        let mut source = BlockMachineStorage::new(1);
+        source.order_integrity = Some(Arc::clone(&integrity));
+        drive_bank_to_processed(&mut source, 10, 7, Some(9));
+        source.add(make_commitment_msg(10, Some(9), SlotStatus::Confirmed, 7));
+        while source.pop_ready_block().is_some() {}
+        watch
+            .bind((10, 7), &[4; 16])
+            .expect("promise original Bank");
+        source.evict_slot(10);
+        assert!(!source.resolved_bank_per_slot.contains_key(&10));
+        // No stale loser entry is available to trigger the old discarded-bank branch.
+        source.add(make_commitment_msg(10, Some(9), SlotStatus::Confirmed, 8));
+        assert!(
+            source.pop_ready_block().is_none(),
+            "A still cannot publish content it never reconstructed"
+        );
+        assert!(
+            watch
+                .pending_lates()
+                .expect("sticky revocation")
+                .contains(&(10, 7)),
+            "forgetting the replay bank must not forget the identity previously promised to B"
         );
     }
 }

@@ -91,6 +91,8 @@ where
 
 #[derive(Debug, thiserror::Error)]
 pub enum FilterError {
+    #[error("owner_reject opt-in cannot be combined with from_slot: exemption history is not replayable")]
+    OwnerRejectReplay,
     #[error(transparent)]
     Name(#[from] FilterNameError),
     #[error(transparent)]
@@ -147,6 +149,9 @@ macro_rules! filtered_updates_once_ref {
 
 #[derive(Debug, Clone)]
 pub struct Filter {
+    pub(crate) order_admission: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub(crate) order_wire_error: Option<String>,
+    pub(crate) order_source: Option<Arc<SubscribeRequest>>,
     accounts: FilterAccounts,
     slots: FilterSlots,
     transactions: FilterTransactions,
@@ -163,6 +168,9 @@ pub struct Filter {
 impl Default for Filter {
     fn default() -> Self {
         Self {
+            order_admission: None,
+            order_wire_error: None,
+            order_source: None,
             accounts: FilterAccounts::default(),
             slots: FilterSlots::default(),
             transactions: FilterTransactions {
@@ -234,12 +242,37 @@ pub struct FilterStats {
 }
 
 impl Filter {
+    pub(crate) fn order_control(config: SubscribeRequest) -> Self {
+        Self {
+            order_source: Some(Arc::new(config)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn has_order_control(&self) -> bool {
+        self.order_source
+            .as_ref()
+            .is_some_and(|r| r.order_writes.is_some() || r.order_close.is_some())
+    }
+
     pub fn new(
         config: &SubscribeRequest,
         limits: &FilterLimits,
         names: &mut FilterNames,
     ) -> FilterResult<Self> {
+        if config.from_slot.is_some()
+            && config
+                .accounts
+                .values()
+                .any(|filter| filter.include_owner_rejected == Some(true))
+        {
+            return Err(FilterError::OwnerRejectReplay);
+        }
         Ok(Self {
+            order_admission: None,
+            order_wire_error: None,
+            order_source: (config.order_writes.is_some() || config.order_close.is_some())
+                .then(|| Arc::new(config.clone())),
             accounts: FilterAccounts::new(&config.accounts, &limits.accounts, names)?,
             slots: FilterSlots::new(&config.slots, &limits.slots, names)?,
             transactions: FilterTransactions::new(
@@ -463,7 +496,10 @@ impl Filter {
             (added_index_keys.len() <= MAX_INDEX_KEYS).then(|| index_keys.extend(added_index_keys))
         }
 
-        if !self.blocks.filters.is_empty() {
+        if !self.blocks.filters.is_empty()
+            || self.owner_reject_opt_in()
+            || self.has_order_control()
+        {
             return None;
         }
         let mut index_keys = Vec::new();
@@ -554,6 +590,21 @@ impl Filter {
         updates
     }
 
+    pub const fn owner_reject_opt_in(&self) -> bool {
+        self.accounts.owner_reject_opt_in
+    }
+
+    pub fn owner_reject_accounts(&self) -> std::collections::HashSet<Pubkey> {
+        self.accounts
+            .aggregates()
+            .iter()
+            .filter(|aggregate| aggregate.include_owner_rejected)
+            .filter_map(|aggregate| aggregate.accounts.as_ref())
+            .flatten()
+            .copied()
+            .collect()
+    }
+
     pub fn get_pong_msg(&self) -> Option<FilteredUpdate> {
         self.ping
             .map(|id| FilteredUpdate::new_empty(FilteredUpdateOneof::pong(id)))
@@ -567,6 +618,7 @@ impl Filter {
 struct FilterAccountAggregate {
     pub filter_name: FilterName,
     pub txn_signature: Option<bool>,
+    pub include_owner_rejected: bool,
     pub accounts: Option<FoldHashSet<Pubkey>>,
     pub accounts_cuckoo: Option<Arc<CuckooFilter<[u8; 32]>>>,
     pub owners: Option<FoldHashSet<Pubkey>>,
@@ -578,6 +630,7 @@ impl FilterAccountAggregate {
         Self {
             filter_name,
             txn_signature: None,
+            include_owner_rejected: false,
             accounts: None,
             accounts_cuckoo: None,
             owners: None,
@@ -1340,6 +1393,7 @@ impl FilterAccountsStrategy {
 #[derive(Debug, Default, Clone)]
 struct FilterAccounts {
     strategy: FilterAccountsStrategy,
+    owner_reject_opt_in: bool,
 }
 
 impl FilterAccounts {
@@ -1363,6 +1417,7 @@ impl FilterAccounts {
 
             let filter_name = names.get(name)?;
             let mut filter_aggregate = FilterAccountAggregate::new(filter_name);
+            filter_aggregate.include_owner_rejected = filter.include_owner_rejected == Some(true);
 
             if filter.nonempty_txn_signature.is_some() {
                 filter_aggregate.txn_signature = filter.nonempty_txn_signature;
@@ -1398,8 +1453,26 @@ impl FilterAccounts {
             aggregates.push(filter_aggregate);
         }
 
+        let requested = aggregates
+            .iter()
+            .filter(|aggregate| aggregate.include_owner_rejected)
+            .filter_map(|aggregate| aggregate.accounts.as_ref())
+            .flatten()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        if requested > limits.owner_reject_exempt_max {
+            return Err(FilterLimitsCheckError::OwnerRejectExemptMax {
+                max: limits.owner_reject_exempt_max,
+                requested,
+            }
+            .into());
+        }
         Ok(Self {
             strategy: FilterAccountsStrategy::build(aggregates),
+            owner_reject_opt_in: configs
+                .values()
+                .any(|filter| filter.include_owner_rejected == Some(true)),
         })
     }
 
@@ -1412,7 +1485,24 @@ impl FilterAccounts {
         message: &Arc<MessageAccount>,
         accounts_data_slice: &FilterAccountsDataSlice,
     ) -> FilteredUpdates {
-        let filters = self.strategy.get_filters(&message.account);
+        let filters = if message.owner_reject_exempt {
+            // Never grant exemptions through owner, cuckoo, or state-only matches.
+            // The explicit account check is an additional AND; all original
+            // conditions (including owner, memcmp and lamports) still apply.
+            self.aggregates()
+                .iter()
+                .filter(|aggregate| {
+                    aggregate.include_owner_rejected
+                        && aggregate
+                            .accounts
+                            .as_ref()
+                            .is_some_and(|accounts| accounts.contains(&message.account.pubkey))
+                })
+                .filter_map(|aggregate| aggregate.match_filter(&message.account, Some(true), None))
+                .collect()
+        } else {
+            self.strategy.get_filters(&message.account)
+        };
 
         filtered_updates_once_owned!(
             filters,
@@ -2372,7 +2462,9 @@ impl FilterBlocks {
                     .accounts
                     .iter()
                     .filter_map(|account| {
-                        if inner.matches_account(&account.account.pubkey) {
+                        if !account.owner_reject_exempt
+                            && inner.matches_account(&account.account.pubkey)
+                        {
                             accounts_data_len += account.account.data.len();
                             Some(Arc::clone(account))
                         } else {
@@ -2788,6 +2880,7 @@ mod tests {
             .collect();
         Arc::new(MessageTransaction {
             transaction: MessageTransactionInfo {
+                order_permissions: Default::default(),
                 signature: *sig,
                 is_vote: true,
                 transaction: convert_to::create_transaction(&versioned_transaction),
@@ -2812,6 +2905,7 @@ mod tests {
         };
 
         Arc::new(MessageAccount {
+            owner_reject_exempt: false,
             account: MessageAccountInfo {
                 pubkey,
                 lamports: 1000,
@@ -2834,6 +2928,8 @@ mod tests {
     fn test_filters_all_empty() {
         // ensure Filter can be created with empty values
         let config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -2859,6 +2955,7 @@ mod tests {
         accounts.insert(
             "solend".to_owned(),
             SubscribeRequestFilterAccounts {
+                include_owner_rejected: None,
                 nonempty_txn_signature: None,
                 account: vec![],
                 owner: vec![],
@@ -2868,6 +2965,8 @@ mod tests {
         );
 
         let config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts,
             slots: HashMap::new(),
@@ -2908,6 +3007,8 @@ mod tests {
         );
 
         let config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -2947,6 +3048,8 @@ mod tests {
         );
 
         let config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -2992,6 +3095,8 @@ mod tests {
         );
 
         let mut config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -3061,6 +3166,8 @@ mod tests {
         );
 
         let mut config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -3130,6 +3237,8 @@ mod tests {
         );
 
         let config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -3185,6 +3294,8 @@ mod tests {
         );
 
         let mut config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -3796,6 +3907,8 @@ mod tests {
         );
 
         let config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -4069,6 +4182,7 @@ mod account_filter_regression_tests {
 
     fn sorted_matches(filter: &Filter, account: MessageAccountInfo) -> Vec<String> {
         let message = Arc::new(MessageAccount {
+            owner_reject_exempt: false,
             account,
             slot: 42,
             is_startup: false,
@@ -4198,6 +4312,7 @@ mod account_filter_regression_tests {
             (
                 "combined".to_owned(),
                 SubscribeRequestFilterAccounts {
+                    include_owner_rejected: None,
                     nonempty_txn_signature: Some(true),
                     account: vec![account.to_string()],
                     owner: vec![owner.to_string()],
@@ -4909,6 +5024,7 @@ mod parity_oracle {
             accounts.insert(
                 format!("filter-{i}"),
                 SubscribeRequestFilterAccounts {
+                    include_owner_rejected: None,
                     account,
                     owner,
                     filters: gen_state_filters(rng, fixtures::TOKEN_ACCOUNT_LEN),
@@ -5694,6 +5810,7 @@ mod cuckoo_tests {
         accounts.insert(
             "test".to_string(),
             SubscribeRequestFilterAccounts {
+                include_owner_rejected: None,
                 account: vec![],
                 owner: vec![],
                 filters: vec![],
@@ -5703,6 +5820,8 @@ mod cuckoo_tests {
         );
 
         let config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts,
             slots: HashMap::new(),
@@ -5755,6 +5874,7 @@ mod cuckoo_tests {
         accounts.insert(
             "test".to_string(),
             SubscribeRequestFilterAccounts {
+                include_owner_rejected: None,
                 account: vec![],
                 owner: vec![],
                 filters: vec![],
@@ -5764,6 +5884,8 @@ mod cuckoo_tests {
         );
 
         let config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts,
             slots: HashMap::new(),
@@ -5801,6 +5923,7 @@ mod cuckoo_tests {
         accounts.insert(
             "test".to_string(),
             SubscribeRequestFilterAccounts {
+                include_owner_rejected: None,
                 account: vec![pk_in_list.to_string()],
                 owner: vec![],
                 filters: vec![],
@@ -5817,6 +5940,8 @@ mod cuckoo_tests {
         );
 
         let config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts,
             slots: HashMap::new(),
@@ -5865,6 +5990,7 @@ mod cuckoo_tests {
         accounts.insert(
             "test".to_string(),
             SubscribeRequestFilterAccounts {
+                include_owner_rejected: None,
                 account: vec![],
                 owner: vec![owner.to_string()],
                 filters: vec![],
@@ -5874,6 +6000,8 @@ mod cuckoo_tests {
         );
 
         let config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
             block_footer: Default::default(),
             accounts,
             slots: HashMap::new(),
@@ -6047,6 +6175,7 @@ mod cuckoo_tests {
                 .collect();
             Arc::new(MessageTransaction {
                 transaction: MessageTransactionInfo {
+                    order_permissions: Default::default(),
                     signature: sig,
                     is_vote: false,
                     transaction: convert_to::create_transaction(&versioned),
@@ -6067,6 +6196,8 @@ mod cuckoo_tests {
             tx_filters: HashMap<String, SubscribeRequestFilterTransactions>,
         ) -> Filter {
             let config = SubscribeRequest {
+                order_writes: None,
+                order_close: None,
                 block_footer: Default::default(),
                 accounts: HashMap::new(),
                 slots: HashMap::new(),
@@ -6608,6 +6739,8 @@ mod cuckoo_tests {
             );
 
             let config = SubscribeRequest {
+                order_writes: None,
+                order_close: None,
                 block_footer: Default::default(),
                 accounts: HashMap::new(),
                 slots: HashMap::new(),
@@ -6655,6 +6788,8 @@ mod cuckoo_tests {
             );
 
             let config = SubscribeRequest {
+                order_writes: None,
+                order_close: None,
                 block_footer: Default::default(),
                 accounts: HashMap::new(),
                 slots: HashMap::new(),
@@ -6698,6 +6833,8 @@ mod cuckoo_tests {
             );
 
             let config = SubscribeRequest {
+                order_writes: None,
+                order_close: None,
                 block_footer: Default::default(),
                 accounts: HashMap::new(),
                 slots: HashMap::new(),
@@ -6901,5 +7038,202 @@ mod cuckoo_tests {
             );
             assert!(tx.transaction.token_owners_changed.get().is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_reject_tests {
+    use {
+        super::*,
+        crate::plugin::filter::fixtures,
+        yellowstone_grpc_proto::prelude::{
+            subscribe_request_filter_accounts_filter,
+            subscribe_request_filter_accounts_filter_memcmp,
+            SubscribeRequestFilterAccountsFilterMemcmp,
+        },
+    };
+
+    fn request(key: Pubkey, opt_in: Option<bool>) -> SubscribeRequest {
+        SubscribeRequest {
+            order_writes: None,
+            order_close: None,
+            accounts: HashMap::from([(
+                "explicit".to_owned(),
+                SubscribeRequestFilterAccounts {
+                    account: vec![key.to_string()],
+                    include_owner_rejected: opt_in,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn owner_reject_delivery_requires_opt_in_explicit_key_and_all_conditions() {
+        let key = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let mut message = fixtures::simple_message_account(key, owner);
+        Arc::make_mut(&mut message).owner_reject_exempt = true;
+        let message = Message::Account(message);
+        for opt_in in [None, Some(false), Some(true)] {
+            let mut config = request(key, opt_in);
+            config.accounts.insert(
+                "owner-only".to_owned(),
+                SubscribeRequestFilterAccounts {
+                    owner: vec![owner.to_string()],
+                    include_owner_rejected: Some(true),
+                    ..Default::default()
+                },
+            );
+            config.accounts.insert(
+                "state-only".to_owned(),
+                SubscribeRequestFilterAccounts {
+                    filters: vec![SubscribeRequestFilterAccountsFilter {
+                        filter: Some(subscribe_request_filter_accounts_filter::Filter::Datasize(
+                            0,
+                        )),
+                    }],
+                    include_owner_rejected: Some(true),
+                    ..Default::default()
+                },
+            );
+            let mut cuckoo =
+                yellowstone_grpc_proto::cuckoo::CompressedAccountFilterSet::with_capacity(1)
+                    .expect("cuckoo test capacity");
+            cuckoo.insert(key).expect("insert matching key");
+            let mut cuckoo_only = cuckoo.to_account_filter();
+            cuckoo_only.include_owner_rejected = Some(true);
+            config
+                .accounts
+                .insert("cuckoo-only".to_owned(), cuckoo_only);
+            let filter = Filter::new(
+                &config,
+                &FilterLimits::default(),
+                &mut fixtures::filter_names(),
+            )
+            .expect("valid explicit and owner filters");
+            let updates = filter.get_updates(&message, None);
+            if opt_in == Some(true) {
+                assert_eq!(updates.len(), 1);
+                assert_eq!(updates[0].as_subscribe_update().filters, ["explicit"]);
+            } else {
+                assert!(updates.is_empty());
+            }
+        }
+        let mut config = request(key, Some(true));
+        config
+            .accounts
+            .get_mut("explicit")
+            .expect("explicit filter")
+            .filters
+            .push(SubscribeRequestFilterAccountsFilter {
+                filter: Some(subscribe_request_filter_accounts_filter::Filter::Memcmp(
+                    SubscribeRequestFilterAccountsFilterMemcmp {
+                        offset: 0,
+                        data: Some(
+                            subscribe_request_filter_accounts_filter_memcmp::Data::Bytes(vec![1]),
+                        ),
+                    },
+                )),
+            });
+        let filter = Filter::new(
+            &config,
+            &FilterLimits::default(),
+            &mut fixtures::filter_names(),
+        )
+        .expect("valid memcmp filter");
+        assert!(filter.get_updates(&message, None).is_empty());
+        let filter = Filter::new(
+            &request(Pubkey::new_unique(), Some(true)),
+            &FilterLimits::default(),
+            &mut fixtures::filter_names(),
+        )
+        .expect("valid different explicit address");
+        assert!(filter.get_updates(&message, None).is_empty());
+    }
+
+    #[test]
+    fn owner_reject_unique_limit_and_replay_validation() {
+        let key = Pubkey::new_unique();
+        let mut config = request(key, Some(true));
+        let mut limits = FilterLimits::default();
+        limits.accounts.owner_reject_exempt_max = 1;
+        config
+            .accounts
+            .insert("duplicate".to_owned(), config.accounts["explicit"].clone());
+        let filter = Filter::new(&config, &limits, &mut fixtures::filter_names())
+            .expect("deduplicate keys across names");
+        assert_eq!(filter.owner_reject_accounts().len(), 1);
+        config
+            .accounts
+            .get_mut("duplicate")
+            .expect("duplicate filter")
+            .account = vec![Pubkey::new_unique().to_string()];
+        let error = Filter::new(&config, &limits, &mut fixtures::filter_names())
+            .expect_err("reject two unique exemptions");
+        assert!(error.to_string().contains("limit 1"));
+        assert!(error.to_string().contains("requested 2"));
+        config.from_slot = Some(1);
+        assert!(matches!(
+            Filter::new(&config, &limits, &mut fixtures::filter_names()),
+            Err(FilterError::OwnerRejectReplay)
+        ));
+        for filter in config.accounts.values_mut() {
+            filter.include_owner_rejected = None;
+        }
+        Filter::new(&config, &limits, &mut fixtures::filter_names())
+            .expect("upstream replay unaffected");
+        let omitted: FilterLimitsAccounts = serde_json::from_str("{}").expect("old config loads");
+        assert_eq!(omitted.owner_reject_exempt_max, 1000);
+        let explicit: FilterLimitsAccounts =
+            serde_json::from_str("{\"owner_reject_exempt_max\":17}").expect("new limit loads");
+        assert_eq!(explicit.owner_reject_exempt_max, 17);
+    }
+
+    #[test]
+    fn owner_reject_block_accounts_exclude_flagged_writes() {
+        let normal = fixtures::simple_message_account(Pubkey::new_unique(), Pubkey::new_unique());
+        let mut exempt =
+            fixtures::simple_message_account(Pubkey::new_unique(), Pubkey::new_unique());
+        Arc::make_mut(&mut exempt).owner_reject_exempt = true;
+        let config = SubscribeRequest {
+            order_writes: None,
+            order_close: None,
+            blocks: HashMap::from([(
+                "block".to_owned(),
+                SubscribeRequestFilterBlocks {
+                    include_accounts: Some(true),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let filter = Filter::new(
+            &config,
+            &FilterLimits::default(),
+            &mut fixtures::filter_names(),
+        )
+        .expect("block filter");
+        let updates = filter.get_updates(
+            &Message::Block(fixtures::message_block(
+                100,
+                vec![],
+                vec![Arc::clone(&normal), exempt],
+                vec![],
+            )),
+            None,
+        );
+        let update = updates[0].as_subscribe_update();
+        let Some(yellowstone_grpc_proto::prelude::subscribe_update::UpdateOneof::Block(block)) =
+            update.update_oneof
+        else {
+            panic!("expected block");
+        };
+        assert_eq!(block.accounts.len(), 1);
+        assert_eq!(
+            block.accounts[0].pubkey.as_slice(),
+            normal.account.pubkey.as_ref()
+        );
     }
 }

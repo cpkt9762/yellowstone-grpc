@@ -178,7 +178,7 @@ pub enum IndexKey {
 }
 
 /// A client's receiver on one commitment level's broadcast channel.
-type BroadcastReceiver = broadcast::Receiver<BroadcastedMessage>;
+type BroadcastReceiver = broadcast::Receiver<crate::order_stream::BroadcastEnvelope>;
 
 /// A client's change to its indexed subscriber, sent to the owner of its level and taken in by
 /// [`OwnerIndexes::take_index_change`] between two of the owner's sends.
@@ -867,10 +867,23 @@ impl OwnerIndexes {
     ///
     /// * `commitment_level` - The commitment level `message_batch` goes out at.
     /// * `message_batch` - The batch to send.
+    pub fn passthrough_channels(&self) -> &SubscriberChannels {
+        &self.passthrough_subscriber_channels
+    }
+
     pub fn send_batch(
         &mut self,
         commitment_level: CommitmentLevel,
         message_batch: BroadcastedMessage,
+    ) {
+        self.send_group(commitment_level, message_batch, None);
+    }
+
+    pub fn send_group(
+        &mut self,
+        commitment_level: CommitmentLevel,
+        message_batch: BroadcastedMessage,
+        group: Option<crate::order_stream::GroupBoundary>,
     ) {
         let had_index_work = self.has_index_work();
         let level_number = commitment_level as usize;
@@ -879,7 +892,7 @@ impl OwnerIndexes {
         let message_count = message_batch.len() as u64;
         let reached_receiver_count = self
             .passthrough_subscriber_channels
-            .send(commitment_level, message_batch);
+            .send_group(commitment_level, message_batch, group);
         if reached_receiver_count > 0 {
             self.passthrough_hit_counters[level_number].inc_by(message_count);
         }
@@ -1275,9 +1288,10 @@ fn drain_into_subscriber(
     };
     loop {
         match broadcast_rx.try_recv() {
-            Ok(message_batch) => message_batch.iter().try_for_each(|delivered_message| {
-                new_subscriber.queue_updates(delivered_message)
-            })?,
+            Ok(message_batch) => message_batch
+                .messages
+                .iter()
+                .try_for_each(|delivered_message| new_subscriber.queue_updates(delivered_message))?,
             Err(TryRecvError::Empty | TryRecvError::Closed) => return Ok(()),
             Err(TryRecvError::Lagged(_)) => return Err(DeliveryFailure::Lagged),
         }

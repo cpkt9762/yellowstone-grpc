@@ -53,6 +53,7 @@
 use {
     crate::{
         grpc::{BroadcastedMessage, Replay, ReplayResponseMessageType},
+        order_stream::BroadcastEnvelope,
         plugin::message::{CommitmentLevel, Message, SlotStatus},
         reverse_index::{BankKeyIndex, HashedIndexKeys, IndexKey},
     },
@@ -181,7 +182,7 @@ impl BankSpan {
 /// let rx = phase.into_receiver();
 /// ```
 pub struct ReplayPhase {
-    rx: broadcast::Receiver<BroadcastedMessage>,
+    rx: broadcast::Receiver<BroadcastEnvelope>,
     commitment: CommitmentLevel,
     replay: ReplayMessages,
     sent: ReplaySent,
@@ -402,7 +403,7 @@ impl ReplayPhase {
     ///
     /// The [`RecvError`] `rx` returned while its queue was being taken.
     pub fn new(
-        mut rx: broadcast::Receiver<BroadcastedMessage>,
+        mut rx: broadcast::Receiver<BroadcastEnvelope>,
         commitment: CommitmentLevel,
         replay: Replay,
         index_keys: Option<&[IndexKey]>,
@@ -486,7 +487,7 @@ impl ReplayPhase {
     ///
     /// If [`ReplayPhase::next`] has not returned [`None`] yet: the live stream would start
     /// before the replay and its backlog were sent.
-    pub fn into_receiver(self) -> broadcast::Receiver<BroadcastedMessage> {
+    pub fn into_receiver(self) -> broadcast::Receiver<BroadcastEnvelope> {
         assert!(
             self.done,
             "the live stream starts only after ReplayPhase::next returned None"
@@ -545,12 +546,12 @@ impl ReplayPhase {
 
 /// Moves every batch queued on `rx` to `queued`.
 fn take_queued(
-    rx: &mut broadcast::Receiver<BroadcastedMessage>,
+    rx: &mut broadcast::Receiver<BroadcastEnvelope>,
     queued: &mut VecDeque<BroadcastedMessage>,
 ) -> Result<(), RecvError> {
     loop {
         match rx.try_recv() {
-            Ok(batch) => queued.push_back(batch),
+            Ok(batch) => queued.push_back(batch.messages),
             Err(TryRecvError::Empty) => return Ok(()),
             Err(TryRecvError::Closed) => return Err(RecvError::Closed),
             Err(TryRecvError::Lagged(skipped)) => return Err(RecvError::Lagged(skipped)),
@@ -744,18 +745,23 @@ mod tests {
 
     /// A broadcast channel, and a receiver subscribed before anything is sent: L.
     fn channel() -> (
-        broadcast::Sender<BroadcastedMessage>,
-        broadcast::Receiver<BroadcastedMessage>,
+        broadcast::Sender<BroadcastEnvelope>,
+        broadcast::Receiver<BroadcastEnvelope>,
     ) {
         broadcast::channel(16)
     }
 
     fn send(
-        tx: &broadcast::Sender<BroadcastedMessage>,
+        tx: &broadcast::Sender<BroadcastEnvelope>,
         messages: Vec<Message>,
     ) -> BroadcastedMessage {
         let batch = Arc::new(messages);
-        tx.send(Arc::clone(&batch)).unwrap();
+        tx.send(BroadcastEnvelope {
+            messages: Arc::clone(&batch),
+            group: None,
+            late: None,
+        })
+        .unwrap();
         batch
     }
 
@@ -768,7 +774,7 @@ mod tests {
     }
 
     fn start(
-        rx: broadcast::Receiver<BroadcastedMessage>,
+        rx: broadcast::Receiver<BroadcastEnvelope>,
         commitment: CommitmentLevel,
         replayed: &[Message],
         cut: ReplayCut,

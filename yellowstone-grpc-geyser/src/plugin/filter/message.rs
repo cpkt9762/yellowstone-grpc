@@ -15,6 +15,7 @@ use {
         buf::{Buf, BufMut},
         Bytes,
     },
+    prost::Message as _,
     prost::{
         encoding::{
             encode_key, encode_varint, encoded_len_varint, key_len, message, DecodeContext,
@@ -35,9 +36,9 @@ use {
         geyser::{
             subscribe_update::UpdateOneof, SlotStatus as SlotStatusProto, SubscribeUpdate,
             SubscribeUpdateAccount, SubscribeUpdateAccountInfo, SubscribeUpdateBlock,
-            SubscribeUpdateEntry, SubscribeUpdatePing, SubscribeUpdatePong, SubscribeUpdateSlot,
-            SubscribeUpdateTransaction, SubscribeUpdateTransactionInfo,
-            SubscribeUpdateTransactionStatus,
+            SubscribeUpdateEntry, SubscribeUpdateOwnerRejectExemption, SubscribeUpdatePing,
+            SubscribeUpdatePong, SubscribeUpdateSlot, SubscribeUpdateTransaction,
+            SubscribeUpdateTransactionInfo, SubscribeUpdateTransactionStatus,
         },
         solana::storage::confirmed_block,
     },
@@ -156,12 +157,22 @@ impl WeightScales {
     /// The weight of `update`'s message plus one unit per `filter_name_data_unit` bytes of its
     /// filter names. Transaction status, block meta, ping and pong messages weigh `1`.
     pub(crate) fn update_weight(&self, update: &FilteredUpdate) -> u32 {
+        if let FilteredUpdateOneof::Order(message) = &update.message {
+            return u32::try_from(message.encoded_len())
+                .unwrap_or(u32::MAX)
+                .max(1);
+        }
         self.message_weight(&update.message)
             .saturating_add(self.filter_name_units(&update.filters))
     }
 
     fn message_weight(&self, update_message: &FilteredUpdateOneof) -> u32 {
         let scale = match update_message {
+            FilteredUpdateOneof::Order(message) => {
+                return u32::try_from(message.encoded_len())
+                    .unwrap_or(u32::MAX)
+                    .max(1);
+            }
             FilteredUpdateOneof::Account(update) => {
                 return self
                     .account
@@ -200,7 +211,8 @@ impl WeightScales {
             FilteredUpdateOneof::TransactionStatus(_)
             | FilteredUpdateOneof::BlockMeta(_)
             | FilteredUpdateOneof::Ping
-            | FilteredUpdateOneof::Pong(_) => 1,
+            | FilteredUpdateOneof::Pong(_)
+            | FilteredUpdateOneof::OwnerRejectExemption(_) => 1,
         };
         scale.max(1)
     }
@@ -217,6 +229,10 @@ pub struct FilteredUpdate {
 
 impl prost::Message for FilteredUpdate {
     fn encode_raw(&self, buf: &mut impl BufMut) {
+        if let FilteredUpdateOneof::Order(update) = &self.message {
+            update.encode_raw(buf);
+            return;
+        }
         for name in self.filters.iter().map(|filter| filter.as_ref()) {
             encode_key(1u32, WireType::LengthDelimited, buf);
             encode_varint(name.len() as u64, buf);
@@ -227,6 +243,9 @@ impl prost::Message for FilteredUpdate {
     }
 
     fn encoded_len(&self) -> usize {
+        if let FilteredUpdateOneof::Order(update) = &self.message {
+            return update.encoded_len();
+        }
         prost_repeated_encoded_len_map!(1u32, self.filters, |filter| filter.as_ref().len())
             + self.message.encoded_len()
             + message::encoded_len(11u32, &self.created_at)
@@ -314,6 +333,7 @@ impl FilteredUpdate {
 
     pub fn as_subscribe_update(&self) -> SubscribeUpdate {
         let message = match &self.message {
+            FilteredUpdateOneof::Order(update) => return *update.clone(),
             FilteredUpdateOneof::Account(msg) => UpdateOneof::Account(SubscribeUpdateAccount {
                 account: Some(Self::as_subscribe_update_account(
                     &msg.account,
@@ -383,6 +403,9 @@ impl FilteredUpdate {
             }),
             FilteredUpdateOneof::Ping => UpdateOneof::Ping(SubscribeUpdatePing {}),
             FilteredUpdateOneof::Pong(msg) => UpdateOneof::Pong(*msg),
+            FilteredUpdateOneof::OwnerRejectExemption(msg) => {
+                UpdateOneof::OwnerRejectExemption(msg.clone())
+            }
             FilteredUpdateOneof::BlockMeta(msg) => UpdateOneof::BlockMeta(msg.block_meta.clone()),
             FilteredUpdateOneof::EntryUpdateParent(msg) => {
                 UpdateOneof::EntryUpdateParent(msg.update_parent.clone())
@@ -411,17 +434,20 @@ pub type FilteredUpdateFilters = SmallVec<[FilterName; 4]>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilteredUpdateOneof {
-    Account(FilteredUpdateAccount),                     // 2
-    Slot(FilteredUpdateSlot),                           // 3
-    Transaction(FilteredUpdateTransaction),             // 4
-    TransactionStatus(FilteredUpdateTransactionStatus), // 10
-    Block(Box<FilteredUpdateBlock>),                    // 5
-    Ping,                                               // 6
-    Pong(SubscribeUpdatePong),                          // 9
-    BlockMeta(Arc<MessageBlockMeta>),                   // 7
-    Entry(FilteredUpdateEntry),                         // 8
-    EntryUpdateParent(Arc<MessageEntryUpdateParent>),   // 13
-    BlockFooter(Arc<MessageBlockFooter>),               // 12
+    /// Complete generated-prost envelope: new messages must use prost_order_v1.
+    Order(Box<SubscribeUpdate>),
+    Account(FilteredUpdateAccount),                            // 2
+    Slot(FilteredUpdateSlot),                                  // 3
+    Transaction(FilteredUpdateTransaction),                    // 4
+    TransactionStatus(FilteredUpdateTransactionStatus),        // 10
+    Block(Box<FilteredUpdateBlock>),                           // 5
+    Ping,                                                      // 6
+    Pong(SubscribeUpdatePong),                                 // 9
+    OwnerRejectExemption(SubscribeUpdateOwnerRejectExemption), // 1001
+    BlockMeta(Arc<MessageBlockMeta>),                          // 7
+    Entry(FilteredUpdateEntry),                                // 8
+    EntryUpdateParent(Arc<MessageEntryUpdateParent>),          // 13
+    BlockFooter(Arc<MessageBlockFooter>),                      // 12
 }
 
 impl FilteredUpdateOneof {
@@ -486,6 +512,7 @@ impl FilteredUpdateOneof {
 impl prost::Message for FilteredUpdateOneof {
     fn encode_raw(&self, buf: &mut impl BufMut) {
         match self {
+            Self::Order(update) => update.encode_raw(buf),
             Self::EntryUpdateParent(msg) => message::encode(13u32, &msg.update_parent, buf),
             Self::Account(msg) => message::encode(2u32, msg, buf),
             Self::Slot(msg) => message::encode(3u32, msg, buf),
@@ -497,6 +524,7 @@ impl prost::Message for FilteredUpdateOneof {
                 encode_varint(0, buf);
             }
             Self::Pong(msg) => message::encode(9u32, msg, buf),
+            Self::OwnerRejectExemption(msg) => message::encode(1001u32, msg, buf),
             Self::BlockMeta(msg) => message::encode(7u32, &msg.block_meta, buf),
             Self::Entry(msg) => message::encode(8u32, msg, buf),
             Self::BlockFooter(msg) => message::encode(12u32, &msg.block_footer, buf),
@@ -505,6 +533,7 @@ impl prost::Message for FilteredUpdateOneof {
 
     fn encoded_len(&self) -> usize {
         match self {
+            Self::Order(update) => update.encoded_len(),
             Self::EntryUpdateParent(msg) => message::encoded_len(13u32, &msg.update_parent),
             Self::Account(msg) => message::encoded_len(2u32, msg),
             Self::Slot(msg) => message::encoded_len(3u32, msg),
@@ -513,6 +542,7 @@ impl prost::Message for FilteredUpdateOneof {
             Self::Block(msg) => message::encoded_len(5u32, msg),
             Self::Ping => key_len(6u32) + encoded_len_varint(0),
             Self::Pong(msg) => message::encoded_len(9u32, msg),
+            Self::OwnerRejectExemption(msg) => message::encoded_len(1001u32, msg),
             Self::BlockMeta(msg) => message::encoded_len(7u32, &msg.block_meta),
             Self::Entry(msg) => message::encoded_len(8u32, msg),
             Self::BlockFooter(msg) => message::encoded_len(12u32, &msg.block_footer),
@@ -1560,6 +1590,7 @@ pub mod tests {
                             account: account.clone(),
                             slot,
                             is_startup,
+                            owner_reject_exempt: false,
                             bank_id: Some(slot),
                             created_at: Timestamp::from(SystemTime::now()),
                         };
@@ -1659,6 +1690,7 @@ pub mod tests {
                                 pre_encoded: OnceLock::new(),
                                 token_owners_all: OnceLock::new(),
                                 token_owners_changed: OnceLock::new(),
+                                order_permissions: Default::default(),
                             },
                             slot: block.parent_slot + 1,
                             created_at: Timestamp::from(SystemTime::now()),
@@ -1699,6 +1731,7 @@ pub mod tests {
                             account: acc_info,
                             slot: block.parent_slot + 1,
                             is_startup: false,
+                            owner_reject_exempt: false,
                             created_at: Timestamp::from(SystemTime::now()),
                             bank_id: Some(block.parent_slot + 1),
                         })
@@ -2010,6 +2043,7 @@ pub mod tests {
                     pre_encoded: OnceLock::new(),
                     token_owners_all: OnceLock::new(),
                     token_owners_changed: OnceLock::new(),
+                    order_permissions: Default::default(),
                 },
                 slot: message_arc.slot,
                 created_at: message_arc.created_at,
@@ -2028,6 +2062,7 @@ pub mod tests {
                     pre_encoded: OnceLock::new(),
                     token_owners_all: OnceLock::new(),
                     token_owners_changed: OnceLock::new(),
+                    order_permissions: Default::default(),
                 },
                 slot: message_arc.slot,
                 created_at: message_arc.created_at,

@@ -107,7 +107,11 @@ struct BroadcastPosition {
     /// The confirmed and finalized batches of the current pass, in send order. At the end of
     /// the pass, [`GrpcService::take_in`] sends them through block reconstruction's
     /// [`OwnerIndexes`].
-    held_batches: Vec<(CommitmentLevel, BroadcastedMessage)>,
+    held_batches: Vec<(
+        CommitmentLevel,
+        BroadcastedMessage,
+        Option<crate::order_stream::GroupBoundary>,
+    )>,
     /// The processed batches of the current pass, in send order. [`GrpcService::take_in`]
     /// relays them to geyser_loop before the held batches when the pass seals a bank at
     /// processed, and last in the pass otherwise.
@@ -141,10 +145,20 @@ impl BroadcastPosition {
     /// * `commitment` - The channel to send on.
     /// * `messages` - The batch to send.
     fn send(&mut self, commitment: CommitmentLevel, messages: BroadcastedMessage) {
+        self.send_group(commitment, messages, None);
+    }
+
+    fn send_group(
+        &mut self,
+        commitment: CommitmentLevel,
+        messages: BroadcastedMessage,
+        group: Option<crate::order_stream::GroupBoundary>,
+    ) {
         if commitment == CommitmentLevel::Processed {
             self.held_relays.push(Arc::clone(&messages));
         } else {
-            self.held_batches.push((commitment, Arc::clone(&messages)));
+            self.held_batches
+                .push((commitment, Arc::clone(&messages), group));
         }
         self.last_sent[Self::index(commitment)] = Some(messages);
     }
@@ -275,6 +289,7 @@ impl GrpcService {
         let mut replay_stored_slots_rx = replay_stored_slots_rx.unwrap_or(rx);
 
         let mut block_machine = BlockMachineStorage::new(replay_stored_slots as usize);
+        block_machine.order_integrity = Some(Arc::clone(&broadcast.order_integrity));
         let mut position = BroadcastPosition::default();
 
         const BUFFERED_MESSAGES_CAPACITY: usize = 1024;
@@ -538,12 +553,33 @@ impl GrpcService {
             // At processed the bank's data, CreatedBank included, already went out as it arrived.
             // At confirmed and finalized this is the first time the bank goes out on that
             // channel: its CreatedBank, then its data.
+            let broadcast = owner_indexes.passthrough_channels();
             if commitment_level != CommitmentLevel::Processed {
                 position.send(
                     commitment_level,
                     Arc::new(vec![Message::Slot(frozen_block.created_bank())]),
                 );
-                position.send(commitment_level, frozen_block.messages());
+                let group = if commitment_level == CommitmentLevel::Confirmed
+                    && broadcast.order_integrity.has_watchers()
+                {
+                    broadcast
+                        .order_integrity
+                        .register_bank((slot_update.slot, slot_update.bank_id));
+                    #[cfg(test)]
+                    broadcast
+                        .order_integrity
+                        .revision_bank_scans
+                        .fetch_add(1, Ordering::Relaxed);
+                    Some(crate::order_stream::GroupBoundary::Begin(
+                        crate::order_stream::BankGroup::from_frozen(
+                            &frozen_block,
+                            &broadcast.order_integrity.limits,
+                        ),
+                    ))
+                } else {
+                    None
+                };
+                position.send_group(commitment_level, frozen_block.messages(), group);
             } else {
                 sealed_at_processed = true;
                 position
@@ -563,7 +599,12 @@ impl GrpcService {
             // lower channels have it already: they get just this status. This channel gets it
             // now: it gets every status up to this one, in order. The higher channels get them
             // when the bank reaches them.
+            #[cfg(not(test))]
             let created_at = Timestamp::from(SystemTime::now());
+            #[cfg(test)]
+            let created_at = broadcast
+                .revision_timestamp
+                .unwrap_or_else(|| Timestamp::from(SystemTime::now()));
             let status = |status| {
                 Message::Slot(Arc::new(MessageSlot {
                     slot: slot_update.slot,
@@ -597,14 +638,20 @@ impl GrpcService {
                         .collect(),
                 )
             };
-            position.send(commitment_level, statuses_so_far);
+            let end_group = (broadcast.order_integrity.has_watchers()
+                && commitment_level == CommitmentLevel::Confirmed)
+                .then_some(crate::order_stream::GroupBoundary::End {
+                    slot: slot_update.slot,
+                    bank_id: slot_update.bank_id,
+                });
+            position.send_group(commitment_level, statuses_so_far, end_group);
         }
         if sealed_at_processed && !position.held_batches.is_empty() {
             position.relay_held_batches(relay_tx);
             let_woken_task_run_first().await;
         }
-        for (commitment_level, held_batch) in position.held_batches.drain(..) {
-            owner_indexes.send_batch(commitment_level, held_batch);
+        for (commitment_level, held_batch, group) in position.held_batches.drain(..) {
+            owner_indexes.send_group(commitment_level, held_batch, group);
         }
         bank_thread.hand_over_banks(block_machine);
 

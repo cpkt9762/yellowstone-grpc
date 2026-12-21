@@ -7,9 +7,8 @@
 use crate::grpc::GrpcService;
 use {
     crate::{
-        grpc::{
-            BroadcastedMessage, ClientRequest, ClientSession, SubscribeSender, SubscriberChannels,
-        },
+        grpc::{ClientRequest, ClientSession, SubscribeSender, SubscriberChannels},
+        order_stream::BroadcastEnvelope,
         plugin::{filter::Filter, message::CommitmentLevel},
         reverse_index::{IndexChange, IndexKey, IndexLeave, IndexedSubscriber, LeaveOnDrop},
     },
@@ -124,10 +123,13 @@ impl<'a> ClientIndexing<'a> {
     pub fn send_join_step(
         &mut self,
         session: &ClientSession,
-        messages_rx: &mut Option<broadcast::Receiver<BroadcastedMessage>>,
+        messages_rx: &mut Option<broadcast::Receiver<BroadcastEnvelope>>,
         client_rx: &mpsc::UnboundedReceiver<ClientRequest<(Option<u64>, Filter)>>,
         commitment: CommitmentLevel,
     ) {
+        if session.order.ever_requested() || session.filter.owner_reject_opt_in() {
+            return;
+        }
         let (Some(broadcast_rx), Some(index_keys)) = (&*messages_rx, &self.index_keys) else {
             return;
         };
@@ -179,16 +181,51 @@ impl<'a> ClientIndexing<'a> {
     ///   indexed, which gets the owner's answer.
     /// * `commitment` - The client's commitment level before the change.
     /// * `commitment_new` - The commitment level of the new filter.
+    /// Ensures the client holds a broadcast receiver before installing a non-indexable
+    /// filter (such as owner_reject opt-in or order writes) so registration happens after
+    /// subscribing to the target commitment channel.
+    pub async fn leave_index(
+        &mut self,
+        session: &ClientSession,
+        messages_rx: &mut Option<broadcast::Receiver<BroadcastEnvelope>>,
+        commitment: CommitmentLevel,
+    ) {
+        if messages_rx.is_none() {
+            let (answer_tx, answer_rx) = oneshot::channel();
+            let client_leave = IndexLeave {
+                session_id: session.id,
+                receiver_request: Some((commitment, answer_tx)),
+            };
+            let index_change = IndexChange::Leave(client_leave);
+            self.broadcast.send_index_change(commitment, index_change);
+            let leave_answer = answer_rx.await;
+            *messages_rx =
+                Some(leave_answer.unwrap_or_else(|_| self.broadcast.subscribe(commitment)));
+        } else if !matches!(self.index_join_state, IndexJoinState::Unprepared) {
+            let client_leave = IndexLeave {
+                session_id: session.id,
+                receiver_request: None,
+            };
+            let index_change = IndexChange::Leave(client_leave);
+            self.broadcast.send_index_change(commitment, index_change);
+            self.index_join_state = IndexJoinState::Unprepared;
+        }
+        self.index_keys = None;
+    }
+
     pub async fn change_filter(
         &mut self,
         session: &ClientSession,
-        messages_rx: &mut Option<broadcast::Receiver<BroadcastedMessage>>,
+        messages_rx: &mut Option<broadcast::Receiver<BroadcastEnvelope>>,
         commitment: CommitmentLevel,
         commitment_new: CommitmentLevel,
     ) {
-        let index_keys_new = self
-            .broadcast
-            .index_keys(&session.filter, self.index_keys.as_ref());
+        let index_keys_new = if session.order.ever_requested() {
+            None
+        } else {
+            self.broadcast
+                .index_keys(&session.filter, self.index_keys.as_ref())
+        };
         let subscriber_moved = commitment_new != commitment || index_keys_new != self.index_keys;
         if messages_rx.is_none() {
             match &index_keys_new {

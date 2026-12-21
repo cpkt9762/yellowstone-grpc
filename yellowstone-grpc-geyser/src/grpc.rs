@@ -28,6 +28,7 @@ use {
                 DeshredFilter, Filter,
             },
             message::{CommitmentLevel, Message, MessageBlockMeta, SlotStatus},
+            owner_reject::{OwnerRejectRegistry, OwnerRejectSubscription},
             proto::geyser_server::{Geyser, GeyserServer},
             shm::{open_and_validate_shm, ShmSubscriptionState},
         },
@@ -344,6 +345,134 @@ impl Weigher for WeightScales {
 /// Sender half of a Subscribe queue.
 pub type SubscribeSender = LoadAwareSender<TonicResult<FilteredUpdate>, WeightScales>;
 
+/// Bounded per-epoch revocations survive occupied control credit. There can be
+/// at most MAX_TRACKED_KEYS strictly expanding accepted epochs on one stream.
+struct OrderQueue {
+    data: Result<SubscribeSender, &'static str>,
+    control: Result<SubscribeSender, &'static str>,
+    pending_gap: StdMutex<std::collections::VecDeque<FilteredUpdate>>,
+}
+impl OrderQueue {
+    fn new(
+        tx: &SubscribeSender,
+        limits: &crate::plugin::filter::limits::FilterLimitsOrder,
+    ) -> Self {
+        Self {
+            data: tx.with_budget(limits.queue_bytes),
+            control: tx.with_budget(limits.control_bytes),
+            pending_gap: StdMutex::new(std::collections::VecDeque::new()),
+        }
+    }
+    fn gap_epoch(update: &FilteredUpdate) -> Option<&[u8]> {
+        use yellowstone_grpc_proto::prelude::subscribe_update::UpdateOneof;
+        match &update.message {
+            FilteredUpdateOneof::Order(wire) => match &wire.update_oneof {
+                Some(UpdateOneof::OrderGap(gap)) => {
+                    gap.context.as_ref().map(|c| c.source_epoch.as_slice())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn retain_gap(
+        pending: &mut std::collections::VecDeque<FilteredUpdate>,
+        update: FilteredUpdate,
+    ) -> anyhow::Result<()> {
+        if pending
+            .iter()
+            .any(|old| Self::gap_epoch(old) == Self::gap_epoch(&update))
+        {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            pending.len() < crate::order_protocol::MAX_TRACKED_KEYS,
+            "B revocation epoch budget exhausted"
+        );
+        pending.push_back(update);
+        Ok(())
+    }
+    fn send(&self, update: FilteredUpdate) -> anyhow::Result<()> {
+        use yellowstone_grpc_proto::prelude::subscribe_update::UpdateOneof;
+        let (gap, reserved) = match &update.message {
+            FilteredUpdateOneof::Order(wire) => match wire.update_oneof.as_ref() {
+                Some(UpdateOneof::OrderGap(_)) => (true, true),
+                Some(UpdateOneof::OrderRejected(_)) => (false, true),
+                _ => (false, false),
+            },
+            _ => (false, false),
+        };
+        let sender = if reserved {
+            self.control.as_ref()
+        } else {
+            self.data.as_ref()
+        }
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if gap {
+            let mut pending = self
+                .pending_gap
+                .lock()
+                .map_err(|_| anyhow::anyhow!("B revocation mutex poisoned"))?;
+            if !pending.is_empty() {
+                return Self::retain_gap(&mut pending, update);
+            }
+            match sender.try_send_strict(Ok(update)) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(Ok(update))) => Self::retain_gap(&mut pending, update),
+                Err(_) => anyhow::bail!("B revocation transport closed"),
+            }
+        } else {
+            sender
+                .try_send_strict(Ok(update))
+                .map_err(|_| anyhow::anyhow!("B byte credit exhausted or transport closed"))
+        }
+    }
+    fn flush(&self) {
+        match self.pending_gap.lock() {
+            Ok(mut pending) => {
+                if let Ok(sender) = self.control.as_ref() {
+                    while let Some(update) = pending.front() {
+                        if sender.try_send_strict(Ok(update.clone())).is_err() {
+                            break;
+                        }
+                        pending.pop_front();
+                    }
+                }
+            }
+            Err(error) => log::error!("B pending revocation lock failed: {error}"),
+        }
+    }
+}
+
+/// No data/control channel, semaphore or lock is initialized for a v1-only client.
+struct LazyOrderQueue {
+    source: SubscribeSender,
+    limits: crate::plugin::filter::limits::FilterLimitsOrder,
+    queue: std::sync::OnceLock<OrderQueue>,
+}
+impl LazyOrderQueue {
+    fn new(
+        source: &SubscribeSender,
+        limits: &crate::plugin::filter::limits::FilterLimitsOrder,
+    ) -> Self {
+        Self {
+            source: source.clone(),
+            limits: limits.clone(),
+            queue: std::sync::OnceLock::new(),
+        }
+    }
+    fn send(&self, update: FilteredUpdate) -> anyhow::Result<()> {
+        self.queue
+            .get_or_init(|| OrderQueue::new(&self.source, &self.limits))
+            .send(update)
+    }
+    fn flush(&self) {
+        if let Some(queue) = self.queue.get() {
+            queue.flush();
+        }
+    }
+}
+
 /// Sender half of a SubscribeDeshred queue, which bounds the number of queued updates.
 type DeshredSubscribeSender = LoadAwareSender<
     TonicResult<FilteredUpdateDeshred>,
@@ -375,9 +504,13 @@ type DeshredSubscribeSender = LoadAwareSender<
 /// ```
 #[derive(Debug, Clone)]
 pub struct SubscriberChannels {
-    processed: broadcast::Sender<BroadcastedMessage>,
-    confirmed: broadcast::Sender<BroadcastedMessage>,
-    finalized: broadcast::Sender<BroadcastedMessage>,
+    pub(crate) order_integrity: Arc<crate::order_integrity::OrderIntegrity>,
+    #[cfg(test)]
+    pub(crate) revision_timestamp: Option<prost_types::Timestamp>,
+    pub(crate) callback_watermark: Arc<AtomicU64>,
+    processed: broadcast::Sender<crate::order_stream::BroadcastEnvelope>,
+    confirmed: broadcast::Sender<crate::order_stream::BroadcastEnvelope>,
+    finalized: broadcast::Sender<crate::order_stream::BroadcastEnvelope>,
     /// The index change senders of [`GrpcService::geyser_loop`] and
     /// [`GrpcService::block_reconstruction_loop`], or [`None`] when indexing is off.
     index_change_txs: Option<[mpsc::UnboundedSender<IndexChange>; 2]>,
@@ -404,6 +537,12 @@ impl SubscriberChannels {
     /// Panics if a capacity is `0` or above `usize::MAX / 2`, as [`broadcast::channel`] does.
     pub fn new(processed: usize, confirmed: usize, finalized: usize) -> Self {
         Self {
+            order_integrity: Arc::new(crate::order_integrity::OrderIntegrity::new(
+                Default::default(),
+            )),
+            #[cfg(test)]
+            revision_timestamp: None,
+            callback_watermark: Arc::new(AtomicU64::new(0)),
             processed: broadcast::channel(processed).0,
             confirmed: broadcast::channel(confirmed).0,
             finalized: broadcast::channel(finalized).0,
@@ -530,7 +669,10 @@ impl SubscriberChannels {
     ///
     /// The channel's [`broadcast::Sender`].
     #[inline]
-    const fn sender(&self, commitment: CommitmentLevel) -> &broadcast::Sender<BroadcastedMessage> {
+    const fn sender(
+        &self,
+        commitment: CommitmentLevel,
+    ) -> &broadcast::Sender<crate::order_stream::BroadcastEnvelope> {
         match commitment {
             CommitmentLevel::Processed => &self.processed,
             CommitmentLevel::Confirmed => &self.confirmed,
@@ -538,23 +680,35 @@ impl SubscriberChannels {
         }
     }
 
-    /// Broadcasts `messages` on the `commitment` channel, and drops them if no receiver is
-    /// subscribed.
-    ///
-    /// An indexed client gets nothing sent here: each level's owner sends through its
-    /// [`OwnerIndexes`], which calls this after it delivers the batch.
-    ///
-    /// # Arguments
-    ///
-    /// * `commitment` - The channel.
-    /// * `messages` - The batch to broadcast.
-    ///
-    /// # Returns
-    ///
-    /// How many receivers the batch reached, `0` when none is subscribed.
     #[inline]
     pub fn send(&self, commitment: CommitmentLevel, messages: BroadcastedMessage) -> usize {
-        self.sender(commitment).send(messages).unwrap_or(0)
+        self.send_group(commitment, messages, None)
+    }
+
+    pub fn observe_callback(&self, slot: u64) {
+        self.callback_watermark.fetch_max(slot, Ordering::SeqCst);
+    }
+
+    pub(crate) fn send_group(
+        &self,
+        commitment: CommitmentLevel,
+        messages: BroadcastedMessage,
+        group: Option<crate::order_stream::GroupBoundary>,
+    ) -> usize {
+        let late =
+            if commitment == CommitmentLevel::Confirmed && self.order_integrity.has_watchers() {
+                let notices = self.order_integrity.take_notifications();
+                (!notices.is_empty()).then(|| Arc::new(notices))
+            } else {
+                None
+            };
+        self.sender(commitment)
+            .send(crate::order_stream::BroadcastEnvelope {
+                messages,
+                group,
+                late,
+            })
+            .unwrap_or(0)
     }
 
     /// Subscribes a new receiver to the `commitment` channel.
@@ -570,7 +724,7 @@ impl SubscriberChannels {
     pub fn subscribe(
         &self,
         commitment: CommitmentLevel,
-    ) -> broadcast::Receiver<BroadcastedMessage> {
+    ) -> broadcast::Receiver<crate::order_stream::BroadcastEnvelope> {
         self.sender(commitment).subscribe()
     }
 }
@@ -907,6 +1061,9 @@ pub struct ClientSession {
     endpoint: String,
     /// The client's filter, shared with its indexed subscriber while the client is indexed.
     pub filter: Arc<Filter>,
+    pub(crate) order: crate::order_stream::OrderSession,
+    owner_reject: OwnerRejectSubscription,
+    owner_reject_owners: Vec<Pubkey>,
     pub cancellation_token: CancellationToken,
     pub disconnect_reason: &'static str,
     /// Must own it so that when the session is dropped, the subscription count is decremented.
@@ -949,11 +1106,34 @@ impl ClientSession {
             subscriber_id,
             endpoint,
             filter: Arc::new(filter),
+            order: crate::order_stream::OrderSession::default(),
+            owner_reject: OwnerRejectSubscription::new(Arc::new(OwnerRejectRegistry::default())),
+            owner_reject_owners: Vec::new(),
             cancellation_token,
             disconnect_reason: "unknown",
             _subscription_permit: subscription_permit,
             client_live_tx: None,
         }
+    }
+
+    fn install_filter(&mut self, new_filter: Filter) -> anyhow::Result<Option<FilteredUpdate>> {
+        let opt_in = new_filter.owner_reject_opt_in();
+        let update = self
+            .owner_reject
+            .prepare(&new_filter.owner_reject_accounts())?;
+        // Registration and filter installation are synchronous in the consumer:
+        // no broadcast can be consumed between insert/read-max and set_filter.
+        // The commitment receiver must already be subscribed before this call.
+        // Every callback admitted after registration (and every later synthesized
+        // Confirmed/Finalized update) is therefore evaluated under the new filter.
+        self.set_filter(new_filter);
+        self.owner_reject.commit(update);
+        Ok(opt_in.then(|| {
+            FilteredUpdate::new_empty(FilteredUpdateOneof::OwnerRejectExemption(
+                self.owner_reject
+                    .notification(self.owner_reject_owners.iter().copied()),
+            ))
+        }))
     }
 
     /// Replaces the client's filter, and moves the subscription metrics from the old filter to
@@ -1119,6 +1299,7 @@ pub struct GrpcService {
         Arc<arc_swap::ArcSwap<std::collections::HashSet<solana_pubkey::Pubkey>>>,
     shm_state: Arc<arc_swap::ArcSwap<ShmSubscriptionState>>,
     shm_path: Option<String>,
+    owner_reject_registry: Arc<OwnerRejectRegistry>,
     cancellation_token: CancellationToken,
     task_tracker: TaskTracker,
     filter_name_size_limit: usize,
@@ -1269,7 +1450,9 @@ pub struct GrpcServiceResult {
     pub snapshot_tx: Option<crossbeam_channel::Sender<Box<Message>>>,
     pub deshred_broadcast_tx: broadcast::Sender<DeshredBroadcastedMessage>,
     pub contact_info_tx: mpsc::UnboundedSender<contact_info::ContactInfoNotification>,
+    pub broadcast: SubscriberChannels,
     pub blocks_meta_tx: Option<mpsc::UnboundedSender<Message>>,
+    pub owner_reject_registry: Arc<OwnerRejectRegistry>,
     /// Stops and joins the bank thread once the plugin's runtime has shut down.
     pub bank_thread_handle: BankThreadHandle,
 }
@@ -1396,6 +1579,7 @@ impl GrpcService {
     where
         St: BatchStream<Item = Message> + Unpin + Send + 'static,
     {
+        let owner_reject_registry = Arc::new(OwnerRejectRegistry::default());
         // Bind all configured addresses (TCP or Unix domain socket)
         let mut listeners = Vec::new();
 
@@ -1574,13 +1758,16 @@ impl GrpcService {
             slice_budget: config.reverse_index_budget,
             keys_per_step: INDEX_KEYS_PER_STEP,
         };
-        let (broadcast, [geyser_loop_changes_rx, reconstruction_changes_rx]) =
+        let (mut broadcast, [geyser_loop_changes_rx, reconstruction_changes_rx]) =
             SubscriberChannels::new(
                 capacities.processed_broadcast,
                 capacities.confirmed_broadcast,
                 capacities.finalized_broadcast,
             )
             .with_indexing(index_work_limits);
+        broadcast.order_integrity = Arc::new(crate::order_integrity::OrderIntegrity::new(
+            config.filter_limits.order.clone(),
+        ));
         // Deshred subscribers receive their own commitment-free stream.
         let (deshred_broadcast_tx, _) = broadcast::channel(config.channel_capacity);
         let (replay_first_available_slot, replay_stored_slots_tx, replay_stored_slots_rx) =
@@ -1638,6 +1825,7 @@ impl GrpcService {
             dynamic_pre_accounts_program_ids,
             shm_state,
             shm_path,
+            owner_reject_registry: Arc::clone(&owner_reject_registry),
             cancellation_token: service_cancellation_token.clone(),
             task_tracker: task_tracker.clone(),
             filter_name_size_limit: config.filter_name_size_limit,
@@ -1774,7 +1962,9 @@ impl GrpcService {
             snapshot_tx,
             deshred_broadcast_tx,
             contact_info_tx,
+            broadcast,
             blocks_meta_tx,
+            owner_reject_registry,
             bank_thread_handle,
         })
     }
@@ -1824,7 +2014,8 @@ impl GrpcService {
     /// * `cancellation_token` - Cancelled when the session ends or the server shuts down.
     #[allow(clippy::too_many_arguments)]
     async fn read_requests(
-        mut subscribe_requests: impl Stream<Item = TonicResult<SubscribeRequest>> + Unpin,
+        mut subscribe_requests: impl Stream<Item = TonicResult<crate::order_protocol::OrderSubscribeRequest>>
+            + Unpin,
         session_id: usize,
         subscriber_id: String,
         config_filter_limits: Arc<FilterLimits>,
@@ -1837,14 +2028,16 @@ impl GrpcService {
         dyn_program_ids: Arc<arc_swap::ArcSwap<std::collections::HashSet<solana_pubkey::Pubkey>>>,
         shm_state: Arc<arc_swap::ArcSwap<ShmSubscriptionState>>,
         shm_path: Option<String>,
+        x_request_snapshot: bool,
     ) {
         let mut forwarded_first = false;
         let mut client_live = false;
-        let mut waiting_request: Option<SubscribeRequest> = None;
+        let mut waiting_request: Option<crate::order_protocol::OrderSubscribeRequest> = None;
         let mut next_change_at = Instant::now();
         let mut reading_requests = true;
+        let mut order_admission: Option<Arc<Semaphore>> = None;
         loop {
-            let subscribe_request = tokio::select! {
+            let envelope = tokio::select! {
                 biased;
 
                 () = cancellation_token.cancelled() => {
@@ -1856,15 +2049,20 @@ impl GrpcService {
                     continue;
                 }
                 request_read = subscribe_requests.next(), if reading_requests => match request_read {
-                    Some(Ok(subscribe_request)) => {
-                        if forwarded_first && subscribe_request.ping.is_none() {
+                    Some(Ok(envelope)) => {
+                        let is_order_request = envelope.request.order_writes.is_some()
+                            || envelope.request.order_close.is_some()
+                            || order_admission.is_some();
+                        if !is_order_request && forwarded_first && envelope.request.ping.is_none() {
                             if !client_live || Instant::now() < next_change_at {
-                                waiting_request = Some(subscribe_request);
+                                waiting_request = Some(envelope);
                                 continue;
                             }
                             waiting_request = None;
+                        } else if is_order_request {
+                            waiting_request = None;
                         }
-                        subscribe_request
+                        envelope
                     }
                     None => {
                         // Client half-closed its send stream. Stop reading, but keep client_tx
@@ -1883,12 +2081,45 @@ impl GrpcService {
                     }
                 },
                 () = sleep_until(next_change_at), if client_live && waiting_request.is_some() => {
-                    let Some(subscribe_request) = waiting_request.take() else {
+                    let Some(envelope) = waiting_request.take() else {
                         continue;
                     };
-                    subscribe_request
+                    envelope
                 }
             };
+            let subscribe_request = envelope.request;
+            let admission = if subscribe_request.order_writes.is_some()
+                || subscribe_request.order_close.is_some()
+            {
+                let semaphore = Arc::clone(
+                    order_admission.get_or_insert_with(|| Arc::new(Semaphore::new(1))),
+                );
+                match tokio::select! {
+                    _ = cancellation_token.cancelled() => break,
+                    permit = semaphore.acquire_owned() => permit,
+                } {
+                    Ok(permit) => Some(Arc::new(permit)),
+                    Err(_) => break,
+                }
+            } else {
+                None
+            };
+            let wire_error = envelope.order_wire_error.or_else(|| {
+                (x_request_snapshot && subscribe_request.order_writes.is_some())
+                    .then(|| "B startup snapshot unsupported".to_owned())
+            });
+            if subscribe_request.order_close.is_some()
+                || (subscribe_request.order_writes.is_some() && subscribe_request.ping.is_some())
+            {
+                let mut filter = Filter::order_control(subscribe_request);
+                filter.order_wire_error = wire_error;
+                filter.order_admission = admission;
+                if client_tx.send(Ok((None, filter))).is_err() {
+                    break;
+                }
+                forwarded_first = true;
+                continue;
+            }
             filter_names.try_clean();
 
             Self::maybe_update_pre_accounts_program_ids(&subscribe_request, &dyn_program_ids);
@@ -1896,7 +2127,12 @@ impl GrpcService {
 
             if let Err(error) =
                 match Filter::new(&subscribe_request, &config_filter_limits, &mut filter_names) {
-                    Ok(filter) => {
+                    Ok(mut filter) => {
+                        filter.order_wire_error = wire_error;
+                        filter.order_admission = admission;
+                        if order_admission.is_some() {
+                            filter.order_source = Some(Arc::new(subscribe_request.clone()));
+                        }
                         if let Some(msg) = filter.get_pong_msg() {
                             if stream_tx.send(Ok(msg)).await.is_err() {
                                 error!("client #{subscriber_id:?}/{session_id}: stream closed");
@@ -1982,6 +2218,7 @@ impl GrpcService {
         client_unresponsive_timeout: Option<Duration>,
     ) {
         let cancellation_token = session.cancellation_token.clone();
+        let b_queue = LazyOrderQueue::new(&stream_tx, &broadcast.order_integrity.limits);
 
         // # Starting the live stream
         //
@@ -1991,14 +2228,14 @@ impl GrpcService {
         // stream is subscribed before the replay is asked for, and [`ReplayPhase`] sends the
         // replay, then what the receiver queued less what the two have in common, before the
         // live stream starts.
-        let from_slot = match Self::client_loop_first_request(
+        let (from_slot, mut first_filter) = match Self::client_loop_first_request(
             &mut session,
             &mut client_rx,
             &cancellation_token,
         )
         .await
         {
-            Ok(from_slot) => from_slot,
+            Ok(first) => first,
             Err(ClientSnapshotReplayError::Cancelled) => {
                 let _ = stream_tx.try_send(Err(Status::unavailable(
                     "server is shutting down try again later",
@@ -2013,13 +2250,36 @@ impl GrpcService {
         };
 
         let snapshot_requested = snapshot_rx.is_some();
-        if let Some(snapshot_rx) = snapshot_rx {
+        let mut deferred_request: Option<ClientRequest<(Option<u64>, Filter)>> = None;
+        let (mut commitment, index_keys, mut messages_rx) = if let Some(snapshot_rx) = snapshot_rx {
+            let _admission = first_filter.order_admission.take();
+            if let Some(raw) = first_filter
+                .order_source
+                .as_ref()
+                .filter(|r| r.order_writes.is_some() || r.order_close.is_some())
+            {
+                let rejected = session.order.reject(
+                    raw.order_writes.as_ref(),
+                    yellowstone_grpc_proto::prelude::OrderRejectReason::ScopeCoverageInvalid,
+                    "B startup snapshot unsupported",
+                );
+                if b_queue.send(rejected).is_err() {
+                    log::warn!("B startup rejection could not be queued");
+                }
+                if raw.order_close.is_none() && raw.ping.is_none() {
+                    session.set_filter(first_filter);
+                }
+            } else {
+                session.set_filter(first_filter);
+            }
             info!("client #{}: snapshot requested", session.subscriber_id);
             let result = Self::client_loop_snapshot(
-                &session,
+                &mut session,
                 stream_tx.clone(),
+                &mut client_rx,
                 snapshot_rx,
                 cancellation_token.clone(),
+                &b_queue,
             )
             .await;
             match result {
@@ -2039,51 +2299,116 @@ impl GrpcService {
                     return;
                 }
             }
-        } else {
-            info!("client #{}: no snapshot requested", session.subscriber_id);
-        }
-
-        let mut commitment = session.filter.get_commitment_level();
-        let index_keys = broadcast.index_keys(&session.filter, None);
-        let mut messages_rx = match from_slot {
-            // A snapshot subscription does not replay.
-            Some(from_slot) if !snapshot_requested => {
-                let replay = Self::client_loop_replay(
-                    &mut session,
-                    &stream_tx,
-                    &broadcast,
-                    replay_stored_slots_tx.as_ref(),
-                    commitment,
-                    index_keys.as_deref(),
-                    from_slot,
-                    &task_tracker,
-                    client_unresponsive_timeout,
-                );
-                // The replay can wait with nothing to send: for block reconstruction to catch
-                // up, or for the next raw batch on an idle chain. A client that left meanwhile
-                // is only noticed by the ping task, which cancels the token.
-                let messages_rx = tokio::select! {
-                    biased;
-
-                    _ = cancellation_token.cancelled() => {
-                        info!("client #{}: cancelled", session.subscriber_id);
-                        let _ = stream_tx.try_send(Err(Status::unavailable("server is shutting down try again later")));
-                        session.disconnect_reason = "server_shutdown";
+            let commitment = session.filter.get_commitment_level();
+            let messages_rx = Some(broadcast.subscribe(commitment));
+            // A startup subscriber installs its first filter in snapshot replay.
+            // Activate only now: live broadcasts can be consumed from this point on.
+            if session.filter.owner_reject_opt_in() {
+                match session.install_filter((*session.filter).clone()) {
+                    Ok(Some(notification)) => {
+                        if tokio::select! {
+                            _ = cancellation_token.cancelled() => true,
+                            result = stream_tx.send(Ok(notification)) => result.is_err(),
+                        } {
+                            session.disconnect_reason = "client_closed";
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = stream_tx
+                            .send(Err(Status::invalid_argument(error.to_string())))
+                            .await;
+                        session.disconnect_reason = "owner_reject_registration";
                         return;
                     }
-                    messages_rx = replay => messages_rx,
-                };
-                let Some(messages_rx) = messages_rx else {
-                    return;
-                };
-                Some(messages_rx)
+                }
             }
-            _ => Some(broadcast.subscribe(commitment)),
+            let index_keys = broadcast.index_keys(&session.filter, None);
+            (commitment, index_keys, messages_rx)
+        } else if first_filter.owner_reject_opt_in() || first_filter.has_order_control() {
+            info!("client #{}: no snapshot requested", session.subscriber_id);
+            let commitment = if first_filter
+                .order_source
+                .as_ref()
+                .is_some_and(|r| r.order_close.is_some())
+            {
+                CommitmentLevel::Processed
+            } else {
+                first_filter.get_commitment_level()
+            };
+            let messages_rx = Some(broadcast.subscribe(commitment));
+            deferred_request = Some(Ok((from_slot, first_filter)));
+            (commitment, None, messages_rx)
+        } else {
+            session.set_filter(first_filter);
+            info!("client #{}: filter updated", session.subscriber_id);
+            info!("client #{}: no snapshot requested", session.subscriber_id);
+            let commitment = session.filter.get_commitment_level();
+            let index_keys = broadcast.index_keys(&session.filter, None);
+            let messages_rx = match from_slot {
+                // A snapshot subscription does not replay.
+                Some(from_slot) if !snapshot_requested => {
+                    let replay = Self::client_loop_replay(
+                        &mut session,
+                        &stream_tx,
+                        &broadcast,
+                        replay_stored_slots_tx.as_ref(),
+                        commitment,
+                        index_keys.as_deref(),
+                        from_slot,
+                        &task_tracker,
+                        client_unresponsive_timeout,
+                    );
+                    // The replay can wait with nothing to send: for block reconstruction to catch
+                    // up, or for the next raw batch on an idle chain. A client that left meanwhile
+                    // is only noticed by the ping task, which cancels the token.
+                    let messages_rx = tokio::select! {
+                        biased;
+
+                        _ = cancellation_token.cancelled() => {
+                            info!("client #{}: cancelled", session.subscriber_id);
+                            let _ = stream_tx.try_send(Err(Status::unavailable("server is shutting down try again later")));
+                            session.disconnect_reason = "server_shutdown";
+                            return;
+                        }
+                        messages_rx = replay => messages_rx,
+                    };
+                    let Some(messages_rx) = messages_rx else {
+                        return;
+                    };
+                    Some(messages_rx)
+                }
+                _ => Some(broadcast.subscribe(commitment)),
+            };
+            (commitment, index_keys, messages_rx)
         };
         session.client_live_tx = None;
         let mut client_indexing = ClientIndexing::new(&session, &stream_tx, index_keys, &broadcast);
 
+        let mut b_deadline = session
+            .order
+            .ever_requested()
+            .then(|| tokio::time::interval(Duration::from_secs(1)));
+        let mut b_send = |update: FilteredUpdate| b_queue.send(update);
+        macro_rules! b_step {
+            ($step:expr) => {
+                if let Err(error) = $step {
+                    log::warn!("order_writes_v1 stopped: {error}");
+                    let _ = session.order.fail(
+                        yellowstone_grpc_proto::prelude::OrderGapReason::ResourceLimit,
+                        None,
+                        &error.to_string(),
+                        &mut b_send,
+                    );
+                }
+            };
+        }
+
         'outer: loop {
+            if session.order.ever_requested() {
+                b_queue.flush();
+            }
             observe_subscriber_queue_size(
                 &session.subscriber_id,
                 stream_tx.current_weight() as u64,
@@ -2093,16 +2418,53 @@ impl GrpcService {
 
             tokio::select! {
                 _ = cancellation_token.cancelled() => {
+                    if session.order.ever_requested() {
+                        b_step!(session.order.fail(
+                            yellowstone_grpc_proto::prelude::OrderGapReason::Shutdown,
+                            None,
+                            "server shutdown",
+                            &mut b_send,
+                        ));
+                    }
                     info!("client #{}: cancelled", session.subscriber_id);
                     let _ = stream_tx.try_send(Err(Status::unavailable("server is shutting down try again later")));
                     session.disconnect_reason = "server_shutdown";
                     break 'outer;
                 }
-                mut message = client_rx.recv() => {
-                    // forward to latest filter
-                    loop {
+                _ = async {
+                    match b_deadline.as_mut() {
+                        Some(timer) => {
+                            timer.tick().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    b_step!(session.order.check_deadline(&mut b_send));
+                }
+                mut message = async {
+                    if let Some(message) = deferred_request.take() {
+                        Some(message)
+                    } else {
+                        client_rx.recv().await
+                    }
+                } => {
+                    // forward to latest filter (never coalesce order control requests)
+                    while !session.order.ever_requested()
+                        && !message
+                            .as_ref()
+                            .and_then(|m| m.as_ref().ok())
+                            .is_some_and(|(_, f)| f.has_order_control())
+                    {
                         match client_rx.try_recv() {
                             Ok(message_new) => {
+                                if message_new
+                                    .as_ref()
+                                    .ok()
+                                    .is_some_and(|(_, f)| f.has_order_control())
+                                {
+                                    deferred_request = Some(message_new);
+                                    break;
+                                }
                                 message = Some(message_new);
                             }
                             Err(mpsc::error::TryRecvError::Empty) => break,
@@ -2117,20 +2479,160 @@ impl GrpcService {
                     }
 
                     match message.unwrap_or_else(|| Err(Disconnect::quiet("client_disconnect"))) {
-                        Ok((from_slot, filter_new)) => {
-                            session.set_filter(filter_new);
+                        Ok((from_slot, mut filter_new)) => {
+                            if filter_new.has_order_control() && !session.order.ever_requested() {
+                                session.order.mark_requested();
+                                b_deadline = Some(tokio::time::interval(Duration::from_secs(1)));
+                                #[cfg(test)]
+                                broadcast
+                                    .order_integrity
+                                    .revision_client_work
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _admission = filter_new.order_admission.take();
+                            let wire_error = filter_new.order_wire_error.clone();
+                            let order_source = filter_new.order_source.clone();
+                            let pending_conflict = session.order.has_pending();
+                            if let Some(raw) = order_source.as_ref() {
+                                if raw.order_writes.is_some() && raw.ping.is_some() {
+                                    let _ = b_send(session.order.reject(
+                                        raw.order_writes.as_ref(),
+                                        yellowstone_grpc_proto::prelude::OrderRejectReason::InvalidRequest,
+                                        "B control cannot carry ping",
+                                    ));
+                                    if let Some(ping) = &raw.ping {
+                                        let _ = stream_tx.try_send(Ok(FilteredUpdate::new_empty(
+                                            FilteredUpdateOneof::pong(ping.id),
+                                        )));
+                                    }
+                                    continue;
+                                }
+                                if raw.order_close.is_some() {
+                                    if let Some(error) = wire_error.as_ref() {
+                                        let _ = b_send(session.order.reject(
+                                            None,
+                                            yellowstone_grpc_proto::prelude::OrderRejectReason::InvalidRequest,
+                                            error,
+                                        ));
+                                    } else {
+                                        b_step!(session.order.close(raw, &mut b_send));
+                                    }
+                                    continue;
+                                }
+                                if session.order.ever_requested() {
+                                    b_step!(session.order.coverage_changed(raw, &mut b_send));
+                                }
+                            }
+                            let watch_ready = if filter_new.has_order_control() {
+                                match session.order.register_watch(&broadcast.order_integrity) {
+                                    Ok(()) => true,
+                                    Err(error) => {
+                                        let _ = b_send(session.order.reject(
+                                            order_source
+                                                .as_ref()
+                                                .and_then(|r| r.order_writes.as_ref()),
+                                            yellowstone_grpc_proto::prelude::OrderRejectReason::InvalidRequest,
+                                            &error.to_string(),
+                                        ));
+                                        false
+                                    }
+                                }
+                            } else {
+                                true
+                            };
+                            let commitment_new = filter_new.get_commitment_level();
+                            let needs_passthrough = filter_new.owner_reject_opt_in()
+                                || session.order.ever_requested()
+                                || filter_new.has_order_control();
+                            if needs_passthrough {
+                                client_indexing
+                                    .leave_index(&session, &mut messages_rx, commitment)
+                                    .await;
+                                if commitment_new != commitment {
+                                    commitment = commitment_new;
+                                    messages_rx = Some(broadcast.subscribe(commitment));
+                                }
+                            }
+                            let notification = match session.install_filter(filter_new) {
+                                Ok(notification) => notification,
+                                Err(error) => {
+                                    let _ = stream_tx
+                                        .send(Err(Status::invalid_argument(error.to_string())))
+                                        .await;
+                                    session.disconnect_reason = "owner_reject_registration";
+                                    break 'outer;
+                                }
+                            };
                             info!("client #{}: filter updated", session.subscriber_id);
                             if from_slot.is_some() {
                                 info!("client #{}: from_slot ignored, only the first request can replay", session.subscriber_id);
                             }
+                            if !needs_passthrough {
+                                client_indexing
+                                    .change_filter(
+                                        &session,
+                                        &mut messages_rx,
+                                        commitment,
+                                        commitment_new,
+                                    )
+                                    .await;
+                                if commitment_new != commitment {
+                                    commitment = commitment_new;
+                                    messages_rx = Some(broadcast.subscribe(commitment));
+                                }
+                            }
+                            let owner_ack = if session.order.ever_requested() {
+                                notification.clone()
+                            } else {
+                                None
+                            };
+                            if let Some(notification) = notification {
+                                if tokio::select! {
+                                    _ = cancellation_token.cancelled() => true,
+                                    result = stream_tx.send(Ok(notification)) => result.is_err(),
+                                } {
+                                    session.disconnect_reason = "client_closed";
+                                    break 'outer;
+                                }
+                            }
 
-                            let commitment_new = session.filter.get_commitment_level();
-                            client_indexing
-                                .change_filter(&session, &mut messages_rx, commitment, commitment_new)
-                                .await;
-                            if commitment_new != commitment {
-                                commitment = commitment_new;
-                                messages_rx = Some(broadcast.subscribe(commitment));
+                            if session.order.has_pending() {
+                                if let Some(owner) = owner_ack.as_ref() {
+                                    b_step!(session.order.refresh_pending_owner(owner));
+                                }
+                            }
+                            if let Some(raw) = order_source
+                                .as_ref()
+                                .filter(|r| r.order_writes.is_some() && watch_ready)
+                            {
+                                if pending_conflict {
+                                    let _ = b_send(session.order.reject(
+                                        raw.order_writes.as_ref(),
+                                        yellowstone_grpc_proto::prelude::OrderRejectReason::PendingExists,
+                                        "another B scope was pending when this request arrived",
+                                    ));
+                                } else if let Some(error) = wire_error.as_ref() {
+                                    let _ = b_send(session.order.reject(
+                                        raw.order_writes.as_ref(),
+                                        yellowstone_grpc_proto::prelude::OrderRejectReason::InvalidRequest,
+                                        error,
+                                    ));
+                                } else if let Some(owner) = owner_ack.as_ref() {
+                                    b_step!(session.order.request(
+                                        raw,
+                                        owner,
+                                        broadcast.callback_watermark.load(Ordering::SeqCst),
+                                        &mut b_send,
+                                    ));
+                                } else {
+                                    session.order.mark_requested();
+                                    let rejected = session.order.reject(
+                                        raw.order_writes.as_ref(),
+                                        yellowstone_grpc_proto::prelude::OrderRejectReason::ScopeCoverageInvalid,
+                                        "no actual owner exemption ack",
+                                    );
+                                    let _ = b_send(rejected);
+                                }
                             }
                         }
                         Err(disconnect) => {
@@ -2161,30 +2663,110 @@ impl GrpcService {
                         }
                     };
 
-                    for message in messages.iter() {
-                        for filtered_update in session.filter.get_updates(message, Some(commitment)) {
-                            match stream_tx.try_send(Ok(filtered_update)) {
-                                Ok(()) => {
-                                    metrics::incr_grpc_message_sent_counter(&session.subscriber_id);
-                                    if message.is_program_buffer_update() {
-                                        metrics::incr_program_buffer_update_sent(&session.subscriber_id);
-                                    }
-                                }
-                                Err(TrySendError::Full(_)) => {
-                                    error!("client #{}: lagged to send an update", session.subscriber_id);
-                                    task_tracker.spawn(async move {
-                                        let _ = stream_tx.send(Err(Status::internal("lagged to send an update"))).await;
-                                    });
-                                    session.disconnect_reason = "client_channel_full";
-                                    break 'outer;
-                                }
-                                Err(TrySendError::Closed(_)) => {
-                                    error!("client #{}: stream closed", session.subscriber_id);
-                                    session.disconnect_reason = "client_closed";
-                                    break 'outer;
-                                }
+                    if session.order.ever_requested() {
+                        if let Some(late) = &messages.late {
+                            for bank in late.iter() {
+                                b_step!(session.order.late(*bank, &mut b_send));
                             }
                         }
+                    }
+                    if let Some(crate::order_stream::GroupBoundary::Begin(bank)) = messages
+                        .group
+                        .as_ref()
+                        .filter(|_| session.order.ever_requested())
+                    {
+                        b_step!(session.order.begin(bank.clone(), &mut b_send));
+                    }
+                    for message in messages.iter() {
+                        let updates = session
+                            .order
+                            .ever_requested()
+                            .then(|| session.filter.get_updates(message, Some(commitment)));
+                        let rejected_weight = std::cell::Cell::new(0u32);
+                        let mut try_send = |filtered_update: FilteredUpdate| match stream_tx
+                            .try_send(Ok(filtered_update))
+                        {
+                            Ok(()) => {
+                                metrics::incr_grpc_message_sent_counter(&session.subscriber_id);
+                                if message.is_program_buffer_update() {
+                                    metrics::incr_program_buffer_update_sent(
+                                        &session.subscriber_id,
+                                    );
+                                }
+                                Ok(())
+                            }
+                            Err(TrySendError::Full(item)) => {
+                                rejected_weight.set(stream_tx.admitted_weight_of(&item));
+                                Err(TrySendError::Full(()))
+                            }
+                            Err(TrySendError::Closed(_)) => Err(TrySendError::Closed(())),
+                        };
+                        let sent = match &updates {
+                            Some(updates) => updates.iter().cloned().try_for_each(&mut try_send),
+                            None => session
+                                .filter
+                                .get_updates(message, Some(commitment))
+                                .into_iter()
+                                .try_for_each(&mut try_send),
+                        };
+                        match sent {
+                            Ok(()) => {
+                                if let Some(updates) = &updates {
+                                    b_step!(session.order.observe_sent(
+                                        message,
+                                        updates,
+                                        &mut b_send,
+                                    ));
+                                }
+                            }
+                            Err(TrySendError::Full(())) => {
+                                let message_kind = match message {
+                                    Message::DeshredUpdateParent(_) => "deshred_update_parent",
+                                    Message::EntryUpdateParent(_) => "entry_update_parent",
+                                    Message::Slot(_) => "slot",
+                                    Message::Account(_) => "account",
+                                    Message::Transaction(_) => "transaction",
+                                    Message::DeshredTransaction(_) => "deshred_transaction",
+                                    Message::Entry(_) => "entry",
+                                    Message::BlockFooter(_) => "block_footer",
+                                    Message::BlockMeta(_) => "block_meta",
+                                    Message::Block(_) => "block",
+                                };
+                                error!(
+                                    "client #{}: lagged to send an update (queue_weight={}, capacity={}, rejected_weight={}, kind={}, slot={}, batch_len={})",
+                                    session.subscriber_id,
+                                    stream_tx.current_weight(),
+                                    stream_tx.capacity(),
+                                    rejected_weight.get(),
+                                    message_kind,
+                                    message.get_slot(),
+                                    messages.len(),
+                                );
+                                task_tracker.spawn(async move {
+                                    let _ = stream_tx.send(Err(Status::internal("lagged to send an update"))).await;
+                                });
+                                session.disconnect_reason = "client_channel_full";
+                                break 'outer;
+                            }
+                            Err(TrySendError::Closed(())) => {
+                                error!("client #{}: stream closed", session.subscriber_id);
+                                session.disconnect_reason = "client_closed";
+                                break 'outer;
+                            }
+                        }
+                    }
+                    if let Some(crate::order_stream::GroupBoundary::End { slot, bank_id }) =
+                        messages
+                            .group
+                            .as_ref()
+                            .filter(|_| session.order.ever_requested())
+                    {
+                        b_step!(session.order.end(
+                            *slot,
+                            *bank_id,
+                            broadcast.callback_watermark.load(Ordering::SeqCst),
+                            &mut b_send,
+                        ));
                     }
                 }
             }
@@ -2192,39 +2774,18 @@ impl GrpcService {
         client_indexing.end_session(session, messages_rx.is_none(), commitment);
     }
 
-    /// Waits for the subscription's first request and applies its filter.
-    ///
-    /// # Arguments
-    ///
-    /// * `session` - The client session, whose filter is replaced by the request's.
-    /// * `client_rx` - The client's requests.
-    /// * `cancellation_token` - Cancelled when the server shuts down.
-    ///
-    /// # Returns
-    ///
-    /// The first request's `from_slot`.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientSnapshotReplayError::Cancelled`] if the server shuts down first, and
-    /// [`ClientSnapshotReplayError::ClientGrpcConnectionClosed`] with the [`Disconnect`] if the
-    /// client's request stream ends first.
     async fn client_loop_first_request(
         session: &mut ClientSession,
         client_rx: &mut mpsc::UnboundedReceiver<ClientRequest<(Option<u64>, Filter)>>,
         cancellation_token: &CancellationToken,
-    ) -> Result<Option<u64>, ClientSnapshotReplayError> {
+    ) -> Result<(Option<u64>, Filter), ClientSnapshotReplayError> {
         tokio::select! {
             _ = cancellation_token.cancelled() => {
                 info!("client #{}: cancelled", session.subscriber_id);
                 Err(ClientSnapshotReplayError::Cancelled)
             }
             maybe = client_rx.recv() => match maybe {
-                Some(Ok((from_slot, filter))) => {
-                    session.set_filter(filter);
-                    info!("client #{}: filter updated", session.subscriber_id);
-                    Ok(from_slot)
-                }
+                Some(Ok((from_slot, filter))) => Ok((from_slot, filter)),
                 Some(Err(disconnect)) => Err(ClientSnapshotReplayError::ClientGrpcConnectionClosed(disconnect)),
                 None => Err(ClientSnapshotReplayError::ClientGrpcConnectionClosed(Disconnect::quiet(
                     "client_disconnect",
@@ -2269,7 +2830,7 @@ impl GrpcService {
         from_slot: Slot,
         task_tracker: &TaskTracker,
         client_unresponsive_timeout: Option<Duration>,
-    ) -> Option<broadcast::Receiver<BroadcastedMessage>> {
+    ) -> Option<broadcast::Receiver<crate::order_stream::BroadcastEnvelope>> {
         let fail = |status: Status| {
             let stream_tx = stream_tx.clone();
             task_tracker.spawn(async move {
@@ -2399,10 +2960,12 @@ impl GrpcService {
     }
 
     async fn client_loop_snapshot(
-        session: &ClientSession,
+        session: &mut ClientSession,
         stream_tx: SubscribeSender,
+        client_rx: &mut mpsc::UnboundedReceiver<ClientRequest<(Option<u64>, Filter)>>,
         snapshot_rx: crossbeam_channel::Receiver<Box<Message>>,
         cancellation_token: CancellationToken,
+        b_queue: &LazyOrderQueue,
     ) -> Result<(), ClientSnapshotReplayError> {
         info!(
             "client #{}: going to receive snapshot data",
@@ -2410,36 +2973,78 @@ impl GrpcService {
         );
 
         loop {
-            if cancellation_token.is_cancelled() {
-                info!("client #{}: cancelled", session.subscriber_id);
-                return Err(ClientSnapshotReplayError::Cancelled);
-            }
-            let message = match snapshot_rx.try_recv() {
-                Ok(message) => {
-                    metrics::message_queue_size_dec();
-                    message
+            tokio::select! {
+                _ = cancellation_token.cancelled() => {
+                    info!("client #{}: cancelled", session.subscriber_id);
+                    return Err(ClientSnapshotReplayError::Cancelled);
                 }
-                Err(crossbeam_channel::TryRecvError::Empty) => {
-                    sleep(Duration::from_millis(1)).await;
-                    continue;
-                }
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    info!("client #{}: end of startup", session.subscriber_id);
-                    break;
-                }
-            };
+                maybe = client_rx.recv() => match maybe {
+                    Some(Ok((_from_slot, mut filter_new))) => {
+                        let _admission = filter_new.order_admission.take();
+                        if let Some(raw) = filter_new
+                            .order_source
+                            .as_ref()
+                            .filter(|r| r.order_writes.is_some() || r.order_close.is_some())
+                        {
+                            let rejected = session.order.reject(
+                                raw.order_writes.as_ref(),
+                                yellowstone_grpc_proto::prelude::OrderRejectReason::ScopeCoverageInvalid,
+                                "B startup snapshot unsupported",
+                            );
+                            if b_queue.send(rejected).is_err() {
+                                log::warn!("B startup rejection could not be queued");
+                            }
+                            if raw.order_close.is_some() || raw.ping.is_some() {
+                                continue;
+                            }
+                        }
+                        if let Some(msg) = filter_new.get_pong_msg() {
+                            if stream_tx.send(Ok(msg)).await.is_err() {
+                                error!("client #{}: stream closed", session.subscriber_id);
+                                return Err(ClientSnapshotReplayError::ClientGrpcConnectionClosed(
+                                    Disconnect::quiet("client_closed"),
+                                ));
+                            }
+                            continue;
+                        }
+                        session.set_filter(filter_new);
+                        info!("client #{}: filter updated", session.subscriber_id);
+                    }
+                    Some(Err(disconnect)) => {
+                        return Err(ClientSnapshotReplayError::ClientGrpcConnectionClosed(disconnect));
+                    }
+                    None => {
+                        return Err(ClientSnapshotReplayError::ClientGrpcConnectionClosed(
+                            Disconnect::quiet("client_disconnect"),
+                        ));
+                    }
+                },
+                _ = sleep(Duration::from_millis(1)) => {
+                    loop {
+                        let message = match snapshot_rx.try_recv() {
+                            Ok(message) => {
+                                metrics::message_queue_size_dec();
+                                message
+                            }
+                            Err(crossbeam_channel::TryRecvError::Empty) => break,
+                            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                                info!("client #{}: end of startup", session.subscriber_id);
+                                return Ok(());
+                            }
+                        };
 
-            for message in session.filter.get_updates(&message, None) {
-                if stream_tx.send(Ok(message)).await.is_err() {
-                    error!("client #{}: stream closed", session.subscriber_id);
-                    return Err(ClientSnapshotReplayError::ClientGrpcConnectionClosed(
-                        Disconnect::quiet("client_closed"),
-                    ));
+                        for message in session.filter.get_updates(&message, None) {
+                            if stream_tx.send(Ok(message)).await.is_err() {
+                                error!("client #{}: stream closed", session.subscriber_id);
+                                return Err(ClientSnapshotReplayError::ClientGrpcConnectionClosed(
+                                    Disconnect::quiet("client_closed"),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }
-
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2747,7 +3352,7 @@ impl Geyser for GrpcService {
     /// and [`Status::unavailable`] if the server is shutting down.
     async fn subscribe(
         &self,
-        request: Request<Streaming<SubscribeRequest>>,
+        request: Request<Streaming<crate::order_protocol::OrderSubscribeRequest>>,
     ) -> TonicResult<Response<Self::SubscribeStream>> {
         incr_grpc_method_call_count("subscribe");
 
@@ -2865,6 +3470,7 @@ impl Geyser for GrpcService {
             Arc::clone(&self.dynamic_pre_accounts_program_ids),
             Arc::clone(&self.shm_state),
             self.shm_path.clone(),
+            x_request_snapshot,
         ));
 
         let mut client_session = ClientSession::new(
@@ -2874,6 +3480,15 @@ impl Geyser for GrpcService {
             client_cancellation_token,
             subscription_permit,
         );
+        client_session.owner_reject =
+            OwnerRejectSubscription::new(Arc::clone(&self.owner_reject_registry));
+        client_session.owner_reject_owners = self
+            .config_filter_limits
+            .accounts
+            .owner_reject
+            .iter()
+            .copied()
+            .collect();
         client_session.client_live_tx = Some(client_live_tx);
         self.task_tracker.spawn(Self::client_loop(
             client_session,
@@ -3201,7 +3816,8 @@ impl Geyser for GrpcService {
     ) -> Result<Response<GetVersionResponse>, Status> {
         incr_grpc_method_call_count("get_version");
         Ok(Response::new(GetVersionResponse {
-            version: serde_json::to_string(&GrpcVersionInfo::default()).unwrap(),
+            version: serde_json::to_string(&GrpcVersionInfo::default())
+                .map_err(|error| Status::internal(error.to_string()))?,
         }))
     }
 }
@@ -3234,6 +3850,8 @@ fn asks_for_nothing(request: &SubscribeRequest) -> bool {
         commitment: _,
         accounts_data_slice: _,
         ping: _,
+        order_writes,
+        order_close,
     } = request;
     accounts.is_empty()
         && slots.is_empty()
@@ -3244,6 +3862,8 @@ fn asks_for_nothing(request: &SubscribeRequest) -> bool {
         && entry.is_empty()
         && block_footer.is_empty()
         && from_slot.is_none()
+        && order_writes.is_none()
+        && order_close.is_none()
 }
 
 #[cfg(test)]
@@ -4555,7 +5175,7 @@ mod tests {
         }
 
         async fn wait_broadcast(
-            rx: &mut broadcast::Receiver<BroadcastedMessage>,
+            rx: &mut broadcast::Receiver<crate::order_stream::BroadcastEnvelope>,
             mut found: impl FnMut(&Message) -> bool,
         ) {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -4995,7 +5615,10 @@ mod tests {
                     messages_tx.send(message).unwrap();
                 }
             };
-            async fn wait_confirmed(rx: &mut broadcast::Receiver<BroadcastedMessage>, slot: u64) {
+            async fn wait_confirmed(
+                rx: &mut broadcast::Receiver<crate::order_stream::BroadcastEnvelope>,
+                slot: u64,
+            ) {
                 wait_broadcast(rx, |message| {
                     matches!(
                         message,
@@ -5553,7 +6176,7 @@ mod tests {
         struct Harness {
             messages_tx: mpsc::UnboundedSender<Message>,
             #[allow(dead_code)]
-            broadcast_rx: broadcast::Receiver<BroadcastedMessage>,
+            broadcast_rx: broadcast::Receiver<crate::order_stream::BroadcastEnvelope>,
             deshred_tx: broadcast::Sender<DeshredBroadcastedMessage>,
             deshred_rx: broadcast::Receiver<DeshredBroadcastedMessage>,
             handle: tokio::task::JoinHandle<()>,
@@ -6001,3 +6624,157 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod owner_reject_tests {
+    use {
+        super::*,
+        crate::plugin::filter::fixtures,
+        prost::Message as _,
+        yellowstone_grpc_proto::prelude::{SubscribeRequestFilterAccounts, SubscribeUpdate},
+    };
+
+    fn filter(key: Pubkey, opt_in: bool, commitment: CommitmentLevel) -> Filter {
+        Filter::new(
+            &SubscribeRequest {
+                accounts: HashMap::from([(
+                    "key".to_owned(),
+                    SubscribeRequestFilterAccounts {
+                        account: vec![key.to_string()],
+                        include_owner_rejected: opt_in.then_some(true),
+                        ..Default::default()
+                    },
+                )]),
+                commitment: Some(
+                    yellowstone_grpc_proto::prelude::CommitmentLevel::from(commitment) as i32,
+                ),
+                ..Default::default()
+            },
+            &FilterLimits::default(),
+            &mut fixtures::filter_names(),
+        )
+        .expect("valid owner reject filter")
+    }
+
+    #[test]
+    fn owner_reject_registration_waits_for_consumer_install_and_acknowledges() {
+        let key = Pubkey::new_unique();
+        let registry = Arc::new(OwnerRejectRegistry::default());
+        assert!(!registry.allows(&key, 90));
+        let mut session =
+            ClientSession::new(0, None, String::new(), CancellationToken::new(), None);
+        session.owner_reject = OwnerRejectSubscription::new(Arc::clone(&registry));
+        session.owner_reject_owners = vec![Pubkey::default()];
+        session
+            .install_filter(filter(key, false, CommitmentLevel::Processed))
+            .expect("initial filter");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(filter(key, true, CommitmentLevel::Processed))
+            .expect("queue filter");
+        assert!(
+            !registry.allows(&key, 90),
+            "queued filter must not activate exemption before consumer install"
+        );
+        let ordinary = Message::Account(fixtures::simple_message_account(key, Pubkey::default()));
+        assert_eq!(
+            session.filter.get_updates(&ordinary, None).len(),
+            1,
+            "old filter still active"
+        );
+        let mut flagged = if let Message::Account(account) = &ordinary {
+            (**account).clone()
+        } else {
+            panic!("account");
+        };
+        flagged.owner_reject_exempt = true;
+        let flagged = Message::Account(Arc::new(flagged));
+        assert!(session.filter.get_updates(&flagged, None).is_empty());
+        let ack = session
+            .install_filter(rx.try_recv().expect("new queued filter"))
+            .expect("new filter installation")
+            .expect("opt-in acknowledgement");
+        let encoded = ack.encode_to_vec();
+        assert_eq!(encoded.len(), ack.encoded_len());
+        let decoded = SubscribeUpdate::decode(encoded.as_slice())
+            .expect("decode custom notification encoder");
+        assert_eq!(decoded, ack.as_subscribe_update());
+        let FilteredUpdateOneof::OwnerRejectExemption(ack) = ack.message else {
+            panic!("expected exemption ack");
+        };
+        assert_eq!(ack.accounts[0].active_from_slot, 91);
+        assert_eq!(ack.owner_reject, [Pubkey::default().to_string()]);
+        assert!(registry.allows(&key, 91));
+        assert_eq!(session.filter.get_updates(&flagged, None).len(), 1);
+        session
+            .install_filter(filter(key, false, CommitmentLevel::Processed))
+            .expect("remove exemption");
+        assert!(!registry.allows(&key, 92));
+        assert!(session.filter.get_updates(&flagged, None).is_empty());
+        assert_eq!(session.filter.get_updates(&ordinary, None).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn owner_reject_client_stream_all_commitments_and_disconnect() {
+        for commitment in [
+            CommitmentLevel::Processed,
+            CommitmentLevel::Confirmed,
+            CommitmentLevel::Finalized,
+        ] {
+            let key = Pubkey::new_unique();
+            let registry = Arc::new(OwnerRejectRegistry::default());
+            assert!(!registry.allows(&key, 100));
+            let mut session =
+                ClientSession::new(0, None, String::new(), CancellationToken::new(), None);
+            session.owner_reject = OwnerRejectSubscription::new(Arc::clone(&registry));
+            let (stream_tx, mut stream_rx) = load_aware_channel(100, WeightScales::default());
+            let (client_tx, client_rx) = mpsc::unbounded_channel();
+            let broadcast = SubscriberChannels::new(100, 100, 100);
+            let handle = tokio::spawn(GrpcService::client_loop(
+                session,
+                stream_tx,
+                client_rx,
+                None,
+                broadcast.clone(),
+                None,
+                TaskTracker::new(),
+                None,
+            ));
+            client_tx
+                .send(Ok((None, filter(key, true, commitment))))
+                .expect("queue filter");
+            let ack = tokio::time::timeout(Duration::from_secs(2), stream_rx.recv())
+                .await
+                .expect("ack timeout")
+                .expect("open stream")
+                .expect("valid notification");
+            assert!(matches!(
+                ack.message,
+                FilteredUpdateOneof::OwnerRejectExemption(_)
+            ));
+            assert!(registry.allows(&key, 101));
+            let mut account = fixtures::simple_message_account(key, Pubkey::default());
+            Arc::make_mut(&mut account).owner_reject_exempt = true;
+            broadcast.send(commitment, Arc::new(vec![Message::Account(account)]));
+            let update = tokio::time::timeout(Duration::from_secs(2), stream_rx.recv())
+                .await
+                .expect("account timeout")
+                .expect("open stream")
+                .expect("valid account");
+            assert_eq!(update.as_subscribe_update().filters, ["key"]);
+            assert!(matches!(update.message, FilteredUpdateOneof::Account(_)));
+            drop(client_tx);
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("disconnect timeout")
+                .expect("client task completed");
+            assert!(
+                !registry.allows(&key, 102),
+                "disconnect releases all exemptions"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "order_source_tests.rs"]
+mod order_writes_v1;

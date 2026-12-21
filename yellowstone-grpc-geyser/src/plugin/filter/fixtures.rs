@@ -102,6 +102,7 @@ pub fn message_account(account: MessageAccountInfo) -> Arc<MessageAccount> {
         account,
         slot: 100,
         is_startup: false,
+        owner_reject_exempt: false,
         created_at: Timestamp::default(),
         bank_id: Some(100),
     })
@@ -274,6 +275,7 @@ pub fn message_transaction(
             pre_encoded: OnceLock::new(),
             token_owners_all: OnceLock::new(),
             token_owners_changed: OnceLock::new(),
+            order_permissions: OnceLock::new(),
         },
         slot: 100,
         created_at: Timestamp::default(),

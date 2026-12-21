@@ -4,7 +4,7 @@ use {
         config::Config,
         contact_info::ContactInfoNotification,
         file_watcher::FileWatcher,
-        grpc::GrpcService,
+        grpc::{GrpcService, SubscriberChannels},
         metrics::{self, incr_geyser_event_dropped, PrometheusService},
         plugin::{
             filter::limits::FilterLimits,
@@ -14,6 +14,7 @@ use {
                 MessageDeshredUpdateParent, MessageEntry, MessageEntryUpdateParent, MessageSlot,
                 MessageTransaction,
             },
+            owner_reject::OwnerRejectRegistry,
             shm::ShmSubscriptionState,
         },
         stream::tokio::BatchStreamUnboundedReceiver,
@@ -64,12 +65,14 @@ pub struct PluginInner {
     snapshot_channel_closed: AtomicBool,
     filter_limits: FilterLimits,
     grpc_channel: mpsc::UnboundedSender<Message>, // geyser_loop
+    broadcast_channel: SubscriberChannels,
     deshred_channel: broadcast::Sender<Message>,  // deshred_client_loop
     contact_info_channel: mpsc::UnboundedSender<ContactInfoNotification>,
     blocks_meta_tx: Option<mpsc::UnboundedSender<Message>>,
     dynamic_pre_accounts_program_ids: Arc<ArcSwap<HashSet<Pubkey>>>,
     pub shm_state: Arc<ArcSwap<ShmSubscriptionState>>,
     pub shm_path: Option<String>,
+    owner_reject_registry: Arc<OwnerRejectRegistry>,
     plugin_cancellation_token: CancellationToken,
     plugin_task_tracker: TaskTracker,
     file_watcher: Arc<FileWatcher>,
@@ -80,6 +83,7 @@ pub struct PluginInner {
 impl PluginInner {
     // Sends messages to the geyser_loop
     fn send_message(&self, message: Message) {
+        self.broadcast_channel.observe_callback(message.get_slot());
         if self.grpc_channel.send(message).is_ok() {
             metrics::message_queue_size_inc();
         }
@@ -87,6 +91,7 @@ impl PluginInner {
 
     // Sends messages to the deshred subscribers if their filter allows it.
     fn send_deshred_message(&self, message: Message) {
+        self.broadcast_channel.observe_callback(message.get_slot());
         if let Ok(count) = self.deshred_channel.send(message) {
             metrics::deshred_queue_size_inc(count as i64);
         }
@@ -289,12 +294,14 @@ impl GeyserPlugin for Plugin {
             snapshot_channel_closed: AtomicBool::new(false),
             filter_limits,
             grpc_channel: grpc_channel_tx,
+            broadcast_channel: grpc_service_result.broadcast,
             deshred_channel: grpc_service_result.deshred_broadcast_tx,
             contact_info_channel: grpc_service_result.contact_info_tx,
             blocks_meta_tx: grpc_service_result.blocks_meta_tx,
             dynamic_pre_accounts_program_ids,
             shm_state,
             shm_path,
+            owner_reject_registry: grpc_service_result.owner_reject_registry,
             plugin_cancellation_token,
             plugin_task_tracker,
             file_watcher,
@@ -338,6 +345,7 @@ impl GeyserPlugin for Plugin {
         slot: u64,
     ) -> PluginResult<()> {
         self.with_inner(|inner| {
+            inner.broadcast_channel.observe_callback(slot);
             let account = match account {
                 ReplicaAccountInfoVersions::V0_0_1(_info) => {
                     unreachable!("ReplicaAccountInfoVersions::V0_0_1 is not supported")
@@ -386,6 +394,7 @@ impl GeyserPlugin for Plugin {
         bank_id: BankId,
     ) -> PluginResult<()> {
         self.with_inner(|inner| {
+            inner.broadcast_channel.observe_callback(slot);
             let account = match account {
                 ReplicaAccountInfoVersions::V0_0_1(_info) => {
                     unreachable!("ReplicaAccountInfoVersions::V0_0_1 is not supported")
@@ -400,9 +409,19 @@ impl GeyserPlugin for Plugin {
             };
 
             if let Ok(owner) = Pubkey::try_from(account.owner) {
-                // Drop accounts from owners in the drop list, even during startup.
+                // Only explicitly registered live accounts can bypass the owner drop.
                 if inner.filter_limits.accounts.owner_reject.contains(&owner) {
-                    incr_geyser_event_dropped("account");
+                    let pubkey = Pubkey::try_from(account.pubkey)
+                        .map_err(|error| GeyserPluginError::Custom(Box::new(error)))?;
+                    if inner.owner_reject_registry.allows(&pubkey, slot) {
+                        // Exempt updates are gRPC-only; never mirror them to SHM.
+                        let mut message =
+                            MessageAccount::from_geyser(account, slot, false, Some(bank_id));
+                        message.owner_reject_exempt = true;
+                        inner.send_message(Message::Account(Arc::new(message)));
+                    } else {
+                        incr_geyser_event_dropped("account");
+                    }
                     return Ok(());
                 }
             }
