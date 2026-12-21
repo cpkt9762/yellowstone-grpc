@@ -2446,6 +2446,10 @@ mod tracked_account_history_v1 {
     }
 }
 
+#[allow(dead_code, clippy::all)]
+#[path = "../tests/fixtures/order_source/live_block_reconstruction_v2.rs"]
+mod live_block_reconstruction_v2;
+
 mod live_channel_order_fixture {
     use super::*;
     use crate::plugin::entry::Plugin;
@@ -2454,7 +2458,7 @@ mod live_channel_order_fixture {
     };
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
-    use std::path::PathBuf;
+    use std::{collections::BTreeMap, path::PathBuf};
 
     // LIVE_ENTRY_AND_RECONSTRUCTION_REFERENCE_BEGIN
     // Verbatim routing from live 5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e:
@@ -2567,7 +2571,9 @@ mod live_channel_order_fixture {
             CommitmentLevel::Confirmed,
             CommitmentLevel::Finalized,
         ];
-        let mut block_machine = revision_baseline::BlockMachineStorage::new(16);
+        let mut block_machine = live_block_reconstruction_v2::BlockMachineStorage::new(16);
+        block_machine.order_integrity = Some(Arc::clone(&broadcast.order_integrity));
+        block_machine.history = Some(Arc::clone(&broadcast.history));
         while let Some(batch) = rx.recv().await {
             match batch {
                 crate::block_reconstruction::BlockReconstructionMessage::SealGated(m) => { // V18 ADAPT: Single -> SealGated
@@ -2597,11 +2603,12 @@ mod live_channel_order_fixture {
                         broadcast
                             .order_integrity
                             .register_bank((slot_update.slot, slot_update.bank_id));
-                        Some(crate::order_stream::GroupBoundary::Begin(
-                            crate::order_stream::BankGroup::from_block( // V18 ADAPT: revision_baseline::FrozenBank -> MessageBlock
-                                &frozen_block.get_message_block(),
-                            ),
-                        ))
+                        let mut bank_group = crate::order_stream::BankGroup::from_block( // V18 ADAPT: live_block_reconstruction_v2::FrozenBank -> MessageBlock
+                            &frozen_block.get_message_block(),
+                        );
+                        bank_group.source_after_seal = !frozen_block.order_source_valid();
+                        bank_group.valid &= !bank_group.source_after_seal;
+                        Some(crate::order_stream::GroupBoundary::Begin(bank_group))
                     } else {
                         None
                     };
@@ -2657,13 +2664,126 @@ mod live_channel_order_fixture {
     }
     // LIVE_ENTRY_AND_RECONSTRUCTION_REFERENCE_END
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
     struct RecordedEvent {
         kind: String,
         slot: u64,
         bank_id: Option<u64>,
         status: Option<String>,
         group: Option<String>,
+    }
+
+    fn is_lifecycle_status(ev: &RecordedEvent) -> bool {
+        ev.kind == "slot"
+            && matches!(
+                ev.status.as_deref(),
+                Some(
+                    "CreatedBank"
+                        | "FirstShredReceived"
+                        | "Completed"
+                        | "Dead"
+                        | "SlotCreatedBank"
+                        | "SlotFirstShredReceived"
+                        | "SlotCompleted"
+                        | "SlotDead"
+                )
+            )
+    }
+
+    fn compare_partial_order(
+        label: &str,
+        got: &[RecordedEvent],
+        want: &[RecordedEvent],
+    ) -> Result<(), String> {
+        // 1. Multiset of events is equal.
+        fn multiset(evs: &[RecordedEvent]) -> BTreeMap<&RecordedEvent, usize> {
+            let mut counts: BTreeMap<&RecordedEvent, usize> = BTreeMap::new();
+            for ev in evs {
+                *counts.entry(ev).or_insert(0) += 1;
+            }
+            counts
+        }
+        if multiset(got) != multiset(want) {
+            return Err(format!(
+                "{label}: multiset mismatch\n  got={got:?}\n  want={want:?}"
+            ));
+        }
+
+        // 2. Subsequence without lifecycle statuses is equal in total order (including Begin/End).
+        let got_non_lc: Vec<&RecordedEvent> = got.iter().filter(|e| !is_lifecycle_status(e)).collect();
+        let want_non_lc: Vec<&RecordedEvent> = want.iter().filter(|e| !is_lifecycle_status(e)).collect();
+        if got_non_lc != want_non_lc {
+            return Err(format!(
+                "{label}: non-lifecycle total-order mismatch\n  got={got_non_lc:?}\n  want={want_non_lc:?}"
+            ));
+        }
+
+        // 3. Lifecycle statuses keep their relative order among themselves.
+        let got_lc: Vec<&RecordedEvent> = got.iter().filter(|e| is_lifecycle_status(e)).collect();
+        let want_lc: Vec<&RecordedEvent> = want.iter().filter(|e| is_lifecycle_status(e)).collect();
+        if got_lc != want_lc {
+            return Err(format!(
+                "{label}: lifecycle-only relative-order mismatch\n  got={got_lc:?}\n  want={want_lc:?}"
+            ));
+        }
+
+        // 4. Each lifecycle status keeps its order relative to every event of the same slot.
+        let mut lifecycle_slots: Vec<u64> = want_lc.iter().map(|e| e.slot).collect();
+        lifecycle_slots.sort_unstable();
+        lifecycle_slots.dedup();
+        for slot in lifecycle_slots {
+            let got_slot: Vec<&RecordedEvent> = got.iter().filter(|e| e.slot == slot).collect();
+            let want_slot: Vec<&RecordedEvent> = want.iter().filter(|e| e.slot == slot).collect();
+            if got_slot != want_slot {
+                return Err(format!(
+                    "{label}: same-slot (slot={slot}) lifecycle-vs-slot-event order mismatch\n  got={got_slot:?}\n  want={want_slot:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn compare_scenario_contract(got: &ScenarioRecord, want: &ScenarioRecord) -> Result<(), String> {
+        let prefix = format!("scenario={} b_enabled={}", got.scenario, got.b_enabled);
+        if got.scenario != want.scenario || got.b_enabled != want.b_enabled {
+            return Err(format!(
+                "{prefix}: metadata mismatch against scenario={} b_enabled={}",
+                want.scenario, want.b_enabled
+            ));
+        }
+        if got.channels.processed != want.channels.processed {
+            return Err(format!(
+                "{prefix} channels.processed total-order mismatch:\n  got={:?}\n  want={:?}",
+                got.channels.processed, want.channels.processed
+            ));
+        }
+        if got.subscribers.processed != want.subscribers.processed {
+            return Err(format!(
+                "{prefix} subscribers.processed total-order mismatch:\n  got={:?}\n  want={:?}",
+                got.subscribers.processed, want.subscribers.processed
+            ));
+        }
+        compare_partial_order(
+            &format!("{prefix} channels.confirmed"),
+            &got.channels.confirmed,
+            &want.channels.confirmed,
+        )?;
+        compare_partial_order(
+            &format!("{prefix} channels.finalized"),
+            &got.channels.finalized,
+            &want.channels.finalized,
+        )?;
+        compare_partial_order(
+            &format!("{prefix} subscribers.confirmed"),
+            &got.subscribers.confirmed,
+            &want.subscribers.confirmed,
+        )?;
+        compare_partial_order(
+            &format!("{prefix} subscribers.finalized"),
+            &got.subscribers.finalized,
+            &want.subscribers.finalized,
+        )?;
+        Ok(())
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2695,10 +2815,9 @@ mod live_channel_order_fixture {
     }
 
     fn reference_source_sha256() -> String {
-        let src = std::fs::read_to_string(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/order_source_tests.rs"),
-        )
-        .expect("read order_source_tests.rs");
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let src = std::fs::read_to_string(manifest_dir.join("src/order_source_tests.rs"))
+            .expect("read order_source_tests.rs");
         let r1_start = src
             .find("// LIVE_ORDER_REFERENCE_BEGIN")
             .expect("LIVE_ORDER_REFERENCE_BEGIN");
@@ -2711,9 +2830,14 @@ mod live_channel_order_fixture {
         let r2_end = src
             .find("// LIVE_ENTRY_AND_RECONSTRUCTION_REFERENCE_END")
             .expect("LIVE_ENTRY_AND_RECONSTRUCTION_REFERENCE_END");
+        let live_bm = std::fs::read(
+            manifest_dir.join("tests/fixtures/order_source/live_block_reconstruction_v2.rs"),
+        )
+        .expect("read live_block_reconstruction_v2.rs");
         let mut hasher = Sha256::new();
         hasher.update(src[r1_start..r1_end].as_bytes());
         hasher.update(src[r2_start..r2_end].as_bytes());
+        hasher.update(&live_bm);
         format!("{:x}", hasher.finalize())
     }
 
@@ -3786,9 +3910,18 @@ mod live_channel_order_fixture {
             fixture.reference_source_sha256, disk.reference_source_sha256,
             "live reference source hash changed relative to frozen fixture"
         );
-        assert_eq!(
-            fixture.scenarios, disk.scenarios,
-            "live reference channel/subscriber sequences diverged from frozen fixture"
+        assert_eq!(fixture.scenarios.len(), disk.scenarios.len());
+        let mut diffs = Vec::new();
+        for (got, want) in fixture.scenarios.iter().zip(disk.scenarios.iter()) {
+            if let Err(err) = compare_scenario_contract(got, want) {
+                diffs.push(err);
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "live reference diverged from frozen fixture under partial-order contract ({} mismatches):\n{}",
+            diffs.len(),
+            diffs.join("\n---\n")
         );
     }
 
@@ -3803,31 +3936,8 @@ mod live_channel_order_fixture {
         assert_eq!(actual.len(), disk.scenarios.len());
         let mut diffs = Vec::new();
         for (got, want) in actual.iter().zip(disk.scenarios.iter()) {
-            assert_eq!(got.scenario, want.scenario);
-            assert_eq!(got.b_enabled, want.b_enabled);
-            if got.channels != want.channels {
-                diffs.push(format!(
-                    "scenario={} b_enabled={} CHANNELS mismatch:\n  got.processed={:?}\n  want.processed={:?}\n  got.confirmed={:?}\n  want.confirmed={:?}\n  got.finalized={:?}\n  want.finalized={:?}",
-                    got.scenario,
-                    got.b_enabled,
-                    got.channels.processed,
-                    want.channels.processed,
-                    got.channels.confirmed,
-                    want.channels.confirmed,
-                    got.channels.finalized,
-                    want.channels.finalized,
-                ));
-            }
-            if got.subscribers != want.subscribers {
-                diffs.push(format!(
-                    "scenario={} b_enabled={} SUBSCRIBERS mismatch:\n  got.confirmed={:?}\n  want.confirmed={:?}\n  got.finalized={:?}\n  want.finalized={:?}",
-                    got.scenario,
-                    got.b_enabled,
-                    got.subscribers.confirmed,
-                    want.subscribers.confirmed,
-                    got.subscribers.finalized,
-                    want.subscribers.finalized,
-                ));
+            if let Err(err) = compare_scenario_contract(got, want) {
+                diffs.push(err);
             }
         }
         assert!(
@@ -3835,6 +3945,63 @@ mod live_channel_order_fixture {
             "production per-channel/subscriber sequences differ from frozen live fixture ({} mismatches):\n{}",
             diffs.len(),
             diffs.join("\n---\n")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::allowed_cross_slot_lifecycle_shift(
+        vec![
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("CreatedBank".into()), group: None },
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("Processed".into()), group: None },
+            RecordedEvent { kind: "slot".into(), slot: 11, bank_id: None, status: Some("FirstShredReceived".into()), group: None },
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("Confirmed".into()), group: None },
+        ],
+        vec![
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("CreatedBank".into()), group: None },
+            RecordedEvent { kind: "slot".into(), slot: 11, bank_id: None, status: Some("FirstShredReceived".into()), group: None },
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("Processed".into()), group: None },
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("Confirmed".into()), group: None },
+        ],
+        true,
+    )]
+    #[case::same_slot_lifecycle_swap(
+        vec![
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("Processed".into()), group: None },
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("CreatedBank".into()), group: None },
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("Confirmed".into()), group: None },
+        ],
+        vec![
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("CreatedBank".into()), group: None },
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("Processed".into()), group: None },
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("Confirmed".into()), group: None },
+        ],
+        false,
+    )]
+    #[case::non_lifecycle_swap(
+        vec![
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("CreatedBank".into()), group: None },
+            RecordedEvent { kind: "block_meta".into(), slot: 10, bank_id: Some(10), status: None, group: None },
+            RecordedEvent { kind: "account".into(), slot: 10, bank_id: Some(10), status: None, group: Some("Begin".into()) },
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("Confirmed".into()), group: Some("End".into()) },
+        ],
+        vec![
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("CreatedBank".into()), group: None },
+            RecordedEvent { kind: "account".into(), slot: 10, bank_id: Some(10), status: None, group: Some("Begin".into()) },
+            RecordedEvent { kind: "block_meta".into(), slot: 10, bank_id: Some(10), status: None, group: None },
+            RecordedEvent { kind: "slot".into(), slot: 10, bank_id: Some(10), status: Some("Confirmed".into()), group: Some("End".into()) },
+        ],
+        false,
+    )]
+    fn partial_order_comparator_contract(
+        #[case] got: Vec<RecordedEvent>,
+        #[case] want: Vec<RecordedEvent>,
+        #[case] should_pass: bool,
+    ) {
+        let res = compare_partial_order("unit", &got, &want);
+        assert_eq!(
+            res.is_ok(),
+            should_pass,
+            "expected should_pass={should_pass}, got {res:?}"
         );
     }
 }

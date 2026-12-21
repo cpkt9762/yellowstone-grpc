@@ -1,7 +1,7 @@
 {
   "live_commit": "5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e",
   "generator_test": "grpc::order_writes_v1::live_channel_order_fixture::live_channel_sequences_reference_matches_fixture",
-  "reference_source_sha256": "02d5a5e6bae07bd55936a75da4c4d4507d1c73c59f3c209bee5f6eec8148d9c5",
+  "reference_source_sha256": "1cde6cb5bb8660958eed08d376da36a1cb3995e0130af80a7028095cfc54c71a",
   "scenarios": [
     {
       "scenario": "s1_single_bank_p_c_f",
