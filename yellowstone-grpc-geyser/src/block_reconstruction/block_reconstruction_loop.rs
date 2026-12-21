@@ -461,18 +461,21 @@ impl GrpcService {
         }
     }
 
-    /// Takes `messages` into `block_machine` and sends the banks they complete, at each level
-    /// they reach. The [`BankThread`] frees the banks of the slots evicted in the pass, since
-    /// freeing a whole bank takes milliseconds, and builds the key indexes of the banks sealed in
-    /// it.
+    /// Takes `messages` into `block_machine` one at a time and sends the banks they complete, at
+    /// each level they reach. The [`BankThread`] frees the banks of the slots evicted in the pass,
+    /// since freeing a whole bank takes milliseconds, and builds the key indexes of the banks
+    /// sealed in it.
     ///
-    /// The lifecycle statuses of a raw batch, except [`CreatedBank`](SlotStatus::CreatedBank), go
-    /// to confirmed and finalized as they land. Every batch waits for the end of the pass. Then
-    /// the confirmed and finalized ones, in [`BroadcastPosition::held_batches`], go out through
-    /// `owner_indexes` in order. The processed ones, in [`BroadcastPosition::held_relays`], go on
-    /// the relay to [`GrpcService::geyser_loop`] last: the relay wakes geyser_loop into this
-    /// worker's LIFO slot, where it waits for whatever the pass does after it. A pass that seals
-    /// a bank at processed relays them first instead, and lets geyser_loop run with
+    /// All four non-commitment lifecycle statuses (`CreatedBank`, `FirstShredReceived`,
+    /// `Completed`, `Dead`) in a raw batch are forwarded to confirmed and finalized in arrival
+    /// order through [`BroadcastPosition`] and [`OwnerIndexes`]. Ready banks are popped after each
+    /// message so lifecycle statuses interleave with sealed-bank output in arrival order. Every
+    /// batch waits for the end of the pass. Then the confirmed and finalized ones, in
+    /// [`BroadcastPosition::held_batches`], go out through `owner_indexes` in order. The processed
+    /// ones, in [`BroadcastPosition::held_relays`], go on the relay to
+    /// [`GrpcService::geyser_loop`] last: the relay wakes geyser_loop into this worker's LIFO
+    /// slot, where it waits for whatever the pass does after it. A pass that seals a bank at
+    /// processed relays them first instead, and lets geyser_loop run with
     /// [`let_woken_task_run_first`] before its confirmed and finalized sends, so a block meta at
     /// processed never waits for their delivery.
     ///
@@ -498,39 +501,43 @@ impl GrpcService {
         position: &mut BroadcastPosition,
         messages: impl Iterator<Item = BlockReconstructionMessage>,
     ) -> bool {
-        const ALL_COMMITMENT_LEVELS: [CommitmentLevel; 3] = [
-            CommitmentLevel::Processed,
-            CommitmentLevel::Confirmed,
-            CommitmentLevel::Finalized,
-        ];
-
-        for messages in messages {
-            match messages {
-                BlockReconstructionMessage::BroadcastBatch(messages) => {
-                    let mut lifecycle_statuses = Vec::new();
-                    for message in messages.iter() {
+        let mut sealed_at_processed = false;
+        for item in messages {
+            match item {
+                BlockReconstructionMessage::BroadcastBatch(batch) => {
+                    for message in batch.iter() {
                         if let Message::Slot(slot_message) = message {
                             metrics::update_slot_plugin_status(
                                 slot_message.status,
                                 slot_message.slot,
                             );
-                            if slot_message.status != SlotStatus::CreatedBank {
-                                lifecycle_statuses.push(message.clone());
+                            if matches!(
+                                slot_message.status,
+                                SlotStatus::CreatedBank
+                                    | SlotStatus::FirstShredReceived
+                                    | SlotStatus::Completed
+                                    | SlotStatus::Dead
+                            ) {
+                                let status_batch = Arc::new(vec![message.clone()]);
+                                position
+                                    .send(CommitmentLevel::Confirmed, Arc::clone(&status_batch));
+                                position.send(CommitmentLevel::Finalized, status_batch);
                             }
                         }
 
                         block_machine.add(message.clone());
-                    }
-                    if !lifecycle_statuses.is_empty() {
-                        let lifecycle_statuses = Arc::new(lifecycle_statuses);
-                        position.send(CommitmentLevel::Confirmed, Arc::clone(&lifecycle_statuses));
-                        position.send(CommitmentLevel::Finalized, lifecycle_statuses);
+                        Self::drain_ready_blocks(
+                            block_machine,
+                            owner_indexes,
+                            position,
+                            &mut sealed_at_processed,
+                        );
                     }
                     for waiting in position.waiting_next_taken_in.drain(..) {
-                        let _ = waiting.send(Arc::clone(&messages));
+                        let _ = waiting.send(Arc::clone(&batch));
                     }
                     // A replay cut: the last batch geyser_loop broadcast before handing it over.
-                    position.last_taken_in = Some(messages);
+                    position.last_taken_in = Some(batch);
                 }
                 BlockReconstructionMessage::SealGated(message) => {
                     // Never a cut: it was not broadcast, so it reaches no live receiver. What
@@ -540,20 +547,55 @@ impl GrpcService {
                     }
 
                     block_machine.add(message);
+                    Self::drain_ready_blocks(
+                        block_machine,
+                        owner_indexes,
+                        position,
+                        &mut sealed_at_processed,
+                    );
                 }
             }
         }
+        if sealed_at_processed && !position.held_batches.is_empty() {
+            position.relay_held_batches(relay_tx);
+            let_woken_task_run_first().await;
+        }
+        for (commitment_level, held_batch, group) in position.held_batches.drain(..) {
+            owner_indexes.send_group(commitment_level, held_batch, group);
+        }
+        bank_thread.hand_over_banks(block_machine);
 
-        let mut sealed_at_processed = false;
+        if let Some(min_slot) = block_machine.min_replayable_slot() {
+            position
+                .sent_at_processed
+                .retain(|_, slot| *slot >= min_slot);
+        }
+        position.relay_held_batches(relay_tx)
+    }
+
+    /// Drains every ready bank from `block_machine` and queues its channel outputs in live
+    /// `5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e` order: bank data (at Confirmed/Finalized, no
+    /// `CreatedBank` prefix), then `[Block, BlockFooter?, BlockMeta]` on the reached channel, then
+    /// `[status(L)]` on all three channels (with `GroupBoundary::End` only on Confirmed when
+    /// `L == Confirmed`).
+    fn drain_ready_blocks(
+        block_machine: &mut BlockMachineStorage,
+        owner_indexes: &OwnerIndexes,
+        position: &mut BroadcastPosition,
+        sealed_at_processed: &mut bool,
+    ) {
+        const ALL_COMMITMENT_LEVELS: [CommitmentLevel; 3] = [
+            CommitmentLevel::Processed,
+            CommitmentLevel::Confirmed,
+            CommitmentLevel::Finalized,
+        ];
+
         while let Some((slot_update, frozen_block)) = block_machine.pop_ready_block() {
             let commitment_level = match slot_update.commitment {
                 solana_commitment_config::CommitmentLevel::Processed => CommitmentLevel::Processed,
                 solana_commitment_config::CommitmentLevel::Confirmed => CommitmentLevel::Confirmed,
                 solana_commitment_config::CommitmentLevel::Finalized => CommitmentLevel::Finalized,
             };
-            // At processed the bank's data, CreatedBank included, already went out as it arrived.
-            // At confirmed and finalized this is the first time the bank goes out on that
-            // channel: its CreatedBank, then its data.
             let broadcast = owner_indexes.passthrough_channels();
             if commitment_level == CommitmentLevel::Confirmed {
                 broadcast
@@ -561,10 +603,6 @@ impl GrpcService {
                     .authoritative((slot_update.slot, slot_update.bank_id));
             }
             if commitment_level != CommitmentLevel::Processed {
-                position.send(
-                    commitment_level,
-                    Arc::new(vec![Message::Slot(frozen_block.created_bank())]),
-                );
                 let group = if commitment_level == CommitmentLevel::Confirmed
                     && (broadcast.order_integrity.has_watchers() || broadcast.history.enabled())
                 {
@@ -587,7 +625,7 @@ impl GrpcService {
                 };
                 position.send_group(commitment_level, frozen_block.messages(), group);
             } else {
-                sealed_at_processed = true;
+                *sealed_at_processed = true;
                 position
                     .sent_at_processed
                     .insert(frozen_block.bank_id(), slot_update.slot);
@@ -601,72 +639,40 @@ impl GrpcService {
             block_messages.push(Message::BlockMeta(frozen_block.get_block_meta()));
             position.send(commitment_level, Arc::new(block_messages));
 
-            // A status goes out on a channel only after the bank's content went out on it. The
-            // lower channels have it already: they get just this status. This channel gets it
-            // now: it gets every status up to this one, in order. The higher channels get them
-            // when the bank reaches them.
             #[cfg(not(test))]
             let created_at = Timestamp::from(SystemTime::now());
             #[cfg(test)]
             let created_at = broadcast
                 .revision_timestamp
                 .unwrap_or_else(|| Timestamp::from(SystemTime::now()));
-            let status = |status| {
-                Message::Slot(Arc::new(MessageSlot {
-                    slot: slot_update.slot,
-                    parent: slot_update.parent_slot,
-                    status,
-                    dead_error: None,
-                    created_at,
-                    bank_id: Some(slot_update.bank_id),
-                }))
+            let slot_status = match commitment_level {
+                CommitmentLevel::Processed => SlotStatus::Processed,
+                CommitmentLevel::Confirmed => SlotStatus::Confirmed,
+                CommitmentLevel::Finalized => SlotStatus::Finalized,
             };
-            let reached = ALL_COMMITMENT_LEVELS
-                .iter()
-                .position(|level| *level == commitment_level)
-                .expect("one of all commitment levels");
-            const ALL_COMMITMENT_STATUSES: [SlotStatus; 3] = [
-                SlotStatus::Processed,
-                SlotStatus::Confirmed,
-                SlotStatus::Finalized,
-            ];
-            let this_status = Arc::new(vec![status(ALL_COMMITMENT_STATUSES[reached])]);
-            for channel in &ALL_COMMITMENT_LEVELS[..reached] {
-                position.send(*channel, Arc::clone(&this_status));
-            }
-            let statuses_so_far = if reached == 0 {
-                this_status
-            } else {
-                Arc::new(
-                    ALL_COMMITMENT_STATUSES[..=reached]
-                        .iter()
-                        .map(|level| status(*level))
-                        .collect(),
-                )
-            };
-            let end_group = ((broadcast.order_integrity.has_watchers()
+            let status_messages = Arc::new(vec![Message::Slot(Arc::new(MessageSlot {
+                slot: slot_update.slot,
+                parent: slot_update.parent_slot,
+                status: slot_status,
+                dead_error: None,
+                created_at,
+                bank_id: Some(slot_update.bank_id),
+            }))]);
+            let mut end_group = ((broadcast.order_integrity.has_watchers()
                 || broadcast.history.enabled())
                 && commitment_level == CommitmentLevel::Confirmed)
                 .then_some(crate::order_stream::GroupBoundary::End {
                     slot: slot_update.slot,
                     bank_id: slot_update.bank_id,
                 });
-            position.send_group(commitment_level, statuses_so_far, end_group);
+            for channel in ALL_COMMITMENT_LEVELS {
+                let group = if channel == CommitmentLevel::Confirmed {
+                    end_group.take()
+                } else {
+                    None
+                };
+                position.send_group(channel, Arc::clone(&status_messages), group);
+            }
         }
-        if sealed_at_processed && !position.held_batches.is_empty() {
-            position.relay_held_batches(relay_tx);
-            let_woken_task_run_first().await;
-        }
-        for (commitment_level, held_batch, group) in position.held_batches.drain(..) {
-            owner_indexes.send_group(commitment_level, held_batch, group);
-        }
-        bank_thread.hand_over_banks(block_machine);
-
-        if let Some(min_slot) = block_machine.min_replayable_slot() {
-            position
-                .sent_at_processed
-                .retain(|_, slot| *slot >= min_slot);
-        }
-        position.relay_held_batches(relay_tx)
     }
 }

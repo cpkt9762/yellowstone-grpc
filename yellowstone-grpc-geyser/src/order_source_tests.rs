@@ -900,7 +900,26 @@ async fn revision_r1_zero_b_callback_pipeline_matches_3a3d1cd_without_order_work
             ))
         };
         for m in revision_callbacks(10, 10) {
+            let live_lifecycle = baseline
+                && matches!(
+                    &m,
+                    Message::Slot(s)
+                        if matches!(
+                            s.status,
+                            SlotStatus::CreatedBank
+                                | SlotStatus::FirstShredReceived
+                                | SlotStatus::Completed
+                                | SlotStatus::Dead
+                        )
+                );
+            let live_msg = live_lifecycle.then(|| m.clone());
             tx.send(m).expect("callback queue");
+            if let Some(lifecycle_msg) = live_msg {
+                // LIVE ENTRY ROUTING (5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e entry.rs:541-550/589-597)
+                let messages = Arc::new(vec![lifecycle_msg]);
+                b.send(CommitmentLevel::Confirmed, Arc::clone(&messages));
+                b.send(CommitmentLevel::Finalized, messages);
+            }
         }
         drop(tx);
         let mut result = Vec::new();

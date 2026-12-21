@@ -5499,6 +5499,14 @@ mod tests {
                 |message| matches!(message, Message::Transaction(tx) if tx.slot == PARTIAL_SLOT),
             )
             .await;
+            // Ensure PARTIAL_SLOT's arrival-forwarded CreatedBank has also landed on Confirmed
+            // before the client subscribes, matching live 5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e
+            // (`plugin/entry.rs:541-550`) where CreatedBank is broadcast on arrival.
+            wait_broadcast(
+                &mut confirmed_rx,
+                |message| matches!(message, Message::Slot(status) if status.slot == PARTIAL_SLOT && status.status == SlotStatus::CreatedBank),
+            )
+            .await;
 
             let (client_tx, client_rx) = mpsc::unbounded_channel();
             let (stream_tx, mut stream_rx) = load_aware_channel(1024, WeightScales::default());
@@ -5746,16 +5754,19 @@ mod tests {
             );
         }
 
-        /// The replayed slot's CreatedBank comes from the replay. The partial slot's comes at
-        /// confirmed with the rest of its content, once, as the plugin received it.
+        /// The replayed slot's CreatedBank comes from the replay. Under the restored live
+        /// `5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e` contract, `PARTIAL_SLOT`'s CreatedBank was
+        /// broadcast to Confirmed on arrival before the client connected (`plugin/entry.rs:541-550`),
+        /// Confirmed `from_slot` replay does not replay unsealed partial banks (`grpc.rs:1908-1950`),
+        /// and sealing at Confirmed does not re-emit CreatedBank (`grpc.rs:1833-1878`).
         #[tokio::test]
         async fn confirmed_client_gets_the_whole_partial_slot() {
             let received = subscribe_during_partial_slot(CommitmentLevelProto::Confirmed).await;
             assert_eq!(received.transactions, EVERY_TRANSACTION);
-            assert_eq!(
-                received.created_banks,
-                [(REPLAYED_SLOT, CREATED_AT), (PARTIAL_SLOT, CREATED_AT)]
-            );
+            // Live 5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e: `plugin/entry.rs:541-550` broadcasts
+            // CreatedBank at arrival, `grpc.rs:1908-1950` replays only sealed slots at Confirmed,
+            // and `grpc.rs:1833-1878` emits frozen messages without a CreatedBank prefix at seal.
+            assert_eq!(received.created_banks, [(REPLAYED_SLOT, CREATED_AT)]);
         }
 
         const SEALED_SLOT: u64 = PARTIAL_SLOT;
@@ -6216,33 +6227,63 @@ mod tests {
             order
         }
 
-        /// At every commitment, a bank's content comes first, then its block meta, then its
-        /// statuses: Processed, Confirmed, Finalized. CreatedBank, FirstShredReceived and Dead
-        /// reach every commitment.
+        /// Under the restored live `5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e` contract, lifecycle
+        /// statuses (`Dead`, `FirstShredReceived`, `CreatedBank`) reach every commitment at
+        /// arrival (`plugin/entry.rs:541-550, 589-597`), and each commitment seal emits its own
+        /// status to all three channels (`grpc.rs:1833-1878`), while bank data/meta are emitted
+        /// when the bank reaches that channel's commitment.
         ///
         /// ```text
         /// time ─────────────────────────────────────────────────────────────►
         /// processed:  Dead FirstShred CreatedBank tx entry meta  P  C  F
-        /// confirmed:  Dead FirstShred CreatedBank tx entry meta  P  C  F
-        /// finalized:  Dead FirstShred CreatedBank tx entry meta  P  C  F
+        /// confirmed:  Dead FirstShred CreatedBank  P  tx entry meta  C  F
+        /// finalized:  Dead FirstShred CreatedBank  P  C  tx entry meta  F
         /// ```
         #[tokio::test]
         async fn live_order_is_content_then_meta_then_statuses_at_every_commitment() {
-            let bank = [
-                "CreatedBank",
-                "tx",
-                "entry",
-                "meta",
-                "Processed",
-                "Confirmed",
-                "Finalized",
+            // Live 5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e (`plugin/entry.rs:541-550, 589-597`
+            // and `grpc.rs:1833-1878`): lower-commitment statuses arrive before the bank seals at
+            // Confirmed/Finalized, and no CreatedBank/statuses_so_far prefix is added at seal.
+            let expected = [
+                (
+                    CommitmentLevelProto::Processed,
+                    [
+                        "CreatedBank",
+                        "tx",
+                        "entry",
+                        "meta",
+                        "Processed",
+                        "Confirmed",
+                        "Finalized",
+                    ],
+                ),
+                (
+                    CommitmentLevelProto::Confirmed,
+                    [
+                        "CreatedBank",
+                        "Processed",
+                        "tx",
+                        "entry",
+                        "meta",
+                        "Confirmed",
+                        "Finalized",
+                    ],
+                ),
+                (
+                    CommitmentLevelProto::Finalized,
+                    [
+                        "CreatedBank",
+                        "Processed",
+                        "Confirmed",
+                        "tx",
+                        "entry",
+                        "meta",
+                        "Finalized",
+                    ],
+                ),
             ];
 
-            for proto_commitment in [
-                CommitmentLevelProto::Processed,
-                CommitmentLevelProto::Confirmed,
-                CommitmentLevelProto::Finalized,
-            ] {
+            for (proto_commitment, bank) in expected {
                 let received_order = live_order(proto_commitment).await;
                 assert_eq!(received_order[..2], ["Dead", "FirstShredReceived"]);
                 assert_eq!(received_order[2..], bank);

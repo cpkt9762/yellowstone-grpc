@@ -897,38 +897,15 @@ impl BlockMachineStorage {
         self.raise_slot_commitment(slot, level, false);
     }
 
-    /// Raises `slot`'s commitment floor to `level`. It raises every ancestor still below `level`
-    /// first, then delivers each newly reached level, parent first.
+    /// Raises `slot`'s commitment floor to `level`. Following live
+    /// `5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e` (`block_reconstruction_v2.rs`), it delivers each
+    /// newly reached level on `slot` first, then recursively raises any ancestor still below
+    /// `level` (child before retroactively raised ancestor).
     ///
-    /// Geyser does not send a commitment status for every slot. For example, Agave drops slot
-    /// N's Confirmed when the root passes N while its confirmation tracker still waits for N's
-    /// transaction statuses. N then reaches Confirmed only through a descendant:
-    ///
-    /// ```text
-    /// slot 9 ◄──── slot 10 ◄──── slot 11
-    /// Confirmed    (skipped)     Confirmed
-    ///
-    /// geyser sends:   Confirmed(9) ─► Confirmed(11)
-    ///
-    /// child first:    Confirmed(9) ─► Confirmed(11) ─► Confirmed(10)
-    ///                                  ✘ a client that follows the confirmed slots sees
-    ///                                    slot 10 skipped, then out of order
-    ///
-    /// parent first:   raise_slot_commitment(11, Confirmed, false)
-    ///                 ├─ floor of 11 = Confirmed
-    ///                 ├─ raise_slot_commitment(10, Confirmed, true)
-    ///                 │  ├─ floor of 10 = Confirmed, counted in missed_status_message_total
-    ///                 │  ├─ raise_slot_commitment(9, Confirmed, true): already there, stop
-    ///                 │  └─ deliver Confirmed(10)
-    ///                 └─ deliver Confirmed(11)
-    ///
-    /// clients get:    Confirmed(9) ─► Confirmed(10) ─► Confirmed(11)   ✔
-    /// ```
-    ///
-    /// Finalized works the same way. A slot gets each lower level it has not had first, so
-    /// Processed comes before Confirmed. An ancestor whose bank has not sealed gets its level
-    /// when the bank seals. `inherited` marks a level that reaches `slot` from a descendant, not
-    /// from its own status.
+    /// A slot still gets each lower level it has not had first, so Processed comes before
+    /// Confirmed, and Confirmed before Finalized. An ancestor whose bank has not sealed gets its
+    /// level when the bank seals. `inherited` marks a level that reaches `slot` from a descendant,
+    /// not from its own status.
     fn raise_slot_commitment(&mut self, slot: Slot, level: CommitmentLevel, inherited: bool) {
         let already_at_level = self
             .slot_min_commitment
@@ -949,15 +926,16 @@ impl BlockMachineStorage {
         if inherited && !already_at_level && self.resolved_bank_per_slot.contains_key(&slot) {
             metrics::missed_status_message_inc(commitment_slot_status(level));
         }
+        // order contract restored to live 5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e (child before retroactively raised ancestor)
+        // Tried even at the same floor: supersede_resolved_bank can clear the delivered history.
+        if let Some(frozen) = self.resolved_frozen_bank(slot) {
+            self.emit_commitment_levels_up_to(slot, level, &frozen);
+        }
         // A floor raised on an earlier call has already reached the ancestors.
         if !already_at_level {
             if let Some(parent) = self.resolved_parent_of(slot) {
                 self.raise_slot_commitment(parent, level, true);
             }
-        }
-        // Tried even at the same floor: supersede_resolved_bank can clear the delivered history.
-        if let Some(frozen) = self.resolved_frozen_bank(slot) {
-            self.emit_commitment_levels_up_to(slot, level, &frozen);
         }
     }
 
@@ -2244,13 +2222,28 @@ mod tests {
                     delivered.push((update.slot, update.commitment));
                 }
 
-                for &(link, status) in &sent_statuses {
-                    let slot = CHAIN[link].0;
-                    let level = if status == SlotStatus::Finalized {
+                // order contract restored to live 5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e (child before retroactively raised ancestor)
+                // Track which input status first raised each (slot, level). When a parent is
+                // raised by an earlier input than its child, parent precedes child; when a parent
+                // is retroactively raised by the same descendant input, child precedes parent.
+                let mut first_trigger: std::collections::HashMap<(Slot, CommitmentLevel), usize> =
+                    std::collections::HashMap::new();
+                for (step, &(link, status)) in sent_statuses.iter().enumerate() {
+                    let target = if status == SlotStatus::Finalized {
                         CommitmentLevel::Finalized
                     } else {
                         CommitmentLevel::Confirmed
                     };
+                    for anc in (0..=link).rev() {
+                        let anc_slot = CHAIN[anc].0;
+                        for lvl in [CommitmentLevel::Confirmed, CommitmentLevel::Finalized] {
+                            if commitment_rank(lvl) <= commitment_rank(target) {
+                                first_trigger.entry((anc_slot, lvl)).or_insert(step);
+                            }
+                        }
+                    }
+                }
+                for &(slot, level) in first_trigger.keys() {
                     assert!(
                         delivered.contains(&(slot, level)),
                         "{level:?} for slot {slot} was not delivered; sent {sent_statuses:?}"
@@ -2262,14 +2255,40 @@ mod tests {
                         CommitmentLevel::Confirmed => Some(CommitmentLevel::Processed),
                         CommitmentLevel::Finalized => Some(CommitmentLevel::Confirmed),
                     };
-                    let parent_update = parent_in_chain(slot).map(|parent| (parent, level));
-                    let lower_update = lower_level.map(|lower| (slot, lower));
-                    for required in parent_update.into_iter().chain(lower_update) {
+                    if let Some(lower) = lower_level {
                         assert!(
-                            delivered[..index].contains(&required),
-                            "{level:?} for slot {slot} came before {required:?}; \
-                             sent {sent_statuses:?}, delivered {delivered:?}"
+                            delivered[..index].contains(&(slot, lower)),
+                            "{level:?} for slot {slot} came before {:?}; \
+                             sent {sent_statuses:?}, delivered {delivered:?}",
+                            (slot, lower)
                         );
+                    }
+                    if level != CommitmentLevel::Processed {
+                        if let Some(parent) = parent_in_chain(slot) {
+                            let child_step = first_trigger.get(&(slot, level)).copied();
+                            let parent_step = first_trigger.get(&(parent, level)).copied();
+                            let parent_pos = delivered
+                                .iter()
+                                .position(|&item| item == (parent, level))
+                                .expect("parent commitment update must be delivered");
+                            match (parent_step, child_step) {
+                                (Some(p), Some(c)) if p < c => {
+                                    assert!(
+                                        parent_pos < index,
+                                        "earlier-triggered parent ({parent}, {level:?}) must precede ({slot}, {level:?}); \
+                                         sent {sent_statuses:?}, delivered {delivered:?}"
+                                    );
+                                }
+                                (Some(p), Some(c)) if p == c => {
+                                    assert!(
+                                        index < parent_pos,
+                                        "child ({slot}, {level:?}) must precede retroactively raised ancestor ({parent}, {level:?}); \
+                                         sent {sent_statuses:?}, delivered {delivered:?}"
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
