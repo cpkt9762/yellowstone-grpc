@@ -789,50 +789,22 @@ fn revision_callbacks(slot: u64, bank_id: u64) -> Vec<Message> {
     }
     messages
 }
+// LIVE_ORDER_REFERENCE_BEGIN
 async fn revision_baseline_loop(
-    mut rx: mpsc::UnboundedReceiver<crate::block_reconstruction::BlockReconstructionMessage>,
+    mut rx: mpsc::UnboundedReceiver<crate::block_reconstruction::BlockReconstructionMessage>, // V18 ADAPT: path moved to crate::block_reconstruction
     broadcast: SubscriberChannels,
-    relay_tx: mpsc::UnboundedSender<crate::geyser::RelayedItem>,
+    relay_tx: mpsc::UnboundedSender<crate::geyser::RelayedItem>, // V18 ADAPT: v18 single processed owner relay
 ) {
-    use crate::block_reconstruction::BlockReconstructionMessage;
-    const ALL_COMMITMENT_LEVELS: [CommitmentLevel; 3] = [
-        CommitmentLevel::Processed,
-        CommitmentLevel::Confirmed,
-        CommitmentLevel::Finalized,
-    ];
-    const ALL_COMMITMENT_STATUSES: [SlotStatus; 3] = [
-        SlotStatus::Processed,
-        SlotStatus::Confirmed,
-        SlotStatus::Finalized,
-    ];
     let mut machine = revision_baseline::BlockMachineStorage::new(16);
     while let Some(batch) = rx.recv().await {
         match batch {
-            BlockReconstructionMessage::SealGated(m) => machine.add(m),
-            BlockReconstructionMessage::BroadcastBatch(ms) => {
-                let mut lifecycle_statuses = Vec::new();
+            crate::block_reconstruction::BlockReconstructionMessage::SealGated(m) => machine.add(m), // V18 ADAPT: Single -> SealGated
+            crate::block_reconstruction::BlockReconstructionMessage::BroadcastBatch(ms) => { // V18 ADAPT: Batch -> BroadcastBatch
                 for m in ms.iter() {
-                    if let Message::Slot(slot_message) = m {
-                        if slot_message.status != SlotStatus::CreatedBank {
-                            lifecycle_statuses.push(m.clone());
-                        }
-                    }
                     machine.add(m.clone());
-                }
-                if !lifecycle_statuses.is_empty() {
-                    let lifecycle_statuses = Arc::new(lifecycle_statuses);
-                    broadcast.send(CommitmentLevel::Confirmed, Arc::clone(&lifecycle_statuses));
-                    broadcast.send(CommitmentLevel::Finalized, lifecycle_statuses);
                 }
             }
         }
-        let send = |level: CommitmentLevel, msgs: BroadcastedMessage| {
-            if level == CommitmentLevel::Processed {
-                let _ = relay_tx.send(crate::geyser::RelayedItem::Batch(msgs));
-            } else {
-                broadcast.send(level, msgs);
-            }
-        };
         while let Some((u, frozen)) = machine.pop_ready_block() {
             let level = match u.commitment {
                 solana_commitment_config::CommitmentLevel::Processed => CommitmentLevel::Processed,
@@ -840,47 +812,46 @@ async fn revision_baseline_loop(
                 solana_commitment_config::CommitmentLevel::Finalized => CommitmentLevel::Finalized,
             };
             if level != CommitmentLevel::Processed {
-                send(level, Arc::new(vec![Message::Slot(frozen.created_bank())]));
-                send(level, frozen.messages());
+                broadcast.send(level, frozen.messages());
             }
             let mut messages = vec![Message::Block(frozen.get_message_block())];
             if let Some(footer) = frozen.get_block_footer() {
                 messages.push(Message::BlockFooter(footer));
             }
             messages.push(Message::BlockMeta(frozen.get_block_meta()));
-            send(level, Arc::new(messages));
-            let status_msg = |status| {
-                Message::Slot(Arc::new(MessageSlot {
-                    slot: u.slot,
-                    parent: u.parent_slot,
-                    status,
-                    dead_error: None,
-                    bank_id: Some(u.bank_id),
-                    created_at: REVISION_TIMESTAMP,
-                }))
-            };
-            let reached = ALL_COMMITMENT_LEVELS
-                .iter()
-                .position(|l| *l == level)
-                .expect("commitment level");
-            let this_status = Arc::new(vec![status_msg(ALL_COMMITMENT_STATUSES[reached])]);
-            for channel in &ALL_COMMITMENT_LEVELS[..reached] {
-                send(*channel, Arc::clone(&this_status));
-            }
-            let statuses_so_far = if reached == 0 {
-                this_status
+            if level == CommitmentLevel::Processed { // V18 ADAPT: Processed sends go through relay_tx
+                let _ = relay_tx.send(crate::geyser::RelayedItem::Batch(Arc::new(messages))); // V18 ADAPT: single processed owner
             } else {
-                Arc::new(
-                    ALL_COMMITMENT_STATUSES[..=reached]
-                        .iter()
-                        .map(|s| status_msg(*s))
-                        .collect(),
-                )
+                broadcast.send(level, Arc::new(messages));
+            }
+            let status = match level {
+                CommitmentLevel::Processed => SlotStatus::Processed,
+                CommitmentLevel::Confirmed => SlotStatus::Confirmed,
+                CommitmentLevel::Finalized => SlotStatus::Finalized,
             };
-            send(level, statuses_so_far);
+            let m = Arc::new(vec![Message::Slot(Arc::new(MessageSlot {
+                slot: u.slot,
+                parent: u.parent_slot,
+                status,
+                dead_error: None,
+                bank_id: Some(u.bank_id),
+                created_at: REVISION_TIMESTAMP,
+            }))]);
+            for level in [
+                CommitmentLevel::Processed,
+                CommitmentLevel::Confirmed,
+                CommitmentLevel::Finalized,
+            ] {
+                if level == CommitmentLevel::Processed { // V18 ADAPT: Processed sends go through relay_tx
+                    let _ = relay_tx.send(crate::geyser::RelayedItem::Batch(Arc::clone(&m))); // V18 ADAPT: single processed owner
+                } else {
+                    broadcast.send(level, Arc::clone(&m));
+                }
+            }
         }
     }
 }
+// LIVE_ORDER_REFERENCE_END
 #[tokio::test]
 async fn revision_r1_zero_b_callback_pipeline_matches_3a3d1cd_without_order_work() {
     async fn run(
@@ -2472,5 +2443,1398 @@ mod tracked_account_history_v1 {
             off.2.await.expect("off task");
             drop(hold);
         }
+    }
+}
+
+mod live_channel_order_fixture {
+    use super::*;
+    use crate::plugin::entry::Plugin;
+    use agave_geyser_plugin_interface::geyser_plugin_interface::{
+        GeyserPlugin, SlotStatus as GeyserSlotStatus,
+    };
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+
+    // LIVE_ENTRY_AND_RECONSTRUCTION_REFERENCE_BEGIN
+    // Verbatim routing from live 5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e:
+    // - plugin/entry.rs lines 541-550 (update_bank_status CreatedBank arm)
+    // - plugin/entry.rs lines 589-597 (update_slot_status FirstShredReceived/Completed/Dead)
+    // - grpc.rs lines 1833-1878 (block_reconstruction_loop)
+    fn live_entry_send_message(
+        grpc_tx: &mpsc::UnboundedSender<Message>,
+        broadcast: &SubscriberChannels,
+        message: Message,
+    ) {
+        broadcast.observe_callback(message.get_slot());
+        grpc_tx.send(message).expect("live reference grpc_tx open");
+    }
+
+    fn live_entry_update_bank_status(
+        grpc_tx: &mpsc::UnboundedSender<Message>,
+        broadcast: &SubscriberChannels,
+        slot: u64,
+        parent: Option<u64>,
+        status: &GeyserSlotStatus,
+        bank_id: u64,
+    ) {
+        broadcast.history.observe_callback(slot);
+        let _history_ingress = broadcast.history.enter(
+            slot,
+            Some(bank_id),
+            None,
+            matches!(status, GeyserSlotStatus::Dead(_)),
+            matches!(status, GeyserSlotStatus::Confirmed | GeyserSlotStatus::Rooted),
+            false,
+        );
+        if matches!(status, GeyserSlotStatus::Rooted) {
+            broadcast.history.rooted(slot, parent, bank_id);
+        }
+        let message = Message::Slot(Arc::new(MessageSlot::from_geyser(
+            slot,
+            parent,
+            status,
+            Some(bank_id),
+        )));
+        match status {
+            GeyserSlotStatus::Processed | GeyserSlotStatus::Confirmed | GeyserSlotStatus::Rooted => {
+                live_entry_send_message(grpc_tx, broadcast, message);
+            }
+            GeyserSlotStatus::CreatedBank => {
+                live_entry_send_message(grpc_tx, broadcast, message.clone());
+                let messages = Arc::new(vec![message]);
+                broadcast.send(CommitmentLevel::Confirmed, Arc::clone(&messages));
+                broadcast.send(CommitmentLevel::Finalized, messages);
+            }
+            // V18 ADAPT: Agave 4.5.1 delivers Dead via update_bank_status; live entry.rs:589-597
+            // routed Dead via send_message + immediate broadcast to Confirmed and Finalized.
+            GeyserSlotStatus::Dead(_) => {
+                live_entry_send_message(grpc_tx, broadcast, message.clone());
+                let messages = Arc::new(vec![message]);
+                broadcast.send(CommitmentLevel::Confirmed, Arc::clone(&messages));
+                broadcast.send(CommitmentLevel::Finalized, messages);
+            }
+            variant @ (GeyserSlotStatus::FirstShredReceived | GeyserSlotStatus::Completed) => {
+                unreachable!("variant {:?} expected from update_slot_status", variant);
+            }
+        }
+    }
+
+    fn live_entry_update_slot_status(
+        grpc_tx: &mpsc::UnboundedSender<Message>,
+        broadcast: &SubscriberChannels,
+        slot: u64,
+        parent: Option<u64>,
+        status: &GeyserSlotStatus,
+    ) {
+        broadcast.history.observe_callback(slot);
+        let _history_ingress = broadcast.history.enter(
+            slot,
+            None,
+            None,
+            matches!(status, GeyserSlotStatus::Dead(_)),
+            false,
+            false,
+        );
+        let message = Message::Slot(Arc::new(MessageSlot::from_geyser(
+            slot, parent, status, None,
+        )));
+        live_entry_send_message(grpc_tx, broadcast, message.clone());
+        match status {
+            GeyserSlotStatus::FirstShredReceived
+            | GeyserSlotStatus::Completed
+            | GeyserSlotStatus::Dead(_) => {
+                let messages = Arc::new(vec![message]);
+                broadcast.send(CommitmentLevel::Confirmed, Arc::clone(&messages));
+                broadcast.send(CommitmentLevel::Finalized, messages);
+            }
+            variant @ (GeyserSlotStatus::Processed
+            | GeyserSlotStatus::Confirmed
+            | GeyserSlotStatus::Rooted
+            | GeyserSlotStatus::CreatedBank) => {
+                unreachable!("variant {:?} expected from update_bank_status", variant);
+            }
+        }
+    }
+
+    async fn live_reconstruction_loop_reference(
+        mut rx: mpsc::UnboundedReceiver<crate::block_reconstruction::BlockReconstructionMessage>, // V18 ADAPT: path moved
+        broadcast: SubscriberChannels,
+        relay_tx: mpsc::UnboundedSender<crate::geyser::RelayedItem>, // V18 ADAPT: single processed owner relay
+    ) {
+        const ALL_COMMITMENT_LEVELS: [CommitmentLevel; 3] = [
+            CommitmentLevel::Processed,
+            CommitmentLevel::Confirmed,
+            CommitmentLevel::Finalized,
+        ];
+        let mut block_machine = revision_baseline::BlockMachineStorage::new(16);
+        while let Some(batch) = rx.recv().await {
+            match batch {
+                crate::block_reconstruction::BlockReconstructionMessage::SealGated(m) => { // V18 ADAPT: Single -> SealGated
+                    block_machine.add(m);
+                }
+                crate::block_reconstruction::BlockReconstructionMessage::BroadcastBatch(ms) => { // V18 ADAPT: Batch -> BroadcastBatch
+                    for m in ms.iter() {
+                        block_machine.add(m.clone());
+                    }
+                }
+            }
+            while let Some((slot_update, frozen_block)) = block_machine.pop_ready_block() {
+                let commitment_level = match slot_update.commitment {
+                    solana_commitment_config::CommitmentLevel::Processed => CommitmentLevel::Processed,
+                    solana_commitment_config::CommitmentLevel::Confirmed => CommitmentLevel::Confirmed,
+                    solana_commitment_config::CommitmentLevel::Finalized => CommitmentLevel::Finalized,
+                };
+                if commitment_level == CommitmentLevel::Confirmed {
+                    broadcast
+                        .history
+                        .authoritative((slot_update.slot, slot_update.bank_id));
+                }
+                if commitment_level != CommitmentLevel::Processed {
+                    let group = if commitment_level == CommitmentLevel::Confirmed
+                        && (broadcast.order_integrity.has_watchers() || broadcast.history.enabled())
+                    {
+                        broadcast
+                            .order_integrity
+                            .register_bank((slot_update.slot, slot_update.bank_id));
+                        Some(crate::order_stream::GroupBoundary::Begin(
+                            crate::order_stream::BankGroup::from_block( // V18 ADAPT: revision_baseline::FrozenBank -> MessageBlock
+                                &frozen_block.get_message_block(),
+                            ),
+                        ))
+                    } else {
+                        None
+                    };
+                    broadcast.send_group(commitment_level, frozen_block.messages(), group);
+                }
+
+                let mut block_messages = Vec::with_capacity(3);
+                block_messages.push(Message::Block(frozen_block.get_message_block()));
+                if let Some(block_footer) = frozen_block.get_block_footer() {
+                    block_messages.push(Message::BlockFooter(block_footer));
+                }
+                block_messages.push(Message::BlockMeta(frozen_block.get_block_meta()));
+                if commitment_level == CommitmentLevel::Processed { // V18 ADAPT: Processed goes via relay_tx
+                    let _ = relay_tx.send(crate::geyser::RelayedItem::Batch(Arc::new(block_messages))); // V18 ADAPT
+                } else {
+                    broadcast.send(commitment_level, Arc::new(block_messages));
+                }
+
+                let slot_message = Message::Slot(Arc::new(MessageSlot {
+                    slot: slot_update.slot,
+                    parent: slot_update.parent_slot,
+                    status: match slot_update.commitment {
+                        solana_commitment_config::CommitmentLevel::Processed => SlotStatus::Processed,
+                        solana_commitment_config::CommitmentLevel::Confirmed => SlotStatus::Confirmed,
+                        solana_commitment_config::CommitmentLevel::Finalized => SlotStatus::Finalized,
+                    },
+                    dead_error: None,
+                    created_at: REVISION_TIMESTAMP,
+                    bank_id: Some(slot_update.bank_id),
+                }));
+
+                let slot_message_singleton_vec = Arc::new(vec![slot_message]);
+                for level in ALL_COMMITMENT_LEVELS {
+                    let group = ((broadcast.order_integrity.has_watchers()
+                        || broadcast.history.enabled())
+                        && level == CommitmentLevel::Confirmed
+                        && slot_update.commitment
+                            == solana_commitment_config::CommitmentLevel::Confirmed)
+                        .then_some(crate::order_stream::GroupBoundary::End {
+                            slot: slot_update.slot,
+                            bank_id: slot_update.bank_id,
+                        });
+                    if level == CommitmentLevel::Processed { // V18 ADAPT: Processed goes via relay_tx
+                        let _ = relay_tx.send(crate::geyser::RelayedItem::Batch(Arc::clone(
+                            &slot_message_singleton_vec,
+                        ))); // V18 ADAPT
+                    } else {
+                        broadcast.send_group(level, Arc::clone(&slot_message_singleton_vec), group);
+                    }
+                }
+            }
+        }
+    }
+    // LIVE_ENTRY_AND_RECONSTRUCTION_REFERENCE_END
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct RecordedEvent {
+        kind: String,
+        slot: u64,
+        bank_id: Option<u64>,
+        status: Option<String>,
+        group: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct ChannelRecord {
+        processed: Vec<RecordedEvent>,
+        confirmed: Vec<RecordedEvent>,
+        finalized: Vec<RecordedEvent>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct ScenarioRecord {
+        scenario: String,
+        b_enabled: bool,
+        channels: ChannelRecord,
+        subscribers: ChannelRecord,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    struct LiveFixtureFile {
+        live_commit: String,
+        generator_test: String,
+        reference_source_sha256: String,
+        scenarios: Vec<ScenarioRecord>,
+    }
+
+    fn fixture_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/order_source/live-channel-sequences.json")
+    }
+
+    fn reference_source_sha256() -> String {
+        let src = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/order_source_tests.rs"),
+        )
+        .expect("read order_source_tests.rs");
+        let r1_start = src
+            .find("// LIVE_ORDER_REFERENCE_BEGIN")
+            .expect("LIVE_ORDER_REFERENCE_BEGIN");
+        let r1_end = src
+            .find("// LIVE_ORDER_REFERENCE_END")
+            .expect("LIVE_ORDER_REFERENCE_END");
+        let r2_start = src
+            .find("// LIVE_ENTRY_AND_RECONSTRUCTION_REFERENCE_BEGIN")
+            .expect("LIVE_ENTRY_AND_RECONSTRUCTION_REFERENCE_BEGIN");
+        let r2_end = src
+            .find("// LIVE_ENTRY_AND_RECONSTRUCTION_REFERENCE_END")
+            .expect("LIVE_ENTRY_AND_RECONSTRUCTION_REFERENCE_END");
+        let mut hasher = Sha256::new();
+        hasher.update(src[r1_start..r1_end].as_bytes());
+        hasher.update(src[r2_start..r2_end].as_bytes());
+        format!("{:x}", hasher.finalize())
+    }
+
+    fn bank_sysvars_and_data(slot: u64, bank_id: u64) -> (Vec<Message>, Vec<Message>) {
+        let mut head = Vec::new();
+        for key in crate::block_reconstruction::block_machine::MUST_HAVE_SYSVAR_ACCOUNTS {
+            let mut a = fixtures::simple_message_account(key, Pubkey::default());
+            let m = Arc::make_mut(&mut a);
+            m.slot = slot;
+            m.bank_id = Some(bank_id);
+            m.created_at = REVISION_TIMESTAMP;
+            head.push(Message::Account(a));
+        }
+        let mut content = group_content(slot, false);
+        for m in &mut content {
+            match m {
+                Message::Account(a) => {
+                    let a = Arc::make_mut(a);
+                    a.bank_id = Some(bank_id);
+                    a.created_at = REVISION_TIMESTAMP;
+                }
+                Message::Transaction(t) => {
+                    let t = Arc::make_mut(t);
+                    t.bank_id = bank_id;
+                    t.created_at = REVISION_TIMESTAMP;
+                }
+                _ => {}
+            }
+        }
+        let mut acc = Vec::new();
+        let mut rest = Vec::new();
+        for m in content {
+            if matches!(m, Message::Account(_)) {
+                acc.push(m);
+            } else {
+                rest.push(m);
+            }
+        }
+        head.extend(acc);
+        let mut entry = fixtures::message_entry(slot, 0);
+        let e = Arc::make_mut(&mut entry);
+        e.bank_id = bank_id;
+        e.created_at = REVISION_TIMESTAMP;
+        e.executed_transaction_count = 1;
+        rest.push(Message::Entry(entry));
+        (head, rest)
+    }
+
+    fn bank_meta(slot: u64, parent_slot: u64, bank_id: u64) -> Message {
+        let mut meta = fixtures::message_block_meta(slot);
+        let m = Arc::make_mut(&mut meta);
+        m.created_at = REVISION_TIMESTAMP;
+        m.block_meta.parent_slot = parent_slot;
+        m.block_meta.bank_id = bank_id;
+        m.block_meta.executed_transaction_count = 1;
+        m.block_meta.entries_count = 1;
+        Message::BlockMeta(meta)
+    }
+
+    enum Step {
+        BankStatus {
+            slot: u64,
+            parent: Option<u64>,
+            status: GeyserSlotStatus,
+            bank_id: u64,
+        },
+        SlotStatus {
+            slot: u64,
+            parent: Option<u64>,
+            status: GeyserSlotStatus,
+        },
+        Data(Message),
+        WaitProcessedSlot {
+            slot: u64,
+            status: SlotStatus,
+            bank_id: Option<u64>,
+        },
+        WaitProcessedTx(u64),
+        WaitProcessedAccount {
+            slot: u64,
+            bank_id: u64,
+        },
+        WaitConfirmedSlot {
+            slot: u64,
+            status: SlotStatus,
+            bank_id: Option<u64>,
+        },
+        WaitAllFinalized(u64),
+        Settle,
+    }
+
+    fn build_scenarios() -> Vec<(&'static str, Vec<Step>)> {
+        let push_bank_open_and_data = |steps: &mut Vec<Step>, slot: u64, parent: u64, bank_id: u64| {
+            let (head, rest) = bank_sysvars_and_data(slot, bank_id);
+            steps.push(Step::BankStatus {
+                slot,
+                parent: Some(parent),
+                status: GeyserSlotStatus::CreatedBank,
+                bank_id,
+            });
+            steps.push(Step::WaitProcessedSlot {
+                slot,
+                status: SlotStatus::CreatedBank,
+                bank_id: Some(bank_id),
+            });
+            for m in head {
+                steps.push(Step::Data(m));
+            }
+            for m in rest {
+                steps.push(Step::Data(m));
+            }
+            steps.push(Step::WaitProcessedTx(slot));
+            steps.push(Step::Data(bank_meta(slot, parent, bank_id)));
+        };
+
+        // 1. One bank going Processed -> Confirmed -> Finalized
+        let mut s1 = Vec::new();
+        push_bank_open_and_data(&mut s1, 10, 9, 10);
+        s1.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Processed,
+            bank_id: 10,
+        });
+        s1.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::Processed,
+            bank_id: Some(10),
+        });
+        s1.push(Step::Settle);
+        s1.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Confirmed,
+            bank_id: 10,
+        });
+        s1.push(Step::WaitConfirmedSlot {
+            slot: 10,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(10),
+        });
+        s1.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(10),
+        });
+        s1.push(Step::Settle);
+        s1.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Rooted,
+            bank_id: 10,
+        });
+        s1.push(Step::WaitAllFinalized(10));
+
+        // 2. Two banks of same slot: bank 100 abandoned, bank 101 confirmed (replacement)
+        let mut s2 = Vec::new();
+        push_bank_open_and_data(&mut s2, 10, 9, 100);
+        s2.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Processed,
+            bank_id: 100,
+        });
+        s2.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::Processed,
+            bank_id: Some(100),
+        });
+        s2.push(Step::Settle);
+        push_bank_open_and_data(&mut s2, 10, 9, 101);
+        s2.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Processed,
+            bank_id: 101,
+        });
+        s2.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::Processed,
+            bank_id: Some(101),
+        });
+        s2.push(Step::Settle);
+        s2.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Confirmed,
+            bank_id: 101,
+        });
+        s2.push(Step::WaitConfirmedSlot {
+            slot: 10,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(101),
+        });
+        s2.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(101),
+        });
+        s2.push(Step::Settle);
+        s2.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Rooted,
+            bank_id: 101,
+        });
+        s2.push(Step::WaitAllFinalized(10));
+
+        // 3. Dead slot (slot 10 bank 100 dies), followed by slot 11 completing
+        let mut s3 = Vec::new();
+        s3.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::CreatedBank,
+            bank_id: 100,
+        });
+        s3.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::CreatedBank,
+            bank_id: Some(100),
+        });
+        s3.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Dead("dead-test".to_owned()),
+            bank_id: 100,
+        });
+        s3.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::Dead,
+            bank_id: Some(100),
+        });
+        s3.push(Step::Settle);
+        push_bank_open_and_data(&mut s3, 11, 9, 110);
+        s3.push(Step::BankStatus {
+            slot: 11,
+            parent: Some(9),
+            status: GeyserSlotStatus::Processed,
+            bank_id: 110,
+        });
+        s3.push(Step::WaitProcessedSlot {
+            slot: 11,
+            status: SlotStatus::Processed,
+            bank_id: Some(110),
+        });
+        s3.push(Step::Settle);
+        s3.push(Step::BankStatus {
+            slot: 11,
+            parent: Some(9),
+            status: GeyserSlotStatus::Confirmed,
+            bank_id: 110,
+        });
+        s3.push(Step::WaitConfirmedSlot {
+            slot: 11,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(110),
+        });
+        s3.push(Step::WaitProcessedSlot {
+            slot: 11,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(110),
+        });
+        s3.push(Step::Settle);
+        s3.push(Step::BankStatus {
+            slot: 11,
+            parent: Some(9),
+            status: GeyserSlotStatus::Rooted,
+            bank_id: 110,
+        });
+        s3.push(Step::WaitAllFinalized(11));
+
+        // 4. Confirmed arrives before the bank seals
+        let mut s4 = Vec::new();
+        let (head4, rest4) = bank_sysvars_and_data(10, 10);
+        s4.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::CreatedBank,
+            bank_id: 10,
+        });
+        s4.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::CreatedBank,
+            bank_id: Some(10),
+        });
+        s4.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Confirmed,
+            bank_id: 10,
+        });
+        s4.push(Step::Settle);
+        for m in head4 {
+            s4.push(Step::Data(m));
+        }
+        for m in rest4 {
+            s4.push(Step::Data(m));
+        }
+        s4.push(Step::WaitProcessedTx(10));
+        s4.push(Step::Data(bank_meta(10, 9, 10)));
+        s4.push(Step::WaitConfirmedSlot {
+            slot: 10,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(10),
+        });
+        s4.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(10),
+        });
+        s4.push(Step::Settle);
+        s4.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Rooted,
+            bank_id: 10,
+        });
+        s4.push(Step::WaitAllFinalized(10));
+
+        // 5. Child confirmed whose parent has no own Confirmed (case 3 in plugin/entry.rs)
+        let mut s5 = Vec::new();
+        push_bank_open_and_data(&mut s5, 10, 9, 10);
+        s5.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Processed,
+            bank_id: 10,
+        });
+        s5.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::Processed,
+            bank_id: Some(10),
+        });
+        s5.push(Step::Settle);
+        push_bank_open_and_data(&mut s5, 11, 10, 11);
+        s5.push(Step::BankStatus {
+            slot: 11,
+            parent: Some(10),
+            status: GeyserSlotStatus::Processed,
+            bank_id: 11,
+        });
+        s5.push(Step::WaitProcessedSlot {
+            slot: 11,
+            status: SlotStatus::Processed,
+            bank_id: Some(11),
+        });
+        s5.push(Step::Settle);
+        s5.push(Step::BankStatus {
+            slot: 11,
+            parent: Some(10),
+            status: GeyserSlotStatus::Confirmed,
+            bank_id: 11,
+        });
+        s5.push(Step::WaitConfirmedSlot {
+            slot: 11,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(11),
+        });
+        s5.push(Step::WaitProcessedSlot {
+            slot: 11,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(11),
+        });
+        s5.push(Step::Settle);
+        s5.push(Step::BankStatus {
+            slot: 11,
+            parent: Some(10),
+            status: GeyserSlotStatus::Rooted,
+            bank_id: 11,
+        });
+        s5.push(Step::WaitAllFinalized(11));
+
+        // 6. FirstShredReceived / Completed interleaved with another bank's data
+        let mut s6 = Vec::new();
+        let (head6a, rest6a) = bank_sysvars_and_data(10, 10);
+        s6.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::CreatedBank,
+            bank_id: 10,
+        });
+        s6.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::CreatedBank,
+            bank_id: Some(10),
+        });
+        for m in head6a {
+            s6.push(Step::Data(m));
+        }
+        s6.push(Step::WaitProcessedAccount {
+            slot: 10,
+            bank_id: 10,
+        });
+        s6.push(Step::SlotStatus {
+            slot: 11,
+            parent: Some(10),
+            status: GeyserSlotStatus::FirstShredReceived,
+        });
+        s6.push(Step::WaitProcessedSlot {
+            slot: 11,
+            status: SlotStatus::FirstShredReceived,
+            bank_id: None,
+        });
+        s6.push(Step::SlotStatus {
+            slot: 11,
+            parent: Some(10),
+            status: GeyserSlotStatus::Completed,
+        });
+        s6.push(Step::WaitProcessedSlot {
+            slot: 11,
+            status: SlotStatus::Completed,
+            bank_id: None,
+        });
+        s6.push(Step::Settle);
+        for m in rest6a {
+            s6.push(Step::Data(m));
+        }
+        s6.push(Step::WaitProcessedTx(10));
+        s6.push(Step::Data(bank_meta(10, 9, 10)));
+        s6.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Processed,
+            bank_id: 10,
+        });
+        s6.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::Processed,
+            bank_id: Some(10),
+        });
+        s6.push(Step::Settle);
+        s6.push(Step::BankStatus {
+            slot: 10,
+            parent: Some(9),
+            status: GeyserSlotStatus::Confirmed,
+            bank_id: 10,
+        });
+        s6.push(Step::WaitConfirmedSlot {
+            slot: 10,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(10),
+        });
+        s6.push(Step::WaitProcessedSlot {
+            slot: 10,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(10),
+        });
+        s6.push(Step::Settle);
+        push_bank_open_and_data(&mut s6, 11, 10, 11);
+        s6.push(Step::BankStatus {
+            slot: 11,
+            parent: Some(10),
+            status: GeyserSlotStatus::Processed,
+            bank_id: 11,
+        });
+        s6.push(Step::WaitProcessedSlot {
+            slot: 11,
+            status: SlotStatus::Processed,
+            bank_id: Some(11),
+        });
+        s6.push(Step::Settle);
+        s6.push(Step::BankStatus {
+            slot: 11,
+            parent: Some(10),
+            status: GeyserSlotStatus::Confirmed,
+            bank_id: 11,
+        });
+        s6.push(Step::WaitConfirmedSlot {
+            slot: 11,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(11),
+        });
+        s6.push(Step::WaitProcessedSlot {
+            slot: 11,
+            status: SlotStatus::Confirmed,
+            bank_id: Some(11),
+        });
+        s6.push(Step::Settle);
+        s6.push(Step::BankStatus {
+            slot: 11,
+            parent: Some(10),
+            status: GeyserSlotStatus::Rooted,
+            bank_id: 11,
+        });
+        s6.push(Step::WaitAllFinalized(11));
+
+        vec![
+            ("s1_single_bank_p_c_f", s1),
+            ("s2_two_banks_replacement", s2),
+            ("s3_dead_slot", s3),
+            ("s4_confirmed_before_seal", s4),
+            ("s5_child_confirmed_retroactive_parent", s5),
+            ("s6_first_shred_completed_interleaved", s6),
+        ]
+    }
+
+    fn subscriber_request(commitment: CommitmentLevel, b_enabled: bool) -> SubscribeRequest {
+        let key = Pubkey::new_from_array([1; 32]).to_string();
+        let mut r = SubscribeRequest {
+            commitment: Some(commitment as i32),
+            accounts: HashMap::from([(
+                "accounts".into(),
+                SubscribeRequestFilterAccounts {
+                    account: vec![key],
+                    include_owner_rejected: Some(true),
+                    ..Default::default()
+                },
+            )]),
+            transactions: HashMap::from([(
+                "txs".into(),
+                SubscribeRequestFilterTransactions::default(),
+            )]),
+            blocks_meta: HashMap::from([("meta".into(), SubscribeRequestFilterBlocksMeta {})]),
+            slots: HashMap::from([(
+                "slots".into(),
+                SubscribeRequestFilterSlots {
+                    filter_by_commitment: Some(false),
+                    interslot_updates: Some(true),
+                },
+            )]),
+            ..Default::default()
+        };
+        if b_enabled && commitment == CommitmentLevel::Confirmed {
+            let mut order = SubscribeRequestOrderWrites {
+                protocol_version: Some(1),
+                request_version: Some(1),
+                tracked_keys: vec![vec![1; 32]],
+                ..Default::default()
+            };
+            order.request_sha256 = request_digest(&order);
+            r.order_writes = Some(order);
+        }
+        r
+    }
+
+    fn record_message(m: &Message, group: Option<&crate::order_stream::GroupBoundary>) -> RecordedEvent {
+        let group_str = group.map(|g| match g {
+            crate::order_stream::GroupBoundary::Begin(_) => "Begin".to_owned(),
+            crate::order_stream::GroupBoundary::End { .. } => "End".to_owned(),
+        });
+        match m {
+            Message::Account(a) => RecordedEvent {
+                kind: "account".to_owned(),
+                slot: a.slot,
+                bank_id: a.bank_id,
+                status: None,
+                group: group_str,
+            },
+            Message::Transaction(t) => RecordedEvent {
+                kind: "transaction".to_owned(),
+                slot: t.slot,
+                bank_id: Some(t.bank_id),
+                status: None,
+                group: group_str,
+            },
+            Message::Entry(e) => RecordedEvent {
+                kind: "entry".to_owned(),
+                slot: e.slot,
+                bank_id: Some(e.bank_id),
+                status: None,
+                group: group_str,
+            },
+            Message::Block(b) => RecordedEvent {
+                kind: "block".to_owned(),
+                slot: b.meta.slot,
+                bank_id: Some(b.meta.bank_id),
+                status: None,
+                group: group_str,
+            },
+            Message::BlockFooter(f) => RecordedEvent {
+                kind: "block_footer".to_owned(),
+                slot: f.slot,
+                bank_id: Some(f.bank_id),
+                status: None,
+                group: group_str,
+            },
+            Message::BlockMeta(bm) => RecordedEvent {
+                kind: "block_meta".to_owned(),
+                slot: bm.slot,
+                bank_id: Some(bm.bank_id),
+                status: None,
+                group: group_str,
+            },
+            Message::Slot(s) => RecordedEvent {
+                kind: "slot".to_owned(),
+                slot: s.slot,
+                bank_id: s.bank_id,
+                status: Some(format!("{:?}", s.status)),
+                group: group_str,
+            },
+            Message::DeshredTransaction(d) => RecordedEvent {
+                kind: "deshred_transaction".to_owned(),
+                slot: d.slot,
+                bank_id: None,
+                status: None,
+                group: group_str,
+            },
+            Message::DeshredUpdateParent(d) => RecordedEvent {
+                kind: "deshred_update_parent".to_owned(),
+                slot: d.update_parent.slot,
+                bank_id: None,
+                status: None,
+                group: group_str,
+            },
+            Message::EntryUpdateParent(e) => RecordedEvent {
+                kind: "entry_update_parent".to_owned(),
+                slot: e.update_parent.slot,
+                bank_id: None,
+                status: None,
+                group: group_str,
+            },
+        }
+    }
+
+    fn record_subscriber_update(u: &FilteredUpdate) -> Option<RecordedEvent> {
+        let wire = u.as_subscribe_update();
+        match wire.update_oneof? {
+            UpdateOneof::Account(a) => Some(RecordedEvent {
+                kind: "account".to_owned(),
+                slot: a.slot,
+                bank_id: a.bank_id,
+                status: None,
+                group: None,
+            }),
+            UpdateOneof::Transaction(t) => Some(RecordedEvent {
+                kind: "transaction".to_owned(),
+                slot: t.slot,
+                bank_id: Some(t.bank_id),
+                status: None,
+                group: None,
+            }),
+            UpdateOneof::BlockMeta(m) => Some(RecordedEvent {
+                kind: "block_meta".to_owned(),
+                slot: m.slot,
+                bank_id: Some(m.bank_id),
+                status: None,
+                group: None,
+            }),
+            UpdateOneof::Slot(s) => {
+                let status = yellowstone_grpc_proto::geyser::SlotStatus::try_from(s.status)
+                    .map(|st| format!("{st:?}"))
+                    .unwrap_or_else(|_| format!("Unknown({})", s.status));
+                Some(RecordedEvent {
+                    kind: "slot".to_owned(),
+                    slot: s.slot,
+                    bank_id: s.bank_id,
+                    status: Some(status),
+                    group: None,
+                })
+            }
+            UpdateOneof::TransactionOrder(o) => Some(RecordedEvent {
+                kind: "transaction_order".to_owned(),
+                slot: o.slot.unwrap_or(0),
+                bank_id: o.bank_id,
+                status: None,
+                group: None,
+            }),
+            UpdateOneof::OrderSlotSeal(s) => Some(RecordedEvent {
+                kind: "order_slot_seal".to_owned(),
+                slot: s.slot.unwrap_or(0),
+                bank_id: s.bank_id,
+                status: None,
+                group: None,
+            }),
+            UpdateOneof::OrderGap(g) => Some(RecordedEvent {
+                kind: "order_gap".to_owned(),
+                slot: g.slot.unwrap_or(0),
+                bank_id: g.bank_id,
+                status: g.reason.map(|r| format!("{r}")),
+                group: None,
+            }),
+            UpdateOneof::OwnerRejectExemption(_)
+            | UpdateOneof::OrderCoverageAck(_)
+            | UpdateOneof::Ping(_)
+            | UpdateOneof::Pong(_) => None,
+            other => Some(RecordedEvent {
+                kind: format!("{other:?}"),
+                slot: 0,
+                bank_id: None,
+                status: None,
+                group: None,
+            }),
+        }
+    }
+
+    fn drain_envelope_rx(
+        rx: &mut broadcast::Receiver<crate::order_stream::BroadcastEnvelope>,
+        out: &mut Vec<RecordedEvent>,
+    ) {
+        while let Ok(env) = rx.try_recv() {
+            let len = env.messages.len();
+            for (idx, m) in env.messages.iter().enumerate() {
+                // Attach Begin on the first message of the batch and End on the last message of the batch.
+                let group = match env.group.as_ref() {
+                    Some(g @ crate::order_stream::GroupBoundary::Begin(_)) if idx == 0 => Some(g),
+                    Some(g @ crate::order_stream::GroupBoundary::End { .. }) if idx + 1 == len => {
+                        Some(g)
+                    }
+                    _ => None,
+                };
+                out.push(record_message(m, group));
+            }
+        }
+    }
+
+    async fn wait_envelope_until<F>(
+        rx: &mut broadcast::Receiver<crate::order_stream::BroadcastEnvelope>,
+        out: &mut Vec<RecordedEvent>,
+        mut pred: F,
+    ) where
+        F: FnMut(&RecordedEvent) -> bool,
+    {
+        drain_envelope_rx(rx, out);
+        if out.iter().any(&mut pred) {
+            return;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let env = rx.recv().await.expect("channel open");
+                let len = env.messages.len();
+                let mut matched = false;
+                for (idx, m) in env.messages.iter().enumerate() {
+                    let group = match env.group.as_ref() {
+                        Some(g @ crate::order_stream::GroupBoundary::Begin(_)) if idx == 0 => {
+                            Some(g)
+                        }
+                        Some(g @ crate::order_stream::GroupBoundary::End { .. })
+                            if idx + 1 == len =>
+                        {
+                            Some(g)
+                        }
+                        _ => None,
+                    };
+                    let rec = record_message(m, group);
+                    if pred(&rec) {
+                        matched = true;
+                    }
+                    out.push(rec);
+                }
+                if matched {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for channel milestone");
+    }
+
+    async fn drain_subscriber_until_finalized(
+        label: &str,
+        rx: &mut LoadAwareReceiver<TonicResult<FilteredUpdate>>,
+        target_slot: u64,
+        wait_order_seal_slot: Option<u64>,
+    ) -> Vec<RecordedEvent> {
+        let mut out = Vec::new();
+        let mut saw_finalized = false;
+        let mut saw_seal = wait_order_seal_slot.is_none();
+        let deadline = tokio::time::timeout(Duration::from_secs(3), async {
+            while !(saw_finalized && saw_seal) {
+                let u = rx
+                    .recv()
+                    .await
+                    .expect("subscriber stream open")
+                    .expect("subscriber transport healthy");
+                if let Some(ev) = record_subscriber_update(&u) {
+                    if ev.kind == "slot"
+                        && ev.slot == target_slot
+                        && ev.status.as_deref() == Some("SlotFinalized")
+                    {
+                        saw_finalized = true;
+                    }
+                    if let Some(seal_slot) = wait_order_seal_slot {
+                        if (ev.kind == "order_slot_seal" && ev.slot == seal_slot)
+                            || ev.kind == "order_gap"
+                        {
+                            saw_seal = true;
+                        }
+                    }
+                    out.push(ev);
+                }
+            }
+        })
+        .await;
+        assert!(
+            deadline.is_ok(),
+            "timed out waiting for subscriber terminal event ({label}, target_slot={target_slot}, wait_seal={wait_order_seal_slot:?}, saw_finalized={saw_finalized}, saw_seal={saw_seal}): got={out:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while let Ok(Some(Ok(u))) =
+            tokio::time::timeout(Duration::from_millis(5), rx.recv()).await
+        {
+            if let Some(ev) = record_subscriber_update(&u) {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    async fn run_scenario(
+        name: &str,
+        steps: &[Step],
+        b_enabled: bool,
+        use_live_reference: bool,
+    ) -> ScenarioRecord {
+        let mut broadcast = SubscriberChannels::new(256, 256, 256);
+        broadcast.revision_timestamp = Some(REVISION_TIMESTAMP);
+        broadcast.observe_callback(9);
+
+        // Subscribe raw channel observers BEFORE starting any tasks.
+        let mut rx_p = broadcast.subscribe(CommitmentLevel::Processed);
+        let mut rx_c = broadcast.subscribe(CommitmentLevel::Confirmed);
+        let mut rx_f = broadcast.subscribe(CommitmentLevel::Finalized);
+
+        // Spawn 3 real client_loop subscribers (filter_by_commitment=false on all 3).
+        let mut sub_p = spawn(broadcast.clone());
+        let mut sub_c = spawn(broadcast.clone());
+        let mut sub_f = spawn(broadcast.clone());
+        install(&mut sub_p, &subscriber_request(CommitmentLevel::Processed, false)).await;
+        install(&mut sub_c, &subscriber_request(CommitmentLevel::Confirmed, b_enabled)).await;
+        install(&mut sub_f, &subscriber_request(CommitmentLevel::Finalized, false)).await;
+
+        let (grpc_tx, grpc_rx) = mpsc::unbounded_channel();
+        let (reconstruct_tx, reconstruct_rx) = mpsc::unbounded_channel();
+        let (_geyser_idx_tx, geyser_idx_rx) = mpsc::unbounded_channel();
+        let (_recon_idx_tx, recon_idx_rx) = mpsc::unbounded_channel();
+        let (relay_tx, relay_rx) = mpsc::unbounded_channel();
+        let (bank_thread, bank_thread_handle) = BankThread::spawn().expect("bank thread");
+
+        let ingress = tokio::spawn(GrpcService::geyser_loop(
+            crate::stream::tokio::BatchStreamUnboundedReceiver::new(grpc_rx),
+            broadcast.clone(),
+            geyser_idx_rx,
+            relay_rx,
+            reconstruct_tx,
+        ));
+        let reconstruct = if use_live_reference {
+            drop(bank_thread);
+            tokio::spawn(live_reconstruction_loop_reference(
+                reconstruct_rx,
+                broadcast.clone(),
+                relay_tx,
+            ))
+        } else {
+            tokio::spawn(GrpcService::block_reconstruction_loop(
+                crate::stream::tokio::BatchStreamUnboundedReceiver::new(reconstruct_rx),
+                broadcast.clone(),
+                recon_idx_rx,
+                relay_tx,
+                None,
+                None,
+                16,
+                bank_thread,
+            ))
+        };
+
+        let prod_plugin = if use_live_reference {
+            None
+        } else {
+            Some(Plugin::test_for_order_routing(
+                grpc_tx.clone(),
+                broadcast.clone(),
+            ))
+        };
+
+        let mut ch_p = Vec::new();
+        let mut ch_c = Vec::new();
+        let mut ch_f = Vec::new();
+        let mut terminal_slot = 10u64;
+
+        for step in steps {
+            match step {
+                Step::BankStatus {
+                    slot,
+                    parent,
+                    status,
+                    bank_id,
+                } => {
+                    if let Some(plugin) = &prod_plugin {
+                        plugin
+                            .update_bank_status(*slot, *parent, status, *bank_id)
+                            .expect("prod update_bank_status");
+                    } else {
+                        live_entry_update_bank_status(
+                            &grpc_tx,
+                            &broadcast,
+                            *slot,
+                            *parent,
+                            status,
+                            *bank_id,
+                        );
+                    }
+                }
+                Step::SlotStatus {
+                    slot,
+                    parent,
+                    status,
+                } => {
+                    if let Some(plugin) = &prod_plugin {
+                        plugin
+                            .update_slot_status(*slot, *parent, status)
+                            .expect("prod update_slot_status");
+                    } else {
+                        live_entry_update_slot_status(&grpc_tx, &broadcast, *slot, *parent, status);
+                    }
+                }
+                Step::Data(msg) => {
+                    if let Some(plugin) = &prod_plugin {
+                        plugin.test_send_data(msg.clone());
+                    } else {
+                        live_entry_send_message(&grpc_tx, &broadcast, msg.clone());
+                    }
+                }
+                Step::WaitProcessedSlot {
+                    slot,
+                    status,
+                    bank_id,
+                } => {
+                    let want_status = format!("{status:?}");
+                    wait_envelope_until(&mut rx_p, &mut ch_p, |e| {
+                        e.kind == "slot"
+                            && e.slot == *slot
+                            && e.status.as_deref() == Some(want_status.as_str())
+                            && e.bank_id == *bank_id
+                    })
+                    .await;
+                    drain_envelope_rx(&mut rx_c, &mut ch_c);
+                    drain_envelope_rx(&mut rx_f, &mut ch_f);
+                }
+                Step::WaitProcessedTx(slot) => {
+                    wait_envelope_until(&mut rx_p, &mut ch_p, |e| {
+                        e.kind == "transaction" && e.slot == *slot
+                    })
+                    .await;
+                }
+                Step::WaitProcessedAccount { slot, bank_id } => {
+                    wait_envelope_until(&mut rx_p, &mut ch_p, |e| {
+                        e.kind == "account" && e.slot == *slot && e.bank_id == Some(*bank_id)
+                    })
+                    .await;
+                }
+                Step::WaitConfirmedSlot {
+                    slot,
+                    status,
+                    bank_id,
+                } => {
+                    let want_status = format!("{status:?}");
+                    wait_envelope_until(&mut rx_c, &mut ch_c, |e| {
+                        e.kind == "slot"
+                            && e.slot == *slot
+                            && e.status.as_deref() == Some(want_status.as_str())
+                            && e.bank_id == *bank_id
+                    })
+                    .await;
+                    drain_envelope_rx(&mut rx_p, &mut ch_p);
+                    drain_envelope_rx(&mut rx_f, &mut ch_f);
+                }
+                Step::WaitAllFinalized(slot) => {
+                    terminal_slot = *slot;
+                    for (rx, buf) in [
+                        (&mut rx_p, &mut ch_p),
+                        (&mut rx_c, &mut ch_c),
+                        (&mut rx_f, &mut ch_f),
+                    ] {
+                        wait_envelope_until(rx, buf, |e| {
+                            e.kind == "slot"
+                                && e.slot == *slot
+                                && e.status.as_deref() == Some("Finalized")
+                        })
+                        .await;
+                    }
+                }
+                Step::Settle => {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    drain_envelope_rx(&mut rx_p, &mut ch_p);
+                    drain_envelope_rx(&mut rx_c, &mut ch_c);
+                    drain_envelope_rx(&mut rx_f, &mut ch_f);
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drain_envelope_rx(&mut rx_p, &mut ch_p);
+        drain_envelope_rx(&mut rx_c, &mut ch_c);
+        drain_envelope_rx(&mut rx_f, &mut ch_f);
+
+        let sub_ev_p = drain_subscriber_until_finalized(
+            &format!("{name}/b={b_enabled}/processed"),
+            &mut sub_p.1,
+            terminal_slot,
+            None,
+        )
+        .await;
+        let sub_ev_c = drain_subscriber_until_finalized(
+            &format!("{name}/b={b_enabled}/confirmed"),
+            &mut sub_c.1,
+            terminal_slot,
+            b_enabled.then_some(terminal_slot),
+        )
+        .await;
+        let sub_ev_f = drain_subscriber_until_finalized(
+            &format!("{name}/b={b_enabled}/finalized"),
+            &mut sub_f.1,
+            terminal_slot,
+            None,
+        )
+        .await;
+
+        if let Some(plugin) = prod_plugin {
+            plugin.test_shutdown();
+        }
+        drop(grpc_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), ingress).await;
+        reconstruct.abort();
+        sub_p.2.abort();
+        sub_c.2.abort();
+        sub_f.2.abort();
+        bank_thread_handle.stop_and_join();
+
+        ScenarioRecord {
+            scenario: name.to_owned(),
+            b_enabled,
+            channels: ChannelRecord {
+                processed: ch_p,
+                confirmed: ch_c,
+                finalized: ch_f,
+            },
+            subscribers: ChannelRecord {
+                processed: sub_ev_p,
+                confirmed: sub_ev_c,
+                finalized: sub_ev_f,
+            },
+        }
+    }
+
+    async fn run_all(use_live_reference: bool) -> Vec<ScenarioRecord> {
+        let scenarios = build_scenarios();
+        let mut records = Vec::new();
+        for (name, steps) in &scenarios {
+            for b_enabled in [false, true] {
+                records.push(run_scenario(name, steps, b_enabled, use_live_reference).await);
+            }
+        }
+        records
+    }
+
+    #[tokio::test]
+    async fn live_channel_sequences_reference_matches_fixture() {
+        let records = run_all(true).await;
+        let fixture = LiveFixtureFile {
+            live_commit: "5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e".to_owned(),
+            generator_test:
+                "grpc::order_writes_v1::live_channel_order_fixture::live_channel_sequences_reference_matches_fixture"
+                    .to_owned(),
+            reference_source_sha256: reference_source_sha256(),
+            scenarios: records,
+        };
+        let path = fixture_path();
+        if std::env::var("ORDER_LIVE_VECTORS_REGENERATE").as_deref() == Ok("1") {
+            let json =
+                serde_json::to_string_pretty(&fixture).expect("serialize live channel fixture");
+            std::fs::write(&path, format!("{json}\n")).expect("write live channel fixture");
+        }
+        let disk: LiveFixtureFile = serde_json::from_slice(
+            &std::fs::read(&path).expect("read frozen live-channel-sequences.json"),
+        )
+        .expect("parse frozen live-channel-sequences.json");
+        assert_eq!(fixture.live_commit, disk.live_commit);
+        assert_eq!(fixture.generator_test, disk.generator_test);
+        assert_eq!(
+            fixture.reference_source_sha256, disk.reference_source_sha256,
+            "live reference source hash changed relative to frozen fixture"
+        );
+        assert_eq!(
+            fixture.scenarios, disk.scenarios,
+            "live reference channel/subscriber sequences diverged from frozen fixture"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_channel_sequences_production_matches_fixture() {
+        let path = fixture_path();
+        let disk: LiveFixtureFile = serde_json::from_slice(
+            &std::fs::read(&path).expect("read frozen live-channel-sequences.json"),
+        )
+        .expect("parse frozen live-channel-sequences.json");
+        let actual = run_all(false).await;
+        assert_eq!(actual.len(), disk.scenarios.len());
+        let mut diffs = Vec::new();
+        for (got, want) in actual.iter().zip(disk.scenarios.iter()) {
+            assert_eq!(got.scenario, want.scenario);
+            assert_eq!(got.b_enabled, want.b_enabled);
+            if got.channels != want.channels {
+                diffs.push(format!(
+                    "scenario={} b_enabled={} CHANNELS mismatch:\n  got.processed={:?}\n  want.processed={:?}\n  got.confirmed={:?}\n  want.confirmed={:?}\n  got.finalized={:?}\n  want.finalized={:?}",
+                    got.scenario,
+                    got.b_enabled,
+                    got.channels.processed,
+                    want.channels.processed,
+                    got.channels.confirmed,
+                    want.channels.confirmed,
+                    got.channels.finalized,
+                    want.channels.finalized,
+                ));
+            }
+            if got.subscribers != want.subscribers {
+                diffs.push(format!(
+                    "scenario={} b_enabled={} SUBSCRIBERS mismatch:\n  got.confirmed={:?}\n  want.confirmed={:?}\n  got.finalized={:?}\n  want.finalized={:?}",
+                    got.scenario,
+                    got.b_enabled,
+                    got.subscribers.confirmed,
+                    want.subscribers.confirmed,
+                    got.subscribers.finalized,
+                    want.subscribers.finalized,
+                ));
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "production per-channel/subscriber sequences differ from frozen live fixture ({} mismatches):\n{}",
+            diffs.len(),
+            diffs.join("\n---\n")
+        );
     }
 }

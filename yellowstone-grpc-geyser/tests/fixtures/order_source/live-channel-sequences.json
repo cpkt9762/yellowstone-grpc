@@ -1,0 +1,7744 @@
+{
+  "live_commit": "5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e",
+  "generator_test": "grpc::order_writes_v1::live_channel_order_fixture::live_channel_sequences_reference_matches_fixture",
+  "reference_source_sha256": "02d5a5e6bae07bd55936a75da4c4d4507d1c73c59f3c209bee5f6eec8148d9c5",
+  "scenarios": [
+    {
+      "scenario": "s1_single_bank_p_c_f",
+      "b_enabled": false,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "s1_single_bank_p_c_f",
+      "b_enabled": true,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": "Begin"
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": "End"
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction_order",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "order_slot_seal",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "s2_two_banks_replacement",
+      "b_enabled": false,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "s2_two_banks_replacement",
+      "b_enabled": true,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": "Begin"
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Confirmed",
+            "group": "End"
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 100,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction_order",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "order_slot_seal",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 101,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 101,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "s3_dead_slot",
+      "b_enabled": false,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Dead",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Dead",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Dead",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotDead",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotDead",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotDead",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "s3_dead_slot",
+      "b_enabled": true,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Dead",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Dead",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": "Begin"
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Confirmed",
+            "group": "End"
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "Dead",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotDead",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotDead",
+            "group": null
+          },
+          {
+            "kind": "order_gap",
+            "slot": 0,
+            "bank_id": null,
+            "status": "3",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 100,
+            "status": "SlotDead",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 110,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 110,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "s4_confirmed_before_seal",
+      "b_enabled": false,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "s4_confirmed_before_seal",
+      "b_enabled": true,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": "Begin"
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": "End"
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction_order",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "order_slot_seal",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "s5_child_confirmed_retroactive_parent",
+      "b_enabled": false,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "s5_child_confirmed_retroactive_parent",
+      "b_enabled": true,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": "Begin"
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": "End"
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": "Begin"
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": "End"
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction_order",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "order_slot_seal",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction_order",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "order_slot_seal",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "s6_first_shred_completed_interleaved",
+      "b_enabled": false,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "FirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "Completed",
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "FirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "Completed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "FirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "Completed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotFirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotCompleted",
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotFirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotCompleted",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotFirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotCompleted",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    },
+    {
+      "scenario": "s6_first_shred_completed_interleaved",
+      "b_enabled": true,
+      "channels": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "FirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "Completed",
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "FirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "Completed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": "Begin"
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": "End"
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": "Begin"
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": "End"
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "FirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "Completed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "CreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Processed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Confirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "Finalized",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "entry",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "Finalized",
+            "group": null
+          }
+        ]
+      },
+      "subscribers": {
+        "processed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotFirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotCompleted",
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "confirmed": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotFirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotCompleted",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction_order",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "order_slot_seal",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction_order",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "order_slot_seal",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ],
+        "finalized": [
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotFirstShredReceived",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": null,
+            "status": "SlotCompleted",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotCreatedBank",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotProcessed",
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotConfirmed",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 11,
+            "bank_id": 11,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 11,
+            "bank_id": 11,
+            "status": "SlotFinalized",
+            "group": null
+          },
+          {
+            "kind": "account",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "transaction",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "block_meta",
+            "slot": 10,
+            "bank_id": 10,
+            "status": null,
+            "group": null
+          },
+          {
+            "kind": "slot",
+            "slot": 10,
+            "bank_id": 10,
+            "status": "SlotFinalized",
+            "group": null
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -274,6 +274,7 @@ impl BankBuffer {
             );
         }
 
+        // V18 ADAPT: MessageBlock::new dropped the created_bank parameter in v18.
         let pre_computed_message_block = Arc::new(MessageBlock::new(
             Arc::clone(&block_meta),
             self.transactions,
