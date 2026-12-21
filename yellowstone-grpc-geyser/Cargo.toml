@@ -130,6 +130,7 @@ solana-svm-transaction = "=8.0.0"
 bytes = { workspace = true }
 criterion = { workspace = true }
 fastrand = { workspace = true }
+rstest = "=0.18.2"
 solana-bls-signatures = { workspace = true }
 solana-entry = { workspace = true, features = ["agave-unstable-api"] }
 solana-keypair = { workspace = true }

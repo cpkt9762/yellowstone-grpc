@@ -93,7 +93,6 @@ impl PluginInner {
 
     // Sends messages to the deshred subscribers if their filter allows it.
     fn send_deshred_message(&self, message: Message) {
-        self.broadcast_channel.observe_callback(message.get_slot());
         if let Ok(count) = self.deshred_channel.send(message) {
             metrics::deshred_queue_size_inc(count as i64);
         }
@@ -1093,6 +1092,158 @@ mod tracked_account_history_v1 {
         );
         assert_eq!(channels.callback_watermark.load(Ordering::SeqCst), 100);
         assert!(grpc_rx.try_recv().is_ok());
+        if let Some(inner) = plugin.inner {
+            inner.bank_thread_handle.stop_and_join();
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::deshred_transaction(true)]
+    #[case::deshred_update_parent(false)]
+    fn deshred_does_not_advance_watermark_until_execution_callback(
+        #[case] send_deshred_tx: bool,
+    ) {
+        use {
+            agave_geyser_plugin_interface::geyser_plugin_interface::{
+                ReplicaDeshredTransactionInfoV2, ReplicaDeshredUpdateParentInfo,
+            },
+            solana_hash::Hash,
+            solana_message::Message as SolMessage,
+            solana_signature::Signature,
+            solana_transaction::{versioned::VersionedTransaction, Transaction},
+        };
+
+        let channels = SubscriberChannels::new(4, 4, 4);
+        channels.observe_callback(99);
+        let (grpc_tx, mut grpc_rx) = mpsc::unbounded_channel();
+        let (deshred_tx, mut deshred_rx) = broadcast::channel(4);
+        let (contact_tx, _contact_rx) = mpsc::unbounded_channel();
+        let (_bank_thread, bank_thread_handle) = BankThread::spawn().expect("local bank thread");
+        let plugin = Plugin {
+            inner: Some(PluginInner {
+                entry_test_pause: None,
+                runtime: Builder::new_current_thread()
+                    .build()
+                    .expect("local test runtime"),
+                snapshot_channel: Mutex::new(None),
+                snapshot_channel_closed: AtomicBool::new(false),
+                filter_limits: FilterLimits::default(),
+                grpc_channel: grpc_tx,
+                deshred_channel: deshred_tx,
+                contact_info_channel: contact_tx,
+                broadcast_channel: channels.clone(),
+                blocks_meta_tx: None,
+                dynamic_pre_accounts_program_ids: Arc::new(ArcSwap::from_pointee(HashSet::new())),
+                shm_state: Arc::new(ArcSwap::from_pointee(ShmSubscriptionState::empty())),
+                shm_path: None,
+                owner_reject_registry: Arc::new(OwnerRejectRegistry::default()),
+                plugin_cancellation_token: CancellationToken::new(),
+                plugin_task_tracker: TaskTracker::new(),
+                file_watcher: Arc::new(
+                    FileWatcher::new().expect("local watcher without file registrations"),
+                ),
+                bank_thread_handle,
+            }),
+        };
+
+        let slot = 100;
+        if send_deshred_tx {
+            let signature = Signature::from([7u8; 64]);
+            let payer = Pubkey::new_unique();
+            let mut tx = Transaction::new_unsigned(SolMessage::new(&[], Some(&payer)));
+            tx.signatures = vec![signature];
+            let versioned = VersionedTransaction::from(tx);
+            let info = ReplicaDeshredTransactionInfoV2 {
+                signature: &signature,
+                is_vote: false,
+                transaction: &versioned,
+                loaded_addresses: None,
+                completed_data_set_starting_shred_index: 0,
+                completed_data_set_ending_shred_index_exclusive: 1,
+            };
+            plugin
+                .notify_deshred_transaction(
+                    ReplicaDeshredTransactionInfoVersions::V0_0_2(&info),
+                    slot,
+                )
+                .expect("deshred transaction callback succeeds");
+        } else {
+            let parent_block_id = Hash::default();
+            let info = ReplicaDeshredUpdateParentInfo {
+                slot,
+                update_parent_fec_set_index: 0,
+                parent_slot: 99,
+                parent_block_id: &parent_block_id,
+            };
+            plugin
+                .notify_deshred_update_parent(
+                    ReplicaDeshredUpdateParentInfoVersions::V0_0_1(&info),
+                )
+                .expect("deshred update_parent callback succeeds");
+        }
+
+        // Deshred stream still delivers, without moving the execution callback watermark or cutover.
+        assert!(
+            deshred_rx.try_recv().is_ok(),
+            "deshred message must still be delivered on deshred_channel"
+        );
+        assert_eq!(
+            channels.callback_watermark.load(Ordering::SeqCst),
+            99,
+            "deshred message for slot {slot} must not advance callback_watermark"
+        );
+        assert_eq!(
+            order_ack_observation(channels.callback_watermark.load(Ordering::SeqCst)),
+            order_ack_observation(99)
+        );
+        let (watch_before, plan_before) = channels
+            .history
+            .register(
+                vec![OrderKeyCoverage {
+                    pubkey: vec![1; 32],
+                    active_from_slot: None,
+                    owner_exempt_active_from_slot: Some(0),
+                }],
+                0,
+            )
+            .expect("history register before execution callback");
+        assert_eq!(
+            plan_before.switch, 100,
+            "deshred for slot {slot} must not push history cutover past {slot}"
+        );
+        drop((watch_before, plan_before));
+
+        // An execution-state callback for slot 100 advances both callback_watermark and history cutover.
+        plugin
+            .update_bank_status(slot, Some(99), &super::SlotStatus::Processed, slot)
+            .expect("execution bank status callback succeeds");
+        assert!(grpc_rx.try_recv().is_ok());
+        assert_eq!(
+            channels.callback_watermark.load(Ordering::SeqCst),
+            slot,
+            "execution callback for slot {slot} must advance callback_watermark"
+        );
+        assert_eq!(
+            order_ack_observation(channels.callback_watermark.load(Ordering::SeqCst)),
+            order_ack_observation(slot)
+        );
+        let (watch_after, plan_after) = channels
+            .history
+            .register(
+                vec![OrderKeyCoverage {
+                    pubkey: vec![1; 32],
+                    active_from_slot: None,
+                    owner_exempt_active_from_slot: Some(0),
+                }],
+                0,
+            )
+            .expect("history register after execution callback");
+        assert_eq!(
+            plan_after.switch, 101,
+            "execution callback for slot {slot} must advance history cutover to 101"
+        );
+        drop((watch_after, plan_after));
+
         if let Some(inner) = plugin.inner {
             inner.bank_thread_handle.stop_and_join();
         }
