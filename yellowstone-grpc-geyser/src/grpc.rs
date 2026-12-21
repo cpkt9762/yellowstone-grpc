@@ -1550,15 +1550,16 @@ impl GrpcService {
         if new_pubkeys.is_empty() {
             return;
         }
-        let current = dyn_ids.load();
-        if new_pubkeys.iter().all(|pk| current.contains(pk)) {
+        if new_pubkeys.iter().all(|pk| dyn_ids.load().contains(pk)) {
             return;
         }
-        let mut updated = (**current).clone();
-        for pk in new_pubkeys {
-            updated.insert(pk);
-        }
-        dyn_ids.store(Arc::new(updated));
+        dyn_ids.rcu(|current| {
+            let mut updated = (**current).clone();
+            for pk in &new_pubkeys {
+                updated.insert(*pk);
+            }
+            Arc::new(updated)
+        });
     }
 
     fn maybe_update_shm_subscription(
@@ -7018,6 +7019,61 @@ mod owner_reject_tests {
             assert!(
                 !registry.allows(&key, 102),
                 "disconnect releases all exemptions"
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::sixteen_threads(16)]
+    fn concurrent_dynamic_pre_accounts_program_id_updates_preserve_all_ids(
+        #[case] thread_count: usize,
+    ) {
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+        use yellowstone_grpc_proto::geyser::SubscribeRequestFilterTransactions;
+
+        let dyn_ids = Arc::new(arc_swap::ArcSwap::from_pointee(HashSet::new()));
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let expected: Vec<Pubkey> = (0..thread_count).map(|_| Pubkey::new_unique()).collect();
+
+        let mut handles = Vec::with_capacity(thread_count);
+        for pubkey in &expected {
+            let dyn_ids = Arc::clone(&dyn_ids);
+            let barrier = Arc::clone(&barrier);
+            let pubkey_str = pubkey.to_string();
+            handles.push(std::thread::spawn(move || {
+                let mut transactions = HashMap::new();
+                transactions.insert(
+                    "tx".to_owned(),
+                    SubscribeRequestFilterTransactions {
+                        account_include: vec![pubkey_str],
+                        include_pre_accounts: Some(true),
+                        ..Default::default()
+                    },
+                );
+                let request = SubscribeRequest {
+                    transactions,
+                    ..Default::default()
+                };
+                barrier.wait();
+                GrpcService::maybe_update_pre_accounts_program_ids(&request, &dyn_ids);
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("updater thread should join cleanly");
+        }
+
+        let final_set = dyn_ids.load();
+        assert_eq!(
+            final_set.len(),
+            thread_count,
+            "all {thread_count} concurrent program IDs must be preserved without lost updates"
+        );
+        for pubkey in &expected {
+            assert!(
+                final_set.contains(pubkey),
+                "missing concurrently added program id {pubkey}"
             );
         }
     }
