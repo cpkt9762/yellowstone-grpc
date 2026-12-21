@@ -22,7 +22,7 @@ use {
         GeyserPlugin, GeyserPluginError, ReplicaAccountInfoVersions,
         ReplicaBlockFooterInfoVersions, ReplicaBlockInfoVersions, ReplicaContactInfoVersions,
         ReplicaDeshredTransactionInfoVersions, ReplicaDeshredUpdateParentInfoVersions,
-        ReplicaEntryInfoVersions, ReplicaEntryUpdateParentInfoVersions,
+        ReplicaEntryInfoVersions, ReplicaEntryUpdateParentInfoVersions, ReplicaTransactionInfoV4,
         ReplicaTransactionInfoVersions, Result as PluginResult, SlotStatus,
     },
     solana_clock::{BankId, Slot},
@@ -550,9 +550,20 @@ impl GeyserPlugin for Plugin {
         bank_id: BankId,
     ) -> PluginResult<()> {
         self.with_inner(|inner| {
-            #[allow(clippy::infallible_destructuring_match)]
+            let v4_from_v5;
             let transaction = match transaction {
                 ReplicaTransactionInfoVersions::V0_0_4(info) => info,
+                ReplicaTransactionInfoVersions::V0_0_5(info) => {
+                    v4_from_v5 = ReplicaTransactionInfoV4 {
+                        signature: info.signature,
+                        message_hash: info.message_hash,
+                        is_vote: info.is_vote,
+                        transaction: info.transaction,
+                        transaction_status_meta: info.transaction_status_meta,
+                        index: info.index,
+                    };
+                    &v4_from_v5
+                }
             };
 
             let message = Message::Transaction(Arc::new(MessageTransaction::from_geyser(

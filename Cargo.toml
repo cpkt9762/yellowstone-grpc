@@ -152,6 +152,13 @@ missing_const_for_fn = "deny"
 trivially_copy_pass_by_ref = "deny"
 collapsible_match = "allow"
 
+[patch.crates-io]
+# v18 consumes agave only through agave-geyser-plugin-interface 6.0.0 (mirror types).
+# The fork interface adds PreAccountEntry, ReplicaTransactionInfoV5 / V0_0_5, and
+# pre_accounts_program_ids* hooks, so it is taken from the sibling agave 4.5.1 tree
+# (geyser-plugin/<this dir>/../../geyser-plugin-interface).
+agave-geyser-plugin-interface = { path = "../../geyser-plugin-interface" }
+
 [profile.release]
 lto = true
 codegen-units = 1
