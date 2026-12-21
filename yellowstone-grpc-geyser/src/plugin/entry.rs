@@ -93,6 +93,7 @@ impl PluginInner {
 
     // Sends messages to the deshred subscribers if their filter allows it.
     fn send_deshred_message(&self, message: Message) {
+        self.broadcast_channel.observe_callback(message.get_slot());
         if let Ok(count) = self.deshred_channel.send(message) {
             metrics::deshred_queue_size_inc(count as i64);
         }
@@ -1100,9 +1101,7 @@ mod tracked_account_history_v1 {
     #[rstest::rstest]
     #[case::deshred_transaction(true)]
     #[case::deshred_update_parent(false)]
-    fn deshred_does_not_advance_watermark_until_execution_callback(
-        #[case] send_deshred_tx: bool,
-    ) {
+    fn deshred_advances_watermark_and_history_cutover_as_live(#[case] send_deshred_tx: bool) {
         use {
             agave_geyser_plugin_interface::geyser_plugin_interface::{
                 ReplicaDeshredTransactionInfoV2, ReplicaDeshredUpdateParentInfo,
@@ -1115,7 +1114,7 @@ mod tracked_account_history_v1 {
 
         let channels = SubscriberChannels::new(4, 4, 4);
         channels.observe_callback(99);
-        let (grpc_tx, mut grpc_rx) = mpsc::unbounded_channel();
+        let (grpc_tx, _grpc_rx) = mpsc::unbounded_channel();
         let (deshred_tx, mut deshred_rx) = broadcast::channel(4);
         let (contact_tx, _contact_rx) = mpsc::unbounded_channel();
         let (_bank_thread, bank_thread_handle) = BankThread::spawn().expect("local bank thread");
@@ -1182,52 +1181,23 @@ mod tracked_account_history_v1 {
                 .expect("deshred update_parent callback succeeds");
         }
 
-        // Deshred stream still delivers, without moving the execution callback watermark or cutover.
+        // Restored live 5d10ffe4e94c27088ddcf4738e87fe1fdf464a7e (`plugin/entry.rs:82-84`):
+        // deshred delivery observes `message.get_slot()` so callback_watermark advances to 100
+        // and the initial history cutover switch advances to 101.
         assert!(
             deshred_rx.try_recv().is_ok(),
-            "deshred message must still be delivered on deshred_channel"
+            "deshred message must be delivered on deshred_channel"
         );
-        assert_eq!(
-            channels.callback_watermark.load(Ordering::SeqCst),
-            99,
-            "deshred message for slot {slot} must not advance callback_watermark"
-        );
-        assert_eq!(
-            order_ack_observation(channels.callback_watermark.load(Ordering::SeqCst)),
-            order_ack_observation(99)
-        );
-        let (watch_before, plan_before) = channels
-            .history
-            .register(
-                vec![OrderKeyCoverage {
-                    pubkey: vec![1; 32],
-                    active_from_slot: None,
-                    owner_exempt_active_from_slot: Some(0),
-                }],
-                0,
-            )
-            .expect("history register before execution callback");
-        assert_eq!(
-            plan_before.switch, 100,
-            "deshred for slot {slot} must not push history cutover past {slot}"
-        );
-        drop((watch_before, plan_before));
-
-        // An execution-state callback for slot 100 advances both callback_watermark and history cutover.
-        plugin
-            .update_bank_status(slot, Some(99), &super::SlotStatus::Processed, slot)
-            .expect("execution bank status callback succeeds");
-        assert!(grpc_rx.try_recv().is_ok());
         assert_eq!(
             channels.callback_watermark.load(Ordering::SeqCst),
             slot,
-            "execution callback for slot {slot} must advance callback_watermark"
+            "deshred message for slot {slot} must advance callback_watermark to {slot}"
         );
         assert_eq!(
             order_ack_observation(channels.callback_watermark.load(Ordering::SeqCst)),
             order_ack_observation(slot)
         );
-        let (watch_after, plan_after) = channels
+        let (watch, plan) = channels
             .history
             .register(
                 vec![OrderKeyCoverage {
@@ -1237,12 +1207,13 @@ mod tracked_account_history_v1 {
                 }],
                 0,
             )
-            .expect("history register after execution callback");
+            .expect("history register after deshred callback");
         assert_eq!(
-            plan_after.switch, 101,
-            "execution callback for slot {slot} must advance history cutover to 101"
+            plan.switch,
+            slot + 1,
+            "deshred for slot {slot} must advance initial history switch to 101"
         );
-        drop((watch_after, plan_after));
+        drop((watch, plan));
 
         if let Some(inner) = plugin.inner {
             inner.bank_thread_handle.stop_and_join();
