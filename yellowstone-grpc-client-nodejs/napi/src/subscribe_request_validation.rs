@@ -435,6 +435,7 @@ mod tests {
         account_required: vec!["acc_r".to_string()],
         cuckoo_account_include: None,
         token_accounts: None,
+        include_pre_accounts: None,
       },
     );
 
@@ -450,6 +451,7 @@ mod tests {
         account_required: vec!["status_r".to_string()],
         cuckoo_account_include: None,
         token_accounts: None,
+        include_pre_accounts: None,
       },
     );
 

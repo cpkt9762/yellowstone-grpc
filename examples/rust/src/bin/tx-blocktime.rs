@@ -106,6 +106,7 @@ async fn main() -> anyhow::Result<()> {
                 account_required: args.account_required,
                 cuckoo_account_include: None,
                 token_accounts: None,
+                include_pre_accounts: None,
             } },
             entry: HashMap::new(),
             blocks: HashMap::new(),

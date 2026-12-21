@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "examples/rust",
+    "solana-shm-accounts",
     "yellowstone-grpc-client",
     "yellowstone-grpc-client-nodejs/napi",
     "yellowstone-grpc-e2e-macros",
@@ -114,6 +115,8 @@ solana-logger = "3.0.0"
 solana-storage-proto = "=4.5.0"
 solana-transaction-context = "=4.5.0"
 solana-transaction-status = "=4.5.0"
+# Fork-local shared-memory accounts writer/reader crate.
+solana-shm-accounts = { path = "solana-shm-accounts" }
 
 # Solana SDK
 solana-message = "6.0.0"

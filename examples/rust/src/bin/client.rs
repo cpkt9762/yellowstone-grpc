@@ -566,6 +566,7 @@ impl Action {
                             account_required: args.transactions_account_required.clone(),
                             cuckoo_account_include: None,
                             token_accounts: None,
+                            include_pre_accounts: None,
                         },
                     );
                 }
@@ -583,6 +584,7 @@ impl Action {
                             account_required: args.transactions_status_account_required.clone(),
                             cuckoo_account_include: None,
                             token_accounts: None,
+                            include_pre_accounts: None,
                         },
                     );
                 }

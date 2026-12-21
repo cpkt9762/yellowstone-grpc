@@ -29,6 +29,7 @@ use {
             },
             message::{CommitmentLevel, Message, MessageBlockMeta, SlotStatus},
             proto::geyser_server::{Geyser, GeyserServer},
+            shm::{open_and_validate_shm, ShmSubscriptionState},
         },
         ratelimit::{MethodRatelimiter, PrometheusRatelimitCallbacks},
         reverse_index::{
@@ -51,6 +52,7 @@ use {
         ServerConfig,
     },
     solana_clock::{BankId, Slot, MAX_RECENT_BLOCKHASHES},
+    solana_pubkey::Pubkey,
     std::{
         collections::HashMap,
         io,
@@ -1113,6 +1115,10 @@ pub struct GrpcService {
     contact_info_state: Arc<ContactInfoState>,
     replay_stored_slots_tx: Option<mpsc::Sender<ReplayStoredSlotsRequest>>,
     replay_first_available_slot: Option<Arc<AtomicU64>>,
+    dynamic_pre_accounts_program_ids:
+        Arc<arc_swap::ArcSwap<std::collections::HashSet<solana_pubkey::Pubkey>>>,
+    shm_state: Arc<arc_swap::ArcSwap<ShmSubscriptionState>>,
+    shm_path: Option<String>,
     cancellation_token: CancellationToken,
     task_tracker: TaskTracker,
     filter_name_size_limit: usize,
@@ -1269,6 +1275,80 @@ pub struct GrpcServiceResult {
 }
 
 impl GrpcService {
+    fn maybe_update_pre_accounts_program_ids(
+        request: &yellowstone_grpc_proto::geyser::SubscribeRequest,
+        dyn_ids: &arc_swap::ArcSwap<std::collections::HashSet<solana_pubkey::Pubkey>>,
+    ) {
+        let mut new_pubkeys = Vec::new();
+        for tx_filter in request.transactions.values() {
+            if tx_filter.include_pre_accounts.unwrap_or(false) {
+                for acct in &tx_filter.account_include {
+                    if let Ok(pk) = acct.parse::<solana_pubkey::Pubkey>() {
+                        new_pubkeys.push(pk);
+                    }
+                }
+            }
+        }
+        if new_pubkeys.is_empty() {
+            return;
+        }
+        let current = dyn_ids.load();
+        if new_pubkeys.iter().all(|pk| current.contains(pk)) {
+            return;
+        }
+        let mut updated = (**current).clone();
+        for pk in new_pubkeys {
+            updated.insert(pk);
+        }
+        dyn_ids.store(Arc::new(updated));
+    }
+
+    fn maybe_update_shm_subscription(
+        request: &SubscribeRequest,
+        shm_state: &arc_swap::ArcSwap<ShmSubscriptionState>,
+        shm_path: Option<&str>,
+    ) {
+        let Some(shm_path) = shm_path else {
+            return;
+        };
+
+        let mut accounts = std::collections::HashSet::<[u8; 32]>::new();
+        for filter in request.accounts.values() {
+            for account in &filter.account {
+                let pubkey = match account.parse::<Pubkey>() {
+                    Ok(pubkey) => pubkey,
+                    Err(error) => {
+                        log::warn!("failed to parse shm subscription pubkey {account:?}: {error}");
+                        return;
+                    }
+                };
+                accounts.insert(pubkey.to_bytes());
+            }
+        }
+
+        if accounts.is_empty() {
+            return;
+        }
+
+        let pubkeys = accounts.iter().copied().collect::<Vec<_>>();
+        match open_and_validate_shm(shm_path, &pubkeys) {
+            Ok(writer) => {
+                log::warn!(
+                    "shm subscription activated: {} accounts, path={}",
+                    accounts.len(),
+                    shm_path
+                );
+                shm_state.store(Arc::new(ShmSubscriptionState {
+                    accounts,
+                    writer: Some(writer),
+                }));
+            }
+            Err(error) => {
+                log::warn!("failed to open shm for subscription at {shm_path}: {error}");
+            }
+        }
+    }
+
     /// Binds the configured listeners, spawns the owner loops and one server task per listener,
     /// and hands back the senders the plugin feeds.
     ///
@@ -1307,6 +1387,11 @@ impl GrpcService {
         task_tracker: TaskTracker,
         file_watcher: Arc<FileWatcher>,
         messages_rx: St,
+        dynamic_pre_accounts_program_ids: Arc<
+            arc_swap::ArcSwap<std::collections::HashSet<solana_pubkey::Pubkey>>,
+        >,
+        shm_state: Arc<arc_swap::ArcSwap<ShmSubscriptionState>>,
+        shm_path: Option<String>,
     ) -> anyhow::Result<GrpcServiceResult>
     where
         St: BatchStream<Item = Message> + Unpin + Send + 'static,
@@ -1550,6 +1635,9 @@ impl GrpcService {
             contact_info_state: Arc::clone(&contact_info_state),
             replay_stored_slots_tx,
             replay_first_available_slot: replay_first_available_slot.clone(),
+            dynamic_pre_accounts_program_ids,
+            shm_state,
+            shm_path,
             cancellation_token: service_cancellation_token.clone(),
             task_tracker: task_tracker.clone(),
             filter_name_size_limit: config.filter_name_size_limit,
@@ -1746,6 +1834,9 @@ impl GrpcService {
         client_tx: mpsc::UnboundedSender<ClientRequest<(Option<u64>, Filter)>>,
         mut client_live_rx: oneshot::Receiver<()>,
         cancellation_token: CancellationToken,
+        dyn_program_ids: Arc<arc_swap::ArcSwap<std::collections::HashSet<solana_pubkey::Pubkey>>>,
+        shm_state: Arc<arc_swap::ArcSwap<ShmSubscriptionState>>,
+        shm_path: Option<String>,
     ) {
         let mut forwarded_first = false;
         let mut client_live = false;
@@ -1799,6 +1890,9 @@ impl GrpcService {
                 }
             };
             filter_names.try_clean();
+
+            Self::maybe_update_pre_accounts_program_ids(&subscribe_request, &dyn_program_ids);
+            Self::maybe_update_shm_subscription(&subscribe_request, &shm_state, shm_path.as_deref());
 
             if let Err(error) =
                 match Filter::new(&subscribe_request, &config_filter_limits, &mut filter_names) {
@@ -2768,6 +2862,9 @@ impl Geyser for GrpcService {
             incoming_client_tx,
             client_live_rx,
             incoming_cancellation_token,
+            Arc::clone(&self.dynamic_pre_accounts_program_ids),
+            Arc::clone(&self.shm_state),
+            self.shm_path.clone(),
         ));
 
         let mut client_session = ClientSession::new(
@@ -3243,6 +3340,11 @@ mod tests {
             TaskTracker::new(),
             Arc::new(FileWatcher::new().unwrap()),
             BatchStreamUnboundedReceiver::new(messages_rx),
+            Arc::new(arc_swap::ArcSwap::from_pointee(
+                std::collections::HashSet::new(),
+            )),
+            Arc::new(arc_swap::ArcSwap::from_pointee(ShmSubscriptionState::empty())),
+            None,
         )
         .await
         .unwrap();
@@ -3418,9 +3520,10 @@ mod tests {
         assert_eq!(scales.weight(&account_update), 4);
         assert_eq!(default_scales.weight(&account_update), 1);
         assert_eq!(
-            scales.weight(&update(
-                FilteredUpdateOneof::transaction(test_transaction())
-            )),
+            scales.weight(&update(FilteredUpdateOneof::transaction(
+                test_transaction(),
+                false,
+            ))),
             5
         );
         assert_eq!(
@@ -3438,7 +3541,7 @@ mod tests {
         );
 
         // Kinds without a scale and errors always weigh 1.
-        let status = FilteredUpdateOneof::transaction_status(test_transaction());
+        let status = FilteredUpdateOneof::transaction_status(test_transaction(), false);
         assert_eq!(scales.weight(&update(status)), 1);
         let meta = FilteredUpdateOneof::block_meta(fixtures::message_block_meta(1));
         assert_eq!(scales.weight(&update(meta)), 1);
@@ -3566,8 +3669,12 @@ mod tests {
         };
         let units = |len: usize| u32::try_from((len / 64).max(1)).unwrap();
         let transaction = test_transaction();
-        let transaction_update =
-            || update(FilteredUpdateOneof::transaction(Arc::clone(&transaction)));
+        let transaction_update = || {
+            update(FilteredUpdateOneof::transaction(
+                Arc::clone(&transaction),
+                false,
+            ))
+        };
 
         assert_eq!(scales.weight(&transaction_update()), 4);
 
@@ -3628,7 +3735,7 @@ mod tests {
         assert_eq!(weight_scales.weight(&account_with_names(7)), 4);
         assert_eq!(weight_scales.weight(&account_with_names(8)), 4 + 1);
         assert_eq!(weight_scales.weight(&account_with_names(100)), 4 + 12);
-        let status_message = FilteredUpdateOneof::transaction_status(test_transaction());
+        let status_message = FilteredUpdateOneof::transaction_status(test_transaction(), false);
         let status_with_names = update_with_names(16, status_message);
         assert_eq!(weight_scales.weight(&status_with_names), 1 + 2);
         assert_eq!(names_unweighted.weight(&account_with_names(100)), 4);
