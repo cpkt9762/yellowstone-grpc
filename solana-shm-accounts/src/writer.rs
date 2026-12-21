@@ -122,20 +122,34 @@ impl ShmWriter {
             });
         }
 
-        let slot_header = self.slot_header(slot_index);
-        seqlock_write_begin(slot_header);
+        let slot_header_ptr = self.slot_header_ptr(slot_index);
+        // SAFETY: `slot_header_ptr` points to a 64-byte aligned, initialized `AccountSlotHeader`
+        // inside `self.mmap`. Taking a transient `&AccountSlotHeader` only accesses the atomic
+        // `seqlock_ver` and ends before raw-pointer writes to non-atomic fields begin.
+        seqlock_write_begin(unsafe { &*slot_header_ptr });
 
-        slot_header.solana_slot = slot;
-        slot_header.owner = *owner;
-        slot_header.lamports = lamports;
-        slot_header.data_len = data.len() as u32;
-        slot_header.executable = u8::from(executable);
+        // SAFETY: Single-writer invariant (`ShmWriter` is the sole writer for this SHM region)
+        // and seqlock protocol (`seqlock_write_begin` published an odd `seqlock_ver`, causing
+        // concurrent readers to retry until `seqlock_write_end` publishes an even version).
+        // Writing non-atomic fields through raw pointers avoids deriving `&mut` from `&self`.
+        unsafe {
+            ptr::addr_of_mut!((*slot_header_ptr).solana_slot).write(slot);
+            ptr::addr_of_mut!((*slot_header_ptr).owner).write(*owner);
+            ptr::addr_of_mut!((*slot_header_ptr).lamports).write(lamports);
+            ptr::addr_of_mut!((*slot_header_ptr).data_len).write(data.len() as u32);
+            ptr::addr_of_mut!((*slot_header_ptr).executable).write(u8::from(executable));
+        }
 
+        // SAFETY: Single-writer invariant under the active seqlock write section; `data.len() <=
+        // capacity` was verified above, and `slot_data_ptr(slot_index)` points to `capacity`
+        // writable bytes in `self.mmap` disjoint from `data`.
         unsafe {
             ptr::copy_nonoverlapping(data.as_ptr(), self.slot_data_ptr(slot_index), data.len());
         }
 
         if data.len() < capacity as usize {
+            // SAFETY: Single-writer invariant under the active seqlock write section; the
+            // remaining `capacity - data.len()` bytes lie within the slot's data region.
             unsafe {
                 ptr::write_bytes(
                     self.slot_data_ptr(slot_index).add(data.len()),
@@ -149,7 +163,10 @@ impl ShmWriter {
             .global_solana_slot
             .store(slot, Ordering::Release);
         self.update_heartbeat();
-        seqlock_write_end(slot_header);
+        // SAFETY: Same alignment and initialization invariants as `seqlock_write_begin`; all
+        // raw-pointer writes above have completed before taking `&AccountSlotHeader` to publish
+        // the even seqlock version.
+        seqlock_write_end(unsafe { &*slot_header_ptr });
         Ok(())
     }
 
@@ -182,9 +199,11 @@ impl ShmWriter {
         shm_header_from_bytes(&self.mmap)
     }
 
-    fn slot_header(&self, index: usize) -> &mut AccountSlotHeader {
+    fn slot_header_ptr(&self, index: usize) -> *mut AccountSlotHeader {
         let offset = self.layout.slot_header_offset(index, &self.capacities);
-        unsafe { &mut *(self.mmap.as_ptr().add(offset) as *mut AccountSlotHeader) }
+        // SAFETY: `index` is validated via `self.index` (< `num_slots`), and `ShmLayout` places
+        // every `AccountSlotHeader` at a 64-byte aligned in-bounds offset within `self.mmap`.
+        unsafe { self.mmap.as_ptr().add(offset) as *mut AccountSlotHeader }
     }
 
     fn slot_data_ptr(&self, index: usize) -> *mut u8 {

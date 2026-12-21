@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 #[allow(unused_imports)]
 use crossbeam_utils::CachePadded;
 
+// ASCII "SOL" (0x534F4C) + "SHM" (0x53484D) + format tag 0x01; value is part of the SHM ABI.
+#[allow(clippy::unusual_byte_groupings)]
 pub const SHM_MAGIC: u64 = 0x534F4C_53484D_01;
 pub const SHM_FORMAT_VERSION: u64 = 1;
 
