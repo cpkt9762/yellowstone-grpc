@@ -163,24 +163,6 @@ impl<'a> ClientIndexing<'a> {
         }
     }
 
-    /// Moves the client's indexed subscriber after a filter change.
-    ///
-    /// The new key list is the held key list [`Arc`] when it lists the same keys. An indexed client
-    /// whose change keeps the key list and the level replaces the indexed subscriber's filter in
-    /// place, or takes a new receiver when the owner has stopped. Any other change of an indexed
-    /// client leaves the index, and waits for the owner's answer: a receiver subscribed right after
-    /// the owner's last indexed send, or a new receiver when the owner has stopped. So the client
-    /// neither misses nor repeats an update at that level, and its new filter applies from the next
-    /// batch. On the broadcast, a change to other keys or another level leaves the preparation, and
-    /// the client prepares again.
-    ///
-    /// # Arguments
-    ///
-    /// * `session` - The client's session, with its new filter.
-    /// * `messages_rx` - The client's broadcast receiver, or [`None`] while the client is
-    ///   indexed, which gets the owner's answer.
-    /// * `commitment` - The client's commitment level before the change.
-    /// * `commitment_new` - The commitment level of the new filter.
     /// Ensures the client holds a broadcast receiver before installing a non-indexable
     /// filter (such as owner_reject opt-in or order writes) so registration happens after
     /// subscribing to the target commitment channel.
@@ -213,6 +195,24 @@ impl<'a> ClientIndexing<'a> {
         self.index_keys = None;
     }
 
+    /// Moves the client's indexed subscriber after a filter change.
+    ///
+    /// The new key list is the held key list [`Arc`] when it lists the same keys. An indexed client
+    /// whose change keeps the key list and the level replaces the indexed subscriber's filter in
+    /// place, or takes a new receiver when the owner has stopped. Any other change of an indexed
+    /// client leaves the index, and waits for the owner's answer: a receiver subscribed right after
+    /// the owner's last indexed send, or a new receiver when the owner has stopped. So the client
+    /// neither misses nor repeats an update at that level, and its new filter applies from the next
+    /// batch. On the broadcast, a change to other keys or another level leaves the preparation, and
+    /// the client prepares again.
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The client's session, with its new filter.
+    /// * `messages_rx` - The client's broadcast receiver, or [`None`] while the client is
+    ///   indexed, which gets the owner's answer.
+    /// * `commitment` - The client's commitment level before the change.
+    /// * `commitment_new` - The commitment level of the new filter.
     pub async fn change_filter(
         &mut self,
         session: &ClientSession,

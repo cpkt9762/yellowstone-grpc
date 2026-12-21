@@ -855,6 +855,10 @@ impl OwnerIndexes {
         }
     }
 
+    pub const fn passthrough_channels(&self) -> &SubscriberChannels {
+        &self.passthrough_subscriber_channels
+    }
+
     /// Delivers `message_batch` to the indexed clients at `commitment_level`, then
     /// broadcasts it on that level's passthrough channel. Its messages count as passthrough hits
     /// when the broadcast reaches a receiver.
@@ -867,10 +871,6 @@ impl OwnerIndexes {
     ///
     /// * `commitment_level` - The commitment level `message_batch` goes out at.
     /// * `message_batch` - The batch to send.
-    pub fn passthrough_channels(&self) -> &SubscriberChannels {
-        &self.passthrough_subscriber_channels
-    }
-
     pub fn send_batch(
         &mut self,
         commitment_level: CommitmentLevel,
