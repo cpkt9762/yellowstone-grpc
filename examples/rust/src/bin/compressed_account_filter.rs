@@ -116,6 +116,7 @@ async fn main() -> anyhow::Result<()> {
                 filters: vec![],
                 nonempty_txn_signature: None,
                 cuckoo_accounts_filter: None,
+                include_owner_rejected: None,
             };
             request.accounts.insert("explicit".to_string(), filter);
             info!("mode: explicit account list ({} accounts)", pubkeys.len());

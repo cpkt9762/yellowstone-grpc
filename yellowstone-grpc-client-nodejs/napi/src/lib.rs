@@ -635,10 +635,15 @@ mod tests {
         }],
         nonempty_txn_signature: None,
         cuckoo_accounts_filter: None,
+        include_owner_rejected: None,
       },
     );
 
     SubscribeRequest {
+      order_writes: None,
+      order_close: None,
+      tracked_account_history: None,
+      tracked_history_close: None,
       block_footer: Default::default(),
       accounts,
       slots: HashMap::new(),

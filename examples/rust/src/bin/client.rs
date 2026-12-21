@@ -538,6 +538,7 @@ impl Action {
                             filters,
                             nonempty_txn_signature: args.accounts_nonempty_txn_signature,
                             cuckoo_accounts_filter: None,
+                            include_owner_rejected: None,
                         },
                     );
                 }
@@ -646,6 +647,10 @@ impl Action {
 
                 Some((
                     SubscribeRequest {
+                        order_writes: None,
+                        order_close: None,
+                        tracked_account_history: None,
+                        tracked_history_close: None,
                         slots,
                         accounts,
                         transactions,
@@ -895,6 +900,21 @@ async fn geyser_subscribe(
                         Some(UpdateOneof::Block(_)) => (&mut pb_blocks_c, &pb_blocks),
                         Some(UpdateOneof::Ping(_)) => (&mut pb_pp_c, &pb_pp),
                         Some(UpdateOneof::Pong(_)) => (&mut pb_pp_c, &pb_pp),
+                        Some(
+                            UpdateOneof::OwnerRejectExemption(_)
+                            | UpdateOneof::TransactionOrder(_)
+                            | UpdateOneof::OrderCoverageAck(_)
+                            | UpdateOneof::OrderSlotSeal(_)
+                            | UpdateOneof::OrderEpochSeal(_)
+                            | UpdateOneof::OrderGap(_)
+                            | UpdateOneof::OrderRejected(_)
+                            | UpdateOneof::TrackedHistoryAck(_)
+                            | UpdateOneof::TrackedAccountVersion(_)
+                            | UpdateOneof::TrackedAccountBankSeal(_)
+                            | UpdateOneof::TrackedHistoryEpochSeal(_)
+                            | UpdateOneof::TrackedHistoryGap(_)
+                            | UpdateOneof::TrackedHistoryRejected(_),
+                        ) => (&mut pb_pp_c, &pb_pp),
                         None => {
                             pb_multi.println("update not found in the message")?;
                             break;
@@ -1054,6 +1074,21 @@ async fn geyser_subscribe(
                             .await?;
                     }
                     Some(UpdateOneof::Pong(_)) => {}
+                    Some(
+                        UpdateOneof::OwnerRejectExemption(_)
+                        | UpdateOneof::TransactionOrder(_)
+                        | UpdateOneof::OrderCoverageAck(_)
+                        | UpdateOneof::OrderSlotSeal(_)
+                        | UpdateOneof::OrderEpochSeal(_)
+                        | UpdateOneof::OrderGap(_)
+                        | UpdateOneof::OrderRejected(_)
+                        | UpdateOneof::TrackedHistoryAck(_)
+                        | UpdateOneof::TrackedAccountVersion(_)
+                        | UpdateOneof::TrackedAccountBankSeal(_)
+                        | UpdateOneof::TrackedHistoryEpochSeal(_)
+                        | UpdateOneof::TrackedHistoryGap(_)
+                        | UpdateOneof::TrackedHistoryRejected(_),
+                    ) => {}
                     None => {
                         error!("update not found in the message");
                         break;
@@ -1074,6 +1109,10 @@ async fn geyser_subscribe(
 
             subscribe_tx
                 .send(SubscribeRequest {
+                    order_writes: None,
+                    order_close: None,
+                    tracked_account_history: None,
+                    tracked_history_close: None,
                     block_footer: Default::default(),
                     slots: new_slots.clone(),
                     accounts: HashMap::default(),

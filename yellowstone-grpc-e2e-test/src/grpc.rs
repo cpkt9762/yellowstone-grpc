@@ -269,7 +269,24 @@ impl GeyserEventAdapter for E2EGeyserEventAdapter {
             // A block repeats content the block machine rebuilds itself, and an UpdateParent
             // has no counterpart in its abstraction.
             UpdateOneof::Block(_) | UpdateOneof::EntryUpdateParent(_) => None,
-            UpdateOneof::Ping(_) | UpdateOneof::Pong(_) => None,
+            UpdateOneof::Ping(_)
+            | UpdateOneof::Pong(_)
+            | UpdateOneof::OwnerRejectExemption(_)
+            // B uses physical-stream epochs and exact source sequence/digests.
+            // It must not enter legacy dedup, replay cursors or reconstructed bank data.
+            | UpdateOneof::TransactionOrder(_)
+            | UpdateOneof::OrderCoverageAck(_)
+            | UpdateOneof::OrderSlotSeal(_)
+            | UpdateOneof::OrderEpochSeal(_)
+            | UpdateOneof::OrderGap(_)
+            | UpdateOneof::OrderRejected(_)
+            // Tracked account history is a separate paired stream, not bank data.
+            | UpdateOneof::TrackedHistoryAck(_)
+            | UpdateOneof::TrackedAccountVersion(_)
+            | UpdateOneof::TrackedAccountBankSeal(_)
+            | UpdateOneof::TrackedHistoryEpochSeal(_)
+            | UpdateOneof::TrackedHistoryGap(_)
+            | UpdateOneof::TrackedHistoryRejected(_) => None,
         }
     }
 }

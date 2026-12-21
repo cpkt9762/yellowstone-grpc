@@ -411,6 +411,7 @@ mod tests {
         ],
         nonempty_txn_signature: Some(true),
         cuckoo_accounts_filter: None,
+        include_owner_rejected: None,
       },
     );
 
@@ -480,6 +481,10 @@ mod tests {
     );
 
     SubscribeRequest {
+      order_writes: None,
+      order_close: None,
+      tracked_account_history: None,
+      tracked_history_close: None,
       block_footer: Default::default(),
       accounts,
       slots,
@@ -565,6 +570,10 @@ mod tests {
   #[test]
   fn accepts_request_when_accounts_map_is_empty() {
     let request = SubscribeRequest {
+      order_writes: None,
+      order_close: None,
+      tracked_account_history: None,
+      tracked_history_close: None,
       block_footer: Default::default(),
       accounts: HashMap::new(),
       slots: HashMap::new(),
@@ -632,6 +641,7 @@ mod tests {
         ],
         nonempty_txn_signature: None,
         cuckoo_accounts_filter: None,
+        include_owner_rejected: None,
       },
     );
 
