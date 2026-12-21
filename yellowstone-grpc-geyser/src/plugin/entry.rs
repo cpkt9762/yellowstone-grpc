@@ -954,6 +954,56 @@ pub unsafe extern "C" fn _create_plugin() -> *mut dyn GeyserPlugin {
 }
 
 #[cfg(test)]
+impl Plugin {
+    pub(crate) fn test_for_order_routing(
+        grpc_channel: mpsc::UnboundedSender<Message>,
+        broadcast_channel: SubscriberChannels,
+    ) -> Self {
+        let (contact_tx, _contact_rx) = mpsc::unbounded_channel();
+        let (_bank_thread, bank_thread_handle) =
+            crate::bank_thread::BankThread::spawn().expect("local bank thread");
+        Self {
+            inner: Some(PluginInner {
+                entry_test_pause: None,
+                runtime: Builder::new_current_thread()
+                    .build()
+                    .expect("local test runtime"),
+                snapshot_channel: Mutex::new(None),
+                snapshot_channel_closed: AtomicBool::new(false),
+                filter_limits: FilterLimits::default(),
+                grpc_channel,
+                deshred_channel: broadcast::channel(4).0,
+                contact_info_channel: contact_tx,
+                broadcast_channel,
+                blocks_meta_tx: None,
+                dynamic_pre_accounts_program_ids: Arc::new(ArcSwap::from_pointee(HashSet::new())),
+                shm_state: Arc::new(ArcSwap::from_pointee(ShmSubscriptionState::empty())),
+                shm_path: None,
+                owner_reject_registry: Arc::new(OwnerRejectRegistry::default()),
+                plugin_cancellation_token: CancellationToken::new(),
+                plugin_task_tracker: TaskTracker::new(),
+                file_watcher: Arc::new(
+                    FileWatcher::new().expect("local watcher without file registrations"),
+                ),
+                bank_thread_handle,
+            }),
+        }
+    }
+
+    pub(crate) fn test_send_data(&self, message: Message) {
+        let inner = self.inner.as_ref().expect("plugin loaded");
+        inner.send_message(message);
+    }
+
+    pub(crate) fn test_shutdown(self) {
+        if let Some(inner) = self.inner {
+            inner.bank_thread_handle.stop_and_join();
+            inner.runtime.shutdown_background();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tracked_account_history_v1 {
     use super::*;
     use crate::bank_thread::BankThread;
@@ -1217,56 +1267,6 @@ mod tracked_account_history_v1 {
 
         if let Some(inner) = plugin.inner {
             inner.bank_thread_handle.stop_and_join();
-        }
-    }
-}
-
-#[cfg(test)]
-impl Plugin {
-    pub(crate) fn test_for_order_routing(
-        grpc_channel: mpsc::UnboundedSender<Message>,
-        broadcast_channel: SubscriberChannels,
-    ) -> Self {
-        let (contact_tx, _contact_rx) = mpsc::unbounded_channel();
-        let (_bank_thread, bank_thread_handle) =
-            crate::bank_thread::BankThread::spawn().expect("local bank thread");
-        Self {
-            inner: Some(PluginInner {
-                entry_test_pause: None,
-                runtime: Builder::new_current_thread()
-                    .build()
-                    .expect("local test runtime"),
-                snapshot_channel: Mutex::new(None),
-                snapshot_channel_closed: AtomicBool::new(false),
-                filter_limits: FilterLimits::default(),
-                grpc_channel,
-                deshred_channel: broadcast::channel(4).0,
-                contact_info_channel: contact_tx,
-                broadcast_channel,
-                blocks_meta_tx: None,
-                dynamic_pre_accounts_program_ids: Arc::new(ArcSwap::from_pointee(HashSet::new())),
-                shm_state: Arc::new(ArcSwap::from_pointee(ShmSubscriptionState::empty())),
-                shm_path: None,
-                owner_reject_registry: Arc::new(OwnerRejectRegistry::default()),
-                plugin_cancellation_token: CancellationToken::new(),
-                plugin_task_tracker: TaskTracker::new(),
-                file_watcher: Arc::new(
-                    FileWatcher::new().expect("local watcher without file registrations"),
-                ),
-                bank_thread_handle,
-            }),
-        }
-    }
-
-    pub(crate) fn test_send_data(&self, message: Message) {
-        let inner = self.inner.as_ref().expect("plugin loaded");
-        inner.send_message(message);
-    }
-
-    pub(crate) fn test_shutdown(self) {
-        if let Some(inner) = self.inner {
-            inner.bank_thread_handle.stop_and_join();
-            inner.runtime.shutdown_background();
         }
     }
 }

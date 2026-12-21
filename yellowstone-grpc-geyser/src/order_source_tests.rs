@@ -2854,8 +2854,8 @@ mod live_channel_order_fixture {
         )
         .expect("read live_block_reconstruction_v2.rs");
         let mut hasher = Sha256::new();
-        hasher.update(src[r1_start..r1_end].as_bytes());
-        hasher.update(src[r2_start..r2_end].as_bytes());
+        hasher.update(&src.as_bytes()[r1_start..r1_end]);
+        hasher.update(&src.as_bytes()[r2_start..r2_end]);
         hasher.update(&live_bm);
         format!("{:x}", hasher.finalize())
     }
@@ -3066,30 +3066,31 @@ mod live_channel_order_fixture {
         s2.push(Step::WaitAllFinalized(10));
 
         // 3. Dead slot (slot 10 bank 100 dies), followed by slot 11 completing
-        let mut s3 = Vec::new();
-        s3.push(Step::BankStatus {
-            slot: 10,
-            parent: Some(9),
-            status: GeyserSlotStatus::CreatedBank,
-            bank_id: 100,
-        });
-        s3.push(Step::WaitProcessedSlot {
-            slot: 10,
-            status: SlotStatus::CreatedBank,
-            bank_id: Some(100),
-        });
-        s3.push(Step::BankStatus {
-            slot: 10,
-            parent: Some(9),
-            status: GeyserSlotStatus::Dead("dead-test".to_owned()),
-            bank_id: 100,
-        });
-        s3.push(Step::WaitProcessedSlot {
-            slot: 10,
-            status: SlotStatus::Dead,
-            bank_id: Some(100),
-        });
-        s3.push(Step::Settle);
+        let mut s3 = vec![
+            Step::BankStatus {
+                slot: 10,
+                parent: Some(9),
+                status: GeyserSlotStatus::CreatedBank,
+                bank_id: 100,
+            },
+            Step::WaitProcessedSlot {
+                slot: 10,
+                status: SlotStatus::CreatedBank,
+                bank_id: Some(100),
+            },
+            Step::BankStatus {
+                slot: 10,
+                parent: Some(9),
+                status: GeyserSlotStatus::Dead("dead-test".to_owned()),
+                bank_id: 100,
+            },
+            Step::WaitProcessedSlot {
+                slot: 10,
+                status: SlotStatus::Dead,
+                bank_id: Some(100),
+            },
+            Step::Settle,
+        ];
         push_bank_open_and_data(&mut s3, 11, 9, 110);
         s3.push(Step::BankStatus {
             slot: 11,
