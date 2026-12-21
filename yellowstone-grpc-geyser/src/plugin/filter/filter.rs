@@ -250,9 +250,11 @@ impl Filter {
     }
 
     pub(crate) fn has_order_control(&self) -> bool {
-        self.order_source
-            .as_ref()
-            .is_some_and(|r| r.order_writes.is_some() || r.order_close.is_some())
+        self.order_source.as_ref().is_some_and(|r| {
+            r.order_writes.is_some()
+                || r.order_close.is_some()
+                || crate::history_protocol::has_control(r)
+        })
     }
 
     pub fn new(
@@ -271,8 +273,10 @@ impl Filter {
         Ok(Self {
             order_admission: None,
             order_wire_error: None,
-            order_source: (config.order_writes.is_some() || config.order_close.is_some())
-                .then(|| Arc::new(config.clone())),
+            order_source: (config.order_writes.is_some()
+                || config.order_close.is_some()
+                || crate::history_protocol::has_control(config))
+            .then(|| Arc::new(config.clone())),
             accounts: FilterAccounts::new(&config.accounts, &limits.accounts, names)?,
             slots: FilterSlots::new(&config.slots, &limits.slots, names)?,
             transactions: FilterTransactions::new(
@@ -2930,6 +2934,8 @@ mod tests {
         let config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -2967,6 +2973,8 @@ mod tests {
         let config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts,
             slots: HashMap::new(),
@@ -3009,6 +3017,8 @@ mod tests {
         let config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -3050,6 +3060,8 @@ mod tests {
         let config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -3097,6 +3109,8 @@ mod tests {
         let mut config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -3168,6 +3182,8 @@ mod tests {
         let mut config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -3239,6 +3255,8 @@ mod tests {
         let config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -3296,6 +3314,8 @@ mod tests {
         let mut config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -3909,6 +3929,8 @@ mod tests {
         let config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts: HashMap::new(),
             slots: HashMap::new(),
@@ -5822,6 +5844,8 @@ mod cuckoo_tests {
         let config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts,
             slots: HashMap::new(),
@@ -5886,6 +5910,8 @@ mod cuckoo_tests {
         let config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts,
             slots: HashMap::new(),
@@ -5942,6 +5968,8 @@ mod cuckoo_tests {
         let config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts,
             slots: HashMap::new(),
@@ -6002,6 +6030,8 @@ mod cuckoo_tests {
         let config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             block_footer: Default::default(),
             accounts,
             slots: HashMap::new(),
@@ -6198,6 +6228,8 @@ mod cuckoo_tests {
             let config = SubscribeRequest {
                 order_writes: None,
                 order_close: None,
+                tracked_account_history: None,
+                tracked_history_close: None,
                 block_footer: Default::default(),
                 accounts: HashMap::new(),
                 slots: HashMap::new(),
@@ -6741,6 +6773,8 @@ mod cuckoo_tests {
             let config = SubscribeRequest {
                 order_writes: None,
                 order_close: None,
+                tracked_account_history: None,
+                tracked_history_close: None,
                 block_footer: Default::default(),
                 accounts: HashMap::new(),
                 slots: HashMap::new(),
@@ -6790,6 +6824,8 @@ mod cuckoo_tests {
             let config = SubscribeRequest {
                 order_writes: None,
                 order_close: None,
+                tracked_account_history: None,
+                tracked_history_close: None,
                 block_footer: Default::default(),
                 accounts: HashMap::new(),
                 slots: HashMap::new(),
@@ -6835,6 +6871,8 @@ mod cuckoo_tests {
             let config = SubscribeRequest {
                 order_writes: None,
                 order_close: None,
+                tracked_account_history: None,
+                tracked_history_close: None,
                 block_footer: Default::default(),
                 accounts: HashMap::new(),
                 slots: HashMap::new(),
@@ -7057,6 +7095,8 @@ mod owner_reject_tests {
         SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             accounts: HashMap::from([(
                 "explicit".to_owned(),
                 SubscribeRequestFilterAccounts {
@@ -7200,6 +7240,8 @@ mod owner_reject_tests {
         let config = SubscribeRequest {
             order_writes: None,
             order_close: None,
+            tracked_account_history: None,
+            tracked_history_close: None,
             blocks: HashMap::from([(
                 "block".to_owned(),
                 SubscribeRequestFilterBlocks {

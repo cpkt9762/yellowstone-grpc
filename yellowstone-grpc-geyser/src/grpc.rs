@@ -370,6 +370,9 @@ impl OrderQueue {
                 Some(UpdateOneof::OrderGap(gap)) => {
                     gap.context.as_ref().map(|c| c.source_epoch.as_slice())
                 }
+                Some(UpdateOneof::TrackedHistoryGap(gap)) => {
+                    gap.context.as_ref().map(|c| c.source_epoch.as_slice())
+                }
                 _ => None,
             },
             _ => None,
@@ -379,25 +382,47 @@ impl OrderQueue {
         pending: &mut std::collections::VecDeque<FilteredUpdate>,
         update: FilteredUpdate,
     ) -> anyhow::Result<()> {
-        if pending
-            .iter()
-            .any(|old| Self::gap_epoch(old) == Self::gap_epoch(&update))
-        {
+        if pending.iter().any(|old| {
+            Self::gap_epoch(old) == Self::gap_epoch(&update)
+                && matches!(
+                    (&old.message, &update.message),
+                    (FilteredUpdateOneof::Order(a), FilteredUpdateOneof::Order(b))
+                        if a.update_oneof.as_ref().map(std::mem::discriminant)
+                            == b.update_oneof.as_ref().map(std::mem::discriminant)
+                )
+        }) {
             return Ok(());
         }
+        let has_history_gap = |u: &FilteredUpdate| {
+            matches!(
+                &u.message,
+                FilteredUpdateOneof::Order(wire)
+                    if matches!(
+                        wire.update_oneof,
+                        Some(yellowstone_grpc_proto::prelude::subscribe_update::UpdateOneof::TrackedHistoryGap(_))
+                    )
+            )
+        };
+        let multiplier = if has_history_gap(&update) || pending.iter().any(has_history_gap) {
+            2
+        } else {
+            1
+        };
         anyhow::ensure!(
-            pending.len() < crate::order_protocol::MAX_TRACKED_KEYS,
+            pending.len() < crate::order_protocol::MAX_TRACKED_KEYS * multiplier,
             "B revocation epoch budget exhausted"
         );
         pending.push_back(update);
         Ok(())
     }
-    fn send(&self, update: FilteredUpdate) -> anyhow::Result<()> {
+    fn send(&self, mut update: FilteredUpdate) -> anyhow::Result<()> {
         use yellowstone_grpc_proto::prelude::subscribe_update::UpdateOneof;
         let (gap, reserved) = match &update.message {
             FilteredUpdateOneof::Order(wire) => match wire.update_oneof.as_ref() {
-                Some(UpdateOneof::OrderGap(_)) => (true, true),
-                Some(UpdateOneof::OrderRejected(_)) => (false, true),
+                Some(UpdateOneof::OrderGap(_) | UpdateOneof::TrackedHistoryGap(_)) => (true, true),
+                Some(UpdateOneof::OrderRejected(_) | UpdateOneof::TrackedHistoryRejected(_)) => {
+                    (false, true)
+                }
                 _ => (false, false),
             },
             _ => (false, false),
@@ -408,6 +433,13 @@ impl OrderQueue {
             self.data.as_ref()
         }
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(credit) = update.deferred_credit.take() {
+            let credit = Arc::try_unwrap(credit)
+                .map_err(|_| anyhow::anyhow!("deferred B credit has multiple owners"))?;
+            return sender
+                .try_send_prepaid(Ok(update), credit)
+                .map_err(|_| anyhow::anyhow!("prepaid B queue failed"));
+        }
         if gap {
             let mut pending = self
                 .pending_gap
@@ -445,7 +477,8 @@ impl OrderQueue {
 }
 
 /// No data/control channel, semaphore or lock is initialized for a v1-only client.
-struct LazyOrderQueue {
+pub(crate) struct LazyOrderQueue {
+    history: std::sync::OnceLock<Arc<crate::tracked_history::HistoryRegistry>>,
     source: SubscribeSender,
     limits: crate::plugin::filter::limits::FilterLimitsOrder,
     queue: std::sync::OnceLock<OrderQueue>,
@@ -456,12 +489,47 @@ impl LazyOrderQueue {
         limits: &crate::plugin::filter::limits::FilterLimitsOrder,
     ) -> Self {
         Self {
+            history: std::sync::OnceLock::new(),
             source: source.clone(),
             limits: limits.clone(),
             queue: std::sync::OnceLock::new(),
         }
     }
-    fn send(&self, update: FilteredUpdate) -> anyhow::Result<()> {
+    fn cancel_history_data(&self) {
+        if let Some(queue) = self.queue.get() {
+            if let Ok(data) = &queue.data {
+                data.cancel_independent();
+            }
+        }
+    }
+    fn enable_history(&self, registry: &Arc<crate::tracked_history::HistoryRegistry>) {
+        self.history.get_or_init(|| Arc::clone(registry));
+        self.source.prioritize_primary();
+    }
+    pub(crate) fn reserve_deferred(
+        &self,
+        bytes: usize,
+    ) -> anyhow::Result<Arc<crate::util::stream::DeferredCredit>> {
+        let queue = self
+            .queue
+            .get_or_init(|| OrderQueue::new(&self.source, &self.limits));
+        let sender = queue.data.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(Arc::new(
+            sender
+                .reserve_independent(bytes)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        ))
+    }
+    fn send(&self, mut update: FilteredUpdate) -> anyhow::Result<()> {
+        if let Some(registry) = self.history.get() {
+            if update.history_lease.is_none() {
+                let charge = prost::Message::encoded_len(&update)
+                    .checked_mul(16)
+                    .and_then(|n| n.checked_add(4096))
+                    .ok_or_else(|| anyhow::anyhow!("history output charge overflow"))?;
+                update.history_lease = Some(registry.reserve(charge)?);
+            }
+        }
         self.queue
             .get_or_init(|| OrderQueue::new(&self.source, &self.limits))
             .send(update)
@@ -505,6 +573,7 @@ type DeshredSubscribeSender = LoadAwareSender<
 #[derive(Debug, Clone)]
 pub struct SubscriberChannels {
     pub(crate) order_integrity: Arc<crate::order_integrity::OrderIntegrity>,
+    pub(crate) history: Arc<crate::tracked_history::HistoryRegistry>,
     #[cfg(test)]
     pub(crate) revision_timestamp: Option<prost_types::Timestamp>,
     pub(crate) callback_watermark: Arc<AtomicU64>,
@@ -537,6 +606,7 @@ impl SubscriberChannels {
     /// Panics if a capacity is `0` or above `usize::MAX / 2`, as [`broadcast::channel`] does.
     pub fn new(processed: usize, confirmed: usize, finalized: usize) -> Self {
         Self {
+            history: Arc::new(crate::tracked_history::HistoryRegistry::default()),
             order_integrity: Arc::new(crate::order_integrity::OrderIntegrity::new(
                 Default::default(),
             )),
@@ -687,6 +757,7 @@ impl SubscriberChannels {
 
     pub fn observe_callback(&self, slot: u64) {
         self.callback_watermark.fetch_max(slot, Ordering::SeqCst);
+        self.history.observe_callback(slot);
     }
 
     pub(crate) fn send_group(
@@ -1062,6 +1133,8 @@ pub struct ClientSession {
     /// The client's filter, shared with its indexed subscriber while the client is indexed.
     pub filter: Arc<Filter>,
     pub(crate) order: crate::order_stream::OrderSession,
+    history: crate::history_session::HistorySession,
+    order_only_seen: bool,
     owner_reject: OwnerRejectSubscription,
     owner_reject_owners: Vec<Pubkey>,
     pub cancellation_token: CancellationToken,
@@ -1107,6 +1180,8 @@ impl ClientSession {
             endpoint,
             filter: Arc::new(filter),
             order: crate::order_stream::OrderSession::default(),
+            history: crate::history_session::HistorySession::default(),
+            order_only_seen: false,
             owner_reject: OwnerRejectSubscription::new(Arc::new(OwnerRejectRegistry::default())),
             owner_reject_owners: Vec::new(),
             cancellation_token,
@@ -1768,6 +1843,10 @@ impl GrpcService {
         broadcast.order_integrity = Arc::new(crate::order_integrity::OrderIntegrity::new(
             config.filter_limits.order.clone(),
         ));
+        broadcast.history = Arc::new(crate::tracked_history::HistoryRegistry::new(
+            config.filter_limits.history.clone(),
+            config.filter_limits.order.max_watchers,
+        ));
         // Deshred subscribers receive their own commitment-free stream.
         let (deshred_broadcast_tx, _) = broadcast::channel(config.channel_capacity);
         let (replay_first_available_slot, replay_stored_slots_tx, replay_stored_slots_rx) =
@@ -2052,6 +2131,7 @@ impl GrpcService {
                     Some(Ok(envelope)) => {
                         let is_order_request = envelope.request.order_writes.is_some()
                             || envelope.request.order_close.is_some()
+                            || crate::history_protocol::has_control(&envelope.request)
                             || order_admission.is_some();
                         if !is_order_request && forwarded_first && envelope.request.ping.is_none() {
                             if !client_live || Instant::now() < next_change_at {
@@ -2090,6 +2170,7 @@ impl GrpcService {
             let subscribe_request = envelope.request;
             let admission = if subscribe_request.order_writes.is_some()
                 || subscribe_request.order_close.is_some()
+                || crate::history_protocol::has_control(&subscribe_request)
             {
                 let semaphore = Arc::clone(
                     order_admission.get_or_insert_with(|| Arc::new(Semaphore::new(1))),
@@ -2109,6 +2190,7 @@ impl GrpcService {
                     .then(|| "B startup snapshot unsupported".to_owned())
             });
             if subscribe_request.order_close.is_some()
+                || subscribe_request.tracked_history_close.is_some()
                 || (subscribe_request.order_writes.is_some() && subscribe_request.ping.is_some())
             {
                 let mut filter = Filter::order_control(subscribe_request);
@@ -2253,20 +2335,33 @@ impl GrpcService {
         let mut deferred_request: Option<ClientRequest<(Option<u64>, Filter)>> = None;
         let (mut commitment, index_keys, mut messages_rx) = if let Some(snapshot_rx) = snapshot_rx {
             let _admission = first_filter.order_admission.take();
-            if let Some(raw) = first_filter
-                .order_source
-                .as_ref()
-                .filter(|r| r.order_writes.is_some() || r.order_close.is_some())
-            {
-                let rejected = session.order.reject(
-                    raw.order_writes.as_ref(),
-                    yellowstone_grpc_proto::prelude::OrderRejectReason::ScopeCoverageInvalid,
-                    "B startup snapshot unsupported",
-                );
-                if b_queue.send(rejected).is_err() {
-                    log::warn!("B startup rejection could not be queued");
+            if let Some(raw) = first_filter.order_source.as_ref().filter(|r| {
+                r.order_writes.is_some()
+                    || r.order_close.is_some()
+                    || crate::history_protocol::has_control(r)
+            }) {
+                if crate::history_protocol::has_control(raw) {
+                    if let Err(error) = session.history.reject(
+                        raw,
+                        "B startup snapshot unsupported",
+                        &mut |update| b_queue.send(update),
+                    ) {
+                        log::warn!("history startup rejection could not be queued: {error}");
+                    }
+                } else {
+                    let rejected = session.order.reject(
+                        raw.order_writes.as_ref(),
+                        yellowstone_grpc_proto::prelude::OrderRejectReason::ScopeCoverageInvalid,
+                        "B startup snapshot unsupported",
+                    );
+                    if b_queue.send(rejected).is_err() {
+                        log::warn!("B startup rejection could not be queued");
+                    }
                 }
-                if raw.order_close.is_none() && raw.ping.is_none() {
+                if raw.order_close.is_none()
+                    && raw.tracked_history_close.is_none()
+                    && raw.ping.is_none()
+                {
                     session.set_filter(first_filter);
                 }
             } else {
@@ -2331,7 +2426,7 @@ impl GrpcService {
             let commitment = if first_filter
                 .order_source
                 .as_ref()
-                .is_some_and(|r| r.order_close.is_some())
+                .is_some_and(|r| r.order_close.is_some() || r.tracked_history_close.is_some())
             {
                 CommitmentLevel::Processed
             } else {
@@ -2404,8 +2499,21 @@ impl GrpcService {
                 }
             };
         }
+        macro_rules! h_step {
+            ($step:expr) => {
+                if let Err(error) = session.order.check_watch().and_then(|()| $step) {
+                    log::warn!("tracked_account_history_v1 stopped: {error}");
+                    if let Err(gap_error) = session.history.fail_error(&error, &mut b_send) {
+                        log::warn!("tracked history gap pending: {gap_error}");
+                    }
+                }
+            };
+        }
 
         'outer: loop {
+            if session.history.has_failed() {
+                b_queue.cancel_history_data();
+            }
             if session.order.ever_requested() {
                 b_queue.flush();
             }
@@ -2418,7 +2526,13 @@ impl GrpcService {
 
             tokio::select! {
                 _ = cancellation_token.cancelled() => {
-                    if session.order.ever_requested() {
+                    if session.history.ever {
+                        h_step!(session.history.fail_with(
+                            yellowstone_grpc_proto::prelude::OrderGapReason::Shutdown,
+                            "server shutdown",
+                            &mut b_send,
+                        ));
+                    } else if session.order.ever_requested() {
                         b_step!(session.order.fail(
                             yellowstone_grpc_proto::prelude::OrderGapReason::Shutdown,
                             None,
@@ -2439,7 +2553,11 @@ impl GrpcService {
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    b_step!(session.order.check_deadline(&mut b_send));
+                    if session.history.ever {
+                        h_step!(session.history.tick(&mut b_send));
+                    } else {
+                        b_step!(session.order.check_deadline(&mut b_send));
+                    }
                 }
                 mut message = async {
                     if let Some(message) = deferred_request.take() {
@@ -2494,6 +2612,30 @@ impl GrpcService {
                             let order_source = filter_new.order_source.clone();
                             let pending_conflict = session.order.has_pending();
                             if let Some(raw) = order_source.as_ref() {
+                                if crate::history_protocol::has_control(raw) {
+                                    b_queue.enable_history(&broadcast.history);
+                                }
+                                if raw.order_writes.is_some()
+                                    && raw.tracked_account_history.is_none()
+                                {
+                                    session.order_only_seen = true;
+                                }
+                                if (raw.order_close.is_some()
+                                    || raw.tracked_history_close.is_some())
+                                    && (session.history.ever
+                                        || crate::history_protocol::has_control(raw))
+                                {
+                                    if let Some(error) = wire_error.as_ref() {
+                                        h_step!(session.history.reject(raw, error, &mut b_send));
+                                    } else {
+                                        h_step!(session.history.close(
+                                            raw,
+                                            &broadcast.history.watermark,
+                                            &mut b_send,
+                                        ));
+                                    }
+                                    continue;
+                                }
                                 if raw.order_writes.is_some() && raw.ping.is_some() {
                                     let _ = b_send(session.order.reject(
                                         raw.order_writes.as_ref(),
@@ -2519,7 +2661,9 @@ impl GrpcService {
                                     }
                                     continue;
                                 }
-                                if session.order.ever_requested() {
+                                if session.history.ever {
+                                    h_step!(session.history.coverage_changed(raw, &mut b_send));
+                                } else if session.order.ever_requested() {
                                     b_step!(session.order.coverage_changed(raw, &mut b_send));
                                 }
                             }
@@ -2601,11 +2745,38 @@ impl GrpcService {
                                     b_step!(session.order.refresh_pending_owner(owner));
                                 }
                             }
-                            if let Some(raw) = order_source
-                                .as_ref()
-                                .filter(|r| r.order_writes.is_some() && watch_ready)
-                            {
-                                if pending_conflict {
+                            if let Some(raw) = order_source.as_ref().filter(|r| {
+                                (r.order_writes.is_some() || crate::history_protocol::has_control(r))
+                                    && watch_ready
+                            }) {
+                                if session.history.ever || crate::history_protocol::has_control(raw)
+                                {
+                                    b_queue.enable_history(&broadcast.history);
+                                    if session.order_only_seen {
+                                        h_step!(session.history.reject(
+                                            raw,
+                                            "cannot add history to an order-only coverage chain",
+                                            &mut b_send,
+                                        ));
+                                    } else if let Some(error) = wire_error.as_ref() {
+                                        h_step!(session.history.reject(raw, error, &mut b_send));
+                                    } else if let Some(owner) = owner_ack.as_ref() {
+                                        h_step!(session.history.request(
+                                            raw,
+                                            owner,
+                                            &broadcast.history,
+                                            &broadcast.history.watermark,
+                                            &broadcast.order_integrity.limits,
+                                            &mut b_send,
+                                        ));
+                                    } else {
+                                        h_step!(session.history.reject(
+                                            raw,
+                                            "actual owner ack missing",
+                                            &mut b_send,
+                                        ));
+                                    }
+                                } else if pending_conflict {
                                     let _ = b_send(session.order.reject(
                                         raw.order_writes.as_ref(),
                                         yellowstone_grpc_proto::prelude::OrderRejectReason::PendingExists,
@@ -2663,7 +2834,7 @@ impl GrpcService {
                         }
                     };
 
-                    if session.order.ever_requested() {
+                    if session.order.ever_requested() && !session.history.ever {
                         if let Some(late) = &messages.late {
                             for bank in late.iter() {
                                 b_step!(session.order.late(*bank, &mut b_send));
@@ -2675,7 +2846,11 @@ impl GrpcService {
                         .as_ref()
                         .filter(|_| session.order.ever_requested())
                     {
-                        b_step!(session.order.begin(bank.clone(), &mut b_send));
+                        if session.history.ever {
+                            h_step!(session.history.begin(bank.clone(), &mut b_send));
+                        } else {
+                            b_step!(session.order.begin(bank.clone(), &mut b_send));
+                        }
                     }
                     for message in messages.iter() {
                         let updates = session
@@ -2712,11 +2887,20 @@ impl GrpcService {
                         match sent {
                             Ok(()) => {
                                 if let Some(updates) = &updates {
-                                    b_step!(session.order.observe_sent(
-                                        message,
-                                        updates,
-                                        &mut b_send,
-                                    ));
+                                    if session.history.ever {
+                                        h_step!(session.history.observe_sent(
+                                            message,
+                                            updates,
+                                            &b_queue,
+                                            &mut b_send,
+                                        ));
+                                    } else {
+                                        b_step!(session.order.observe_sent(
+                                            message,
+                                            updates,
+                                            &mut b_send,
+                                        ));
+                                    }
                                 }
                             }
                             Err(TrySendError::Full(())) => {
@@ -2761,12 +2945,16 @@ impl GrpcService {
                             .as_ref()
                             .filter(|_| session.order.ever_requested())
                     {
-                        b_step!(session.order.end(
-                            *slot,
-                            *bank_id,
-                            broadcast.callback_watermark.load(Ordering::SeqCst),
-                            &mut b_send,
-                        ));
+                        if session.history.ever {
+                            h_step!(session.history.end((*slot, *bank_id), &mut b_send));
+                        } else {
+                            b_step!(session.order.end(
+                                *slot,
+                                *bank_id,
+                                broadcast.callback_watermark.load(Ordering::SeqCst),
+                                &mut b_send,
+                            ));
+                        }
                     }
                 }
             }
@@ -2981,20 +3169,35 @@ impl GrpcService {
                 maybe = client_rx.recv() => match maybe {
                     Some(Ok((_from_slot, mut filter_new))) => {
                         let _admission = filter_new.order_admission.take();
-                        if let Some(raw) = filter_new
-                            .order_source
-                            .as_ref()
-                            .filter(|r| r.order_writes.is_some() || r.order_close.is_some())
-                        {
-                            let rejected = session.order.reject(
-                                raw.order_writes.as_ref(),
-                                yellowstone_grpc_proto::prelude::OrderRejectReason::ScopeCoverageInvalid,
-                                "B startup snapshot unsupported",
-                            );
-                            if b_queue.send(rejected).is_err() {
-                                log::warn!("B startup rejection could not be queued");
+                        if let Some(raw) = filter_new.order_source.as_ref().filter(|r| {
+                            r.order_writes.is_some()
+                                || r.order_close.is_some()
+                                || crate::history_protocol::has_control(r)
+                        }) {
+                            if crate::history_protocol::has_control(raw) {
+                                if let Err(error) = session.history.reject(
+                                    raw,
+                                    "B startup snapshot unsupported",
+                                    &mut |update| b_queue.send(update),
+                                ) {
+                                    log::warn!(
+                                        "history startup rejection could not be queued: {error}"
+                                    );
+                                }
+                            } else {
+                                let rejected = session.order.reject(
+                                    raw.order_writes.as_ref(),
+                                    yellowstone_grpc_proto::prelude::OrderRejectReason::ScopeCoverageInvalid,
+                                    "B startup snapshot unsupported",
+                                );
+                                if b_queue.send(rejected).is_err() {
+                                    log::warn!("B startup rejection could not be queued");
+                                }
                             }
-                            if raw.order_close.is_some() || raw.ping.is_some() {
+                            if raw.order_close.is_some()
+                                || raw.tracked_history_close.is_some()
+                                || raw.ping.is_some()
+                            {
                                 continue;
                             }
                         }
@@ -3852,6 +4055,8 @@ fn asks_for_nothing(request: &SubscribeRequest) -> bool {
         ping: _,
         order_writes,
         order_close,
+        tracked_account_history,
+        tracked_history_close,
     } = request;
     accounts.is_empty()
         && slots.is_empty()
@@ -3864,6 +4069,8 @@ fn asks_for_nothing(request: &SubscribeRequest) -> bool {
         && from_slot.is_none()
         && order_writes.is_none()
         && order_close.is_none()
+        && tracked_account_history.is_none()
+        && tracked_history_close.is_none()
 }
 
 #[cfg(test)]

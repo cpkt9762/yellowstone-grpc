@@ -1,9 +1,12 @@
 use {
-    futures::Stream,
+    futures::{task::AtomicWaker, Stream},
     std::{
         fmt,
         marker::PhantomData,
-        sync::Arc,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc,
+        },
         task::{Context, Poll},
     },
     thiserror::Error,
@@ -144,6 +147,7 @@ impl<T> Weigher for UnitWeigher<T> {
 /// State shared between every [`LoadAwareSender`] and the [`LoadAwareReceiver`].
 #[derive(Debug)]
 struct Shared {
+    cancelled: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     revision_credit_owners: std::sync::atomic::AtomicUsize,
     /// One permit per unit of weight. A sender acquires the item weight before queueing and the
@@ -173,6 +177,31 @@ impl Shared {
     }
 }
 
+// Shared by all lanes and clones of this physical queue, unlike lane credits.
+#[derive(Default)]
+struct PublicationState {
+    priority: AtomicBool,
+    publishing: AtomicUsize,
+    waker: AtomicWaker,
+}
+struct Publication<'a>(&'a PublicationState);
+impl PublicationState {
+    fn enter(&self) -> Publication<'_> {
+        // Count even before priority is enabled: an old in-flight sender must
+        // remain visible across the receiver's false-to-true transition.
+        self.publishing.fetch_add(1, Ordering::SeqCst);
+        Publication(self)
+    }
+}
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        self.0.publishing.fetch_sub(1, Ordering::SeqCst);
+        if self.0.priority.load(Ordering::SeqCst) {
+            self.0.waker.wake();
+        }
+    }
+}
+
 // Primary credit uses only its weight, as in the original A queue. Only an
 // independent B lane carries ownership so its pool survives sender teardown.
 struct QueueCredit {
@@ -195,15 +224,38 @@ impl Drop for QueueCredit {
     }
 }
 
+#[derive(Debug)]
+pub struct DeferredCredit {
+    owner: Option<Arc<Shared>>,
+    weight: u32,
+}
+impl Drop for DeferredCredit {
+    fn drop(&mut self) {
+        if let Some(s) = self.owner.take() {
+            s.semaphore.add_permits(self.weight as usize);
+        }
+    }
+}
+
 /// Sender end of the channel created by [`load_aware_channel`].
 ///
 /// It can be cloned freely, every clone shares the same capacity and weighs items with its own
 /// clone of the [`Weigher`] `W`.
+#[cfg(test)]
+#[derive(Debug)]
+struct PublicationPause {
+    after_send: bool,
+    entered: std::sync::Barrier,
+    resume: std::sync::Barrier,
+}
 pub struct LoadAwareSender<T, W> {
+    publication: Arc<PublicationState>,
     shared: Arc<Shared>,
     inner: UnboundedSender<(QueueCredit, T)>,
     independent: bool,
     weigher: W,
+    #[cfg(test)]
+    publication_pause: Option<Arc<PublicationPause>>,
 }
 
 impl<T, W> fmt::Debug for LoadAwareSender<T, W> {
@@ -217,10 +269,13 @@ impl<T, W> fmt::Debug for LoadAwareSender<T, W> {
 impl<T, W: Clone> Clone for LoadAwareSender<T, W> {
     fn clone(&self) -> Self {
         Self {
+            publication: Arc::clone(&self.publication),
             shared: Arc::clone(&self.shared),
             inner: self.inner.clone(),
             independent: self.independent,
             weigher: self.weigher.clone(),
+            #[cfg(test)]
+            publication_pause: self.publication_pause.clone(),
         }
     }
 }
@@ -229,9 +284,16 @@ impl<T, W: Clone> Clone for LoadAwareSender<T, W> {
 ///
 /// Dropping it closes the channel and wakes every sender waiting for capacity.
 pub struct LoadAwareReceiver<T> {
+    publication: Arc<PublicationState>,
     shared: Arc<Shared>,
     inner: UnboundedReceiver<(QueueCredit, T)>,
+    deferred: std::collections::VecDeque<(QueueCredit, T)>,
+    #[cfg(test)]
+    pending_injection: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
+
+// No field is structurally pinned; moving queued values is the receiver API.
+impl<T> Unpin for LoadAwareReceiver<T> {}
 
 impl<T> Drop for LoadAwareReceiver<T> {
     fn drop(&mut self) {
@@ -278,21 +340,30 @@ where
     );
     let (inner_sender, inner_receiver) = tokio::sync::mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
+        cancelled: Default::default(),
         #[cfg(test)]
         revision_credit_owners: Default::default(),
         semaphore: Semaphore::new(weighted_capacity),
         capacity: weighted_capacity,
     });
+    let publication = Arc::new(PublicationState::default());
     let sender = LoadAwareSender {
+        publication: Arc::clone(&publication),
         shared: Arc::clone(&shared),
         inner: inner_sender,
         independent: false,
         weigher,
+        #[cfg(test)]
+        publication_pause: None,
     };
 
     let rx = LoadAwareReceiver {
+        publication,
         shared,
         inner: inner_receiver,
+        deferred: std::collections::VecDeque::new(),
+        #[cfg(test)]
+        pending_injection: None,
     };
 
     (sender, rx)
@@ -302,6 +373,71 @@ impl<T, W> LoadAwareSender<T, W>
 where
     W: Weigher<Item = T>,
 {
+    pub fn cancel_independent(&self) {
+        if self.independent {
+            self.shared
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    pub fn prioritize_primary(&self) {
+        self.publication.priority.store(true, Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    fn pause_publication(&self, after_send: bool) {
+        if let Some(pause) = &self.publication_pause {
+            if pause.after_send == after_send {
+                pause.entered.wait();
+                pause.resume.wait();
+            }
+        }
+    }
+    pub fn reserve_independent(&self, weight: usize) -> Result<DeferredCredit, &'static str> {
+        if !self.independent || weight > self.shared.capacity {
+            return Err("invalid deferred B credit");
+        }
+        let weight = u32::try_from(weight).map_err(|_| "deferred B weight overflow")?;
+        let permit = self
+            .shared
+            .semaphore
+            .try_acquire_many(weight)
+            .map_err(|_| "shared B queue credit exhausted")?;
+        permit.forget();
+        Ok(DeferredCredit {
+            owner: Some(Arc::clone(&self.shared)),
+            weight,
+        })
+    }
+    pub fn try_send_prepaid(
+        &self,
+        item: T,
+        mut credit: DeferredCredit,
+    ) -> Result<(), TrySendError<T>> {
+        if !self.independent
+            || !credit
+                .owner
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, &self.shared))
+            || credit.weight < self.weigher.weight(&item)
+        {
+            return Err(TrySendError::Full(item));
+        }
+        let queued = QueueCredit {
+            weight: credit.weight,
+            independent: credit.owner.take(),
+        };
+        let _publication = self.publication.enter();
+        #[cfg(test)]
+        self.pause_publication(false);
+        let result = self.inner.send((queued, item)).map_err(|e| {
+            let (credit, item) = e.0;
+            credit.release(&self.shared);
+            TrySendError::Closed(item)
+        });
+        #[cfg(test)]
+        self.pause_publication(true);
+        result
+    }
     fn queue_credit(&self, weight: u32) -> QueueCredit {
         let independent = if self.independent {
             #[cfg(test)]
@@ -366,11 +502,17 @@ where
         };
         let credit = self.queue_credit(weight);
         permit.forget();
-        self.inner.send((credit, item)).map_err(|err| {
+        let _publication = self.publication.enter();
+        #[cfg(test)]
+        self.pause_publication(false);
+        let result = self.inner.send((credit, item)).map_err(|err| {
             let (credit, item) = err.0;
             credit.release(&self.shared);
             SendError(item)
-        })
+        });
+        #[cfg(test)]
+        self.pause_publication(true);
+        result
     }
 
     /// Independent credit pool, sharing exactly the same ordered mpsc queue.
@@ -383,7 +525,9 @@ where
             return Err("invalid queue credit capacity");
         }
         Ok(Self {
+            publication: Arc::clone(&self.publication),
             shared: Arc::new(Shared {
+                cancelled: Default::default(),
                 #[cfg(test)]
                 revision_credit_owners: Default::default(),
                 semaphore: Semaphore::new(capacity),
@@ -392,6 +536,8 @@ where
             inner: self.inner.clone(),
             independent: true,
             weigher: self.weigher.clone(),
+            #[cfg(test)]
+            publication_pause: self.publication_pause.clone(),
         })
     }
 
@@ -408,11 +554,17 @@ where
         };
         let credit = self.queue_credit(weight);
         permit.forget();
-        self.inner.send((credit, item)).map_err(|err| {
+        let _publication = self.publication.enter();
+        #[cfg(test)]
+        self.pause_publication(false);
+        let result = self.inner.send((credit, item)).map_err(|err| {
             let (credit, item) = err.0;
             credit.release(&self.shared);
             TrySendError::Closed(item)
-        })
+        });
+        #[cfg(test)]
+        self.pause_publication(true);
+        result
     }
 
     /// Strict admission for B: never clamp a message larger than its byte budget.
@@ -457,6 +609,7 @@ where
     /// * `last_item` - The last item the receiver gets.
     pub fn close_with(&self, last_item: T) {
         self.shared.semaphore.close();
+        let _publication = self.publication.enter();
         let _ = self.inner.send((
             QueueCredit {
                 weight: 0,
@@ -486,6 +639,14 @@ impl<T> LoadAwareReceiver<T> {
         poll_fn(|cx| self.poll_recv(cx)).await
     }
 
+    fn poll_unconstrained(&mut self, cx: &mut Context<'_>) -> Poll<Option<(QueueCredit, T)>> {
+        use std::future::{poll_fn, Future};
+        std::pin::pin!(tokio::task::coop::unconstrained(poll_fn(|cx| self
+            .inner
+            .poll_recv(cx))))
+        .poll(cx)
+    }
+
     /// Polls for the next item, releasing its weight back to the channel.
     ///
     /// # Arguments
@@ -497,6 +658,75 @@ impl<T> LoadAwareReceiver<T> {
     /// [`Poll::Ready`] with the next item, or with [`None`] once the channel is empty and every
     /// [`LoadAwareSender`] is dropped. [`Poll::Pending`] otherwise.
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        if self.publication.priority.load(Ordering::SeqCst) {
+            let mut confirmed_empty = false;
+            let mut closed = false;
+            // len may exclude a reserved unpublished tail. It is used only as
+            // a finite work bound; one unit always permits the recheck protocol.
+            let limit = self.inner.len().saturating_add(1);
+            for _ in 0..limit {
+                let item = match self.poll_unconstrained(cx) {
+                    Poll::Ready(item) => item,
+                    Poll::Pending => {
+                        #[cfg(test)]
+                        if let Some(inject) = self.pending_injection.take() {
+                            inject();
+                        }
+                        self.publication.waker.register(cx.waker());
+                        if self.publication.publishing.load(Ordering::SeqCst) != 0 {
+                            return Poll::Pending;
+                        }
+                        // A publisher may have completed between the first poll
+                        // and this zero observation. Re-poll before sending B.
+                        match self.poll_unconstrained(cx) {
+                            Poll::Ready(item) => item,
+                            Poll::Pending => {
+                                confirmed_empty = true;
+                                break;
+                            }
+                        }
+                    }
+                };
+                let Some((credit, item)) = item else {
+                    confirmed_empty = true;
+                    closed = true;
+                    break;
+                };
+                if credit.independent.is_none() {
+                    credit.release(&self.shared);
+                    return Poll::Ready(Some(item));
+                }
+                if credit
+                    .independent
+                    .as_ref()
+                    .is_some_and(|s| s.cancelled.load(Ordering::Acquire))
+                {
+                    credit.release(&self.shared);
+                    drop(item);
+                } else {
+                    self.deferred.push_back((credit, item));
+                }
+            }
+            if !confirmed_empty {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            while let Some((credit, item)) = self.deferred.pop_front() {
+                let cancelled = credit
+                    .independent
+                    .as_ref()
+                    .is_some_and(|s| s.cancelled.load(Ordering::Acquire));
+                credit.release(&self.shared);
+                if !cancelled {
+                    return Poll::Ready(Some(item));
+                }
+            }
+            return if closed {
+                Poll::Ready(None)
+            } else {
+                Poll::Pending
+            };
+        }
         self.inner.poll_recv(cx).map(|maybe| {
             maybe.map(|(credit, item)| {
                 credit.release(&self.shared);
@@ -928,5 +1158,424 @@ mod order_writes_v1 {
         assert_eq!(control.current_weight(), 0);
         drop(rx);
         assert!(matches!(b.try_send(6), Err(TrySendError::Closed(6))));
+    }
+}
+
+#[cfg(test)]
+mod tracked_account_history_v1 {
+    use super::*;
+    struct WakeProbe(std::sync::atomic::AtomicUsize);
+    impl futures::task::ArcWake for WakeProbe {
+        fn wake_by_ref(this: &Arc<Self>) {
+            this.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    async fn controlled_publication(after_send: bool, method: u8) {
+        let (a, mut rx) = load_aware_channel(1, UnitWeigher::<u32>::new());
+        let b = a.with_budget(2).expect("B pool");
+        a.prioritize_primary();
+        b.try_send(0).expect("old deferred B");
+        let item = tokio::task::coop::unconstrained(rx.inner.recv())
+            .await
+            .expect("move B to deferred without releasing credit");
+        rx.deferred.push_back(item);
+        let pause = Arc::new(PublicationPause {
+            after_send,
+            entered: std::sync::Barrier::new(2),
+            resume: std::sync::Barrier::new(2),
+        });
+        let is_a = !after_send && method != 2;
+        let mut sender = if is_a { a.clone() } else { b.clone() };
+        sender.publication_pause = Some(Arc::clone(&pause));
+        let probe = Arc::new(WakeProbe(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = futures::task::waker(Arc::clone(&probe));
+        let mut cx = Context::from_waker(&waker);
+        let pending = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                if method == 0 {
+                    sender.try_send(1).expect("controlled synchronous send");
+                } else if method == 1 {
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("sender runtime")
+                        .block_on(sender.send(1))
+                        .expect("controlled async send");
+                } else {
+                    let credit = sender.reserve_independent(1).expect("prepaid B credit");
+                    sender
+                        .try_send_prepaid(1, credit)
+                        .expect("controlled prepaid send");
+                }
+            });
+            pause.entered.wait();
+            let pending = matches!(rx.poll_recv(&mut cx), Poll::Pending);
+            pause.resume.wait();
+            writer.join().expect("publisher resumed");
+            pending
+        });
+        assert!(
+            pending,
+            "incomplete publication must yield, never send deferred B"
+        );
+        assert!(
+            probe.0.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "publication exit wakes receiver"
+        );
+        if is_a {
+            assert_eq!(rx.recv().await, Some(1), "published A first");
+            assert_eq!(a.current_weight(), 0);
+        }
+        assert_eq!(rx.recv().await, Some(0), "deferred B-only progress");
+        if !is_a {
+            assert_eq!(rx.recv().await, Some(1), "B publication preserves FIFO");
+        }
+        assert_eq!(b.current_weight(), 0);
+        drop((a, b, sender));
+        assert_eq!(rx.recv().await, None, "closure after draining");
+    }
+    async fn transition_sender_clone(payload: Vec<u8>, asynchronous: bool) {
+        let (a, mut rx) = load_aware_channel(1, UnitWeigher::<Vec<u8>>::new());
+        let b = a
+            .with_budget(1)
+            .expect("B lane shares publication state before enable");
+        let pause = Arc::new(PublicationPause {
+            after_send: false,
+            entered: std::sync::Barrier::new(2),
+            resume: std::sync::Barrier::new(2),
+        });
+        let mut independent_task_sender = a.clone();
+        independent_task_sender.publication_pause = Some(Arc::clone(&pause));
+        let probe = Arc::new(WakeProbe(AtomicUsize::new(0)));
+        let waker = futures::task::waker(Arc::clone(&probe));
+        let mut cx = Context::from_waker(&waker);
+        let pending = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                if asynchronous {
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("ping task runtime")
+                        .block_on(independent_task_sender.send(payload.clone()))
+                        .expect("ping sender clone");
+                } else {
+                    independent_task_sender
+                        .try_send(payload.clone())
+                        .expect("incoming pong sender clone");
+                }
+            });
+            pause.entered.wait();
+            let was_disabled = !a.publication.priority.load(Ordering::SeqCst);
+            a.prioritize_primary();
+            b.try_send(vec![0x7f])
+                .expect("B produced after enabling priority");
+            let queued = rx.poll_unconstrained(&mut cx);
+            let deferred = if let Poll::Ready(Some(item)) = queued {
+                rx.deferred.push_back(item);
+                true
+            } else {
+                false
+            };
+            let pending = if deferred {
+                rx.poll_recv(&mut cx).is_pending()
+            } else {
+                false
+            };
+            pause.resume.wait();
+            writer.join().expect("old sender exits");
+            (was_disabled, deferred, pending)
+        });
+        assert!(pending.0, "sender entered while priority was false");
+        assert!(pending.1, "B already deferred");
+        assert!(
+            pending.2,
+            "old in-flight sender must prevent B passing the activation boundary"
+        );
+        assert!(
+            probe.0.load(Ordering::SeqCst) > 0,
+            "old sender exit wakes priority receiver"
+        );
+        assert_eq!(
+            rx.recv().await,
+            Some(payload),
+            "ping/pong bytes precede deferred B unchanged"
+        );
+        assert_eq!(a.current_weight(), 0, "original A permit released");
+        assert_eq!(rx.recv().await, Some(vec![0x7f]));
+        assert_eq!(b.current_weight(), 0);
+        assert_eq!(a.publication.publishing.load(Ordering::SeqCst), 0);
+        drop((a, b, independent_task_sender));
+        assert_eq!(rx.recv().await, None);
+    }
+    #[tokio::test]
+    async fn r4_activation_counts_old_ping_task_sender_clone() {
+        use prost::Message;
+        use yellowstone_grpc_proto::prelude::*;
+        let raw = SubscribeUpdate {
+            update_oneof: Some(subscribe_update::UpdateOneof::Ping(SubscribeUpdatePing {})),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        transition_sender_clone(raw, true).await;
+    }
+    #[tokio::test]
+    async fn r4_activation_counts_old_incoming_pong_sender_clone() {
+        use prost::Message;
+        use yellowstone_grpc_proto::prelude::*;
+        let raw = SubscribeUpdate {
+            update_oneof: Some(subscribe_update::UpdateOneof::Pong(SubscribeUpdatePong {
+                id: 777,
+            })),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        transition_sender_clone(raw, false).await;
+    }
+    #[tokio::test]
+    async fn r4_activation_counts_async_incoming_pong_clone() {
+        use prost::Message;
+        use yellowstone_grpc_proto::prelude::*;
+        let raw = SubscribeUpdate {
+            update_oneof: Some(subscribe_update::UpdateOneof::Pong(SubscribeUpdatePong {
+                id: 777,
+            })),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        // grpc incoming task, like the ping task, uses send().await on its clone.
+        transition_sender_clone(raw, true).await;
+    }
+    #[test]
+    fn r4_unpaired_publication_counts_without_accessing_waker() {
+        let state = PublicationState::default();
+        let probe = Arc::new(WakeProbe(AtomicUsize::new(0)));
+        let waker = futures::task::waker(Arc::clone(&probe));
+        state.waker.register(&waker);
+        let guard = state.enter();
+        assert_eq!(
+            state.publishing.load(Ordering::SeqCst),
+            1,
+            "unpaired sends are counted before inner.send too"
+        );
+        drop(guard);
+        assert_eq!(state.publishing.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            probe.0.load(Ordering::SeqCst),
+            0,
+            "disabled exit never wakes or consumes stored waker"
+        );
+        state.waker.wake();
+        assert_eq!(
+            probe.0.load(Ordering::SeqCst),
+            1,
+            "waker remains registered after disabled exit"
+        );
+    }
+    #[tokio::test]
+    async fn r4_unpaired_ping_pong_and_prepaid_keep_fifo_bytes_and_waker() {
+        use prost::Message;
+        use yellowstone_grpc_proto::prelude::*;
+        let ping = SubscribeUpdate {
+            update_oneof: Some(subscribe_update::UpdateOneof::Ping(SubscribeUpdatePing {})),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let pong = SubscribeUpdate {
+            update_oneof: Some(subscribe_update::UpdateOneof::Pong(SubscribeUpdatePong {
+                id: 777,
+            })),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let (a, mut rx) = load_aware_channel(2, UnitWeigher::<Vec<u8>>::new());
+        let b = a.with_budget(1).expect("B credit");
+        let probe = Arc::new(WakeProbe(AtomicUsize::new(0)));
+        let waker = futures::task::waker(Arc::clone(&probe));
+        a.publication.waker.register(&waker);
+        a.clone()
+            .send(ping.clone())
+            .await
+            .expect("legacy ping clone");
+        let credit = b.reserve_independent(1).expect("prepaid credit");
+        b.try_send_prepaid(vec![0x7f], credit)
+            .expect("legacy prepaid send");
+        a.clone().try_send(pong.clone()).expect("legacy pong clone");
+        let mut bytes = Vec::new();
+        for _ in 0..3 {
+            bytes.push(rx.recv().await.expect("unpaired FIFO frame"));
+        }
+        assert_eq!(
+            bytes,
+            vec![ping, vec![0x7f], pong],
+            "without priority the original A/B FIFO and complete bytes remain unchanged"
+        );
+        assert_eq!(
+            (
+                a.current_weight(),
+                b.current_weight(),
+                a.publication.publishing.load(Ordering::SeqCst)
+            ),
+            (0, 0, 0)
+        );
+        assert!(!a.publication.priority.load(Ordering::SeqCst));
+        assert_eq!(
+            probe.0.load(Ordering::SeqCst),
+            0,
+            "no publication waker access while disabled"
+        );
+        a.publication.waker.wake();
+        assert_eq!(
+            probe.0.load(Ordering::SeqCst),
+            1,
+            "test sentinel was never consumed"
+        );
+    }
+    #[tokio::test]
+    async fn r3_registered_unpublished_a_defers_b_and_wakes() {
+        controlled_publication(false, 0).await;
+    }
+    #[tokio::test]
+    async fn r3_published_b_tail_defers_b_and_wakes() {
+        controlled_publication(true, 1).await;
+    }
+    #[tokio::test]
+    async fn r3_prepaid_published_tail_defers_b_and_wakes() {
+        controlled_publication(true, 2).await;
+    }
+    #[tokio::test]
+    async fn r3_unpublished_prepaid_b_defers_b_and_wakes() {
+        controlled_publication(false, 2).await;
+    }
+    #[tokio::test]
+    async fn r3_available_a_precedes_b_during_other_lane_publication() {
+        let (a, mut rx) = load_aware_channel(1, UnitWeigher::<u32>::new());
+        let b = a.with_budget(2).expect("B pool");
+        a.prioritize_primary();
+        b.try_send(0).expect("old B");
+        let item = tokio::task::coop::unconstrained(rx.inner.recv())
+            .await
+            .expect("deferred B");
+        rx.deferred.push_back(item);
+        let pause = Arc::new(PublicationPause {
+            after_send: true,
+            entered: std::sync::Barrier::new(2),
+            resume: std::sync::Barrier::new(2),
+        });
+        let mut sender = b.clone();
+        sender.publication_pause = Some(Arc::clone(&pause));
+        let probe = Arc::new(WakeProbe(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = futures::task::waker(Arc::clone(&probe));
+        let mut cx = Context::from_waker(&waker);
+        let observed = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| sender.try_send(1).expect("publishing B"));
+            pause.entered.wait();
+            a.try_send(99).expect("A behind just-published B");
+            let first = rx.poll_recv(&mut cx);
+            let tail = rx.poll_recv(&mut cx);
+            pause.resume.wait();
+            writer.join().expect("writer");
+            (first, tail)
+        });
+        assert!(
+            matches!(observed.0, Poll::Ready(Some(99))),
+            "available A must not wait for the B publisher's tail"
+        );
+        assert!(
+            observed.1.is_pending(),
+            "deferred B waits for the publisher exit"
+        );
+        assert!(probe.0.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(rx.recv().await, Some(0));
+        assert_eq!(rx.recv().await, Some(1));
+        assert_eq!((a.current_weight(), b.current_weight()), (0, 0));
+    }
+    #[tokio::test]
+    async fn r3_zero_publishing_requires_second_poll_before_deferred_b() {
+        let (a, mut rx) = load_aware_channel(1, UnitWeigher::<u32>::new());
+        let b = a.with_budget(1).expect("B pool");
+        a.prioritize_primary();
+        b.try_send(0).expect("B");
+        let item = tokio::task::coop::unconstrained(rx.inner.recv())
+            .await
+            .expect("deferred B");
+        rx.deferred.push_back(item);
+        let publisher = a.clone();
+        rx.pending_injection = Some(Box::new(move || {
+            publisher
+                .try_send(99)
+                .expect("A completes between first Pending and counter load")
+        }));
+        assert_eq!(
+            rx.recv().await,
+            Some(99),
+            "second poll must see the completed publisher"
+        );
+        assert_eq!(rx.recv().await, Some(0));
+        assert_eq!((a.current_weight(), b.current_weight()), (0, 0));
+    }
+    #[tokio::test]
+    async fn r2_a_priority_crosses_coop_budget_and_releases_a_credit() {
+        let (a, mut rx) = load_aware_channel(1, UnitWeigher::<u32>::new());
+        let b = a.with_budget(129).expect("bounded B backlog");
+        a.prioritize_primary();
+        for value in 0..129 {
+            b.try_send(value).expect("B backlog");
+        }
+        a.try_send(999).expect("single original A permit");
+        let first = tokio::spawn(async move {
+            let first = rx.recv().await;
+            (first, rx)
+        })
+        .await
+        .expect("fresh Tokio coop budget");
+        let (first, mut rx) = first;
+        assert_eq!(
+            first,
+            Some(999),
+            "already queued A precedes all 129 B messages"
+        );
+        assert_eq!(
+            a.current_weight(),
+            0,
+            "returning A releases its original permit"
+        );
+        a.try_send(1000).expect("same A capacity reusable");
+        assert_eq!(rx.recv().await, Some(1000));
+        for value in 0..129 {
+            assert_eq!(rx.recv().await, Some(value), "B-only progress and FIFO");
+        }
+        assert_eq!(b.current_weight(), 0);
+    }
+    #[tokio::test]
+    async fn a_priority_and_deferred_shared_credit_preserve_b_fifo() {
+        let (a, mut rx) = load_aware_channel(2, UnitWeigher::<u32>::new());
+        let b = a.with_budget(2).expect("B pool");
+        a.prioritize_primary();
+        let credit = b.reserve_independent(1).expect("deferred credit");
+        b.try_send_strict(1).expect("B queued");
+        assert!(
+            b.try_send_strict(2).is_err(),
+            "deferred plus output share two credits"
+        );
+        a.try_send(10).expect("A reserved capacity");
+        assert_eq!(rx.recv().await, Some(10));
+        b.try_send_prepaid(2, credit)
+            .expect("transfer existing credit");
+        assert_eq!(rx.recv().await, Some(1));
+        assert_eq!(rx.recv().await, Some(2));
+        assert_eq!(b.current_weight(), 0);
+    }
+    #[tokio::test]
+    async fn cancelling_paired_b_drops_data_and_preserves_control_and_a() {
+        let (a, mut rx) = load_aware_channel(1, UnitWeigher::<u32>::new());
+        let b = a.with_budget(1).expect("B");
+        let control = a.with_budget(1).expect("control");
+        a.prioritize_primary();
+        b.try_send_strict(1).expect("B data");
+        control.try_send_strict(2).expect("gap");
+        b.cancel_independent();
+        a.try_send(3).expect("A capacity");
+        assert_eq!(rx.recv().await, Some(3));
+        assert_eq!(rx.recv().await, Some(2));
+        assert_eq!(b.current_weight(), 0);
+        assert_eq!(control.current_weight(), 0);
     }
 }

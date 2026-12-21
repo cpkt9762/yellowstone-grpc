@@ -290,6 +290,7 @@ impl GrpcService {
 
         let mut block_machine = BlockMachineStorage::new(replay_stored_slots as usize);
         block_machine.order_integrity = Some(Arc::clone(&broadcast.order_integrity));
+        block_machine.history = Some(Arc::clone(&broadcast.history));
         let mut position = BroadcastPosition::default();
 
         const BUFFERED_MESSAGES_CAPACITY: usize = 1024;
@@ -554,13 +555,18 @@ impl GrpcService {
             // At confirmed and finalized this is the first time the bank goes out on that
             // channel: its CreatedBank, then its data.
             let broadcast = owner_indexes.passthrough_channels();
+            if commitment_level == CommitmentLevel::Confirmed {
+                broadcast
+                    .history
+                    .authoritative((slot_update.slot, slot_update.bank_id));
+            }
             if commitment_level != CommitmentLevel::Processed {
                 position.send(
                     commitment_level,
                     Arc::new(vec![Message::Slot(frozen_block.created_bank())]),
                 );
                 let group = if commitment_level == CommitmentLevel::Confirmed
-                    && broadcast.order_integrity.has_watchers()
+                    && (broadcast.order_integrity.has_watchers() || broadcast.history.enabled())
                 {
                     broadcast
                         .order_integrity
@@ -638,7 +644,8 @@ impl GrpcService {
                         .collect(),
                 )
             };
-            let end_group = (broadcast.order_integrity.has_watchers()
+            let end_group = ((broadcast.order_integrity.has_watchers()
+                || broadcast.history.enabled())
                 && commitment_level == CommitmentLevel::Confirmed)
                 .then_some(crate::order_stream::GroupBoundary::End {
                     slot: slot_update.slot,
