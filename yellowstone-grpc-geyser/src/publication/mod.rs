@@ -1,6 +1,8 @@
 //! LS-B processed frozen-bank publication producer (§2.2).
 
+pub mod bank;
 pub mod budget;
+pub mod ingress;
 pub mod protocol;
 pub mod registry;
 

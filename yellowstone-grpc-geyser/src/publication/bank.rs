@@ -1,0 +1,1678 @@
+//! Per-bank delta accumulation, exact sealing, parent disambiguation, fork/Dead/ClearedBank
+//! revocation, and deadline enforcement (§2.2.3, §2.2.4, §2.2.5).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use solana_shm_accounts::publication::codec::{
+    compute_account_events_digest, compute_delta_digest, compute_key_counts_digest,
+};
+use solana_shm_accounts::publication::identity::{
+    hash_blockmeta, hash_entries, hash_processed, hash_transactions, raw_sha256, AccountRecord,
+    BankRecord, CompletionRecord, KeyCountRecord, OwnedAccountRecord, PathProofNode,
+};
+use solana_shm_accounts::publication::layout::{
+    AccountSourceKind, AccountState, CompletionKind, ACCOUNT_FLAG_LAST_WRITE_PAIR,
+    ACCOUNT_FLAG_RAW_TOMBSTONE, ACCOUNT_FLAG_SIGNATURE, ACCOUNT_FLAG_WRITE_VERSION,
+    BANK_FLAG_FOOTER_PRESENT, BANK_FLAG_FOOTER_REQUIRED, BANK_FLAG_PARENT_ID_PRESENT,
+    COMPLETION_CHECKS_FULL, COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS,
+};
+use solana_shm_accounts::publication::{Invalidation, PublicationError};
+
+use crate::publication::budget::{
+    account_payload_charge, BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES,
+};
+use crate::publication::ingress::{
+    BankMeta, ControlEvent, EpochIntake, IntakeEvent, OwnedAccount, ReconstructionReceipt,
+};
+use crate::publication::registry::ActiveEpoch;
+
+/// Default bank completion deadline: 15 seconds from first observation (§2.1.6 / §2.2.5).
+pub const DEFAULT_COMPLETION_DEADLINE_NS: u64 = 15_000_000_000;
+/// Default account fence drain deadline: 1 second after BlockMeta closes the gate (§2.1.6).
+pub const DEFAULT_FENCE_DRAIN_DEADLINE_NS: u64 = 1_000_000_000;
+
+/// Bank key `(slot, bank_id)`.
+pub type BankKey = (u64, u64);
+
+#[derive(Debug, Clone)]
+struct RetainedAccountEvent {
+    ingress_seq: u64,
+    callback_mono_ns: u64,
+    owned: OwnedAccountRecord,
+}
+
+#[derive(Debug, Clone)]
+struct TxRecord {
+    signature: [u8; 64],
+    is_vote: bool,
+    failed: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EntryRecord {
+    starting_transaction_index: u64,
+    executed_transaction_count: u64,
+    num_hashes: u64,
+    hash: [u8; 32],
+}
+
+/// Completed, immutable DeltaProof for a single frozen bank (§2.1.5, §2.1.8, §2.2.4).
+#[derive(Debug)]
+pub struct CompletedDelta {
+    pub bank: BankRecord,
+    pub completion: CompletionRecord,
+    pub key_counts: Vec<KeyCountRecord>,
+    pub delta_accounts: Vec<OwnedAccountRecord>,
+    pub executed_transaction_count: u64,
+    pub entries_count: u64,
+    pub seal_mono_ns: u64,
+    // Tickets drop last, after payload vectors.
+    _delta_ticket: BudgetTicket,
+    _meta_ticket: BudgetTicket,
+}
+
+impl CompletedDelta {
+    #[must_use]
+    pub fn to_path_proof_node(&self) -> PathProofNode {
+        PathProofNode {
+            bank: self.bank,
+            completion: self.completion,
+            key_counts: self.key_counts.clone(),
+            delta_accounts: self.delta_accounts.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RootRecord {
+    pub slot: u64,
+    pub bank_id: u64,
+    pub parent_slot: Option<u64>,
+    pub rooted_ingress_seq: u64,
+    _entry_ticket: BudgetTicket,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetiredReason {
+    Dead,
+    Cleared,
+    Abandoned,
+}
+
+#[derive(Debug)]
+struct RetiredEntry {
+    #[allow(dead_code)]
+    reason: RetiredReason,
+    _entry_ticket: BudgetTicket,
+}
+
+#[derive(Debug)]
+struct BankAccumulator {
+    slot: u64,
+    bank_id: u64,
+    first_observed_mono_ns: u64,
+    created_bank: Option<(Option<u64>, u64, u64)>, // (parent_slot, seq, mono_ns)
+    processed: Option<(Option<u64>, u64, u64)>,    // (parent_slot, seq, mono_ns)
+    blockmeta: Option<(BankMeta, u64)>,            // (meta, account_fence_seq)
+    footer: Option<([u8; 32], u64, u64)>,          // (footer_digest, seq, mono_ns)
+    receipt: Option<ReconstructionReceipt>,
+
+    // Account callbacks retained in ingress_seq order.
+    account_events: BTreeMap<u64, RetainedAccountEvent>,
+    // Deduplication / conflict map keyed by (key, write_version).
+    identities: HashMap<([u8; 32], u64), OwnedAccountRecord>,
+    // Highest write_version selected per manifest key index.
+    selected_by_key: BTreeMap<usize, (u64, OwnedAccountRecord)>,
+    per_key_retained: Vec<u64>,
+    per_key_last_seq: Vec<u64>,
+    signed_callbacks: u64,
+    null_callbacks: u64,
+    duplicate_account_callbacks: u64,
+    first_account_seq: u64,
+    last_account_seq: u64,
+    first_account_mono_ns: u64,
+    last_account_mono_ns: u64,
+
+    // Exact transaction and entry sets.
+    transactions: BTreeMap<u64, TxRecord>,
+    tx_signatures: HashSet<[u8; 64]>,
+    entries: BTreeMap<u64, EntryRecord>,
+
+    bank_delta_bytes: u64,
+    delta_ticket: BudgetTicket,
+    pending_ticket: BudgetTicket,
+}
+
+impl BankAccumulator {
+    fn new(
+        slot: u64,
+        bank_id: u64,
+        key_count: usize,
+        first_observed_mono_ns: u64,
+        delta_ticket: BudgetTicket,
+        pending_ticket: BudgetTicket,
+    ) -> Self {
+        Self {
+            slot,
+            bank_id,
+            first_observed_mono_ns,
+            created_bank: None,
+            processed: None,
+            blockmeta: None,
+            footer: None,
+            receipt: None,
+            account_events: BTreeMap::new(),
+            identities: HashMap::new(),
+            selected_by_key: BTreeMap::new(),
+            per_key_retained: vec![0u64; key_count],
+            per_key_last_seq: vec![0u64; key_count],
+            signed_callbacks: 0,
+            null_callbacks: 0,
+            duplicate_account_callbacks: 0,
+            first_account_seq: 0,
+            last_account_seq: 0,
+            first_account_mono_ns: 0,
+            last_account_mono_ns: 0,
+            transactions: BTreeMap::new(),
+            tx_signatures: HashSet::new(),
+            entries: BTreeMap::new(),
+            bank_delta_bytes: delta_ticket.amount(),
+            delta_ticket,
+            pending_ticket,
+        }
+    }
+
+    fn charge_delta(&mut self, bytes: u64, per_bank_cap: u64) -> Result<(), PublicationError> {
+        let Some(next) = self.bank_delta_bytes.checked_add(bytes) else {
+            return Err(PublicationError::ArithmeticOverflow {
+                context: "per_bank_delta_bytes",
+            });
+        };
+        if next > per_bank_cap {
+            return Err(PublicationError::ResourceLimit {
+                resource: "per_bank_delta_bytes",
+                current: next,
+                limit: per_bank_cap,
+            });
+        }
+        self.delta_ticket.grow(bytes)?;
+        self.bank_delta_bytes = next;
+        Ok(())
+    }
+}
+
+/// Manages all pending banks, completed DeltaProofs, rooted anchors, and fork/revocation rules
+/// for a single active coverage epoch.
+pub struct BankManager {
+    epoch: Arc<ActiveEpoch>,
+    intake: Arc<EpochIntake>,
+    pending: BTreeMap<BankKey, BankAccumulator>,
+    completed: BTreeMap<BankKey, CompletedDelta>,
+    sealed_banks: BTreeSet<BankKey>,
+    roots: BTreeMap<u64, RootRecord>,
+    authoritative_by_slot: BTreeMap<u64, u64>,
+    retired: BTreeMap<BankKey, RetiredEntry>,
+    dead_slots: BTreeSet<u64>,
+    published_chain: BTreeSet<BankKey>,
+    published_head: Option<BankKey>,
+    baseline_anchors: BTreeSet<BankKey>,
+    gc_floor_slot: u64,
+    completion_deadline_ns: u64,
+    fence_drain_deadline_ns: u64,
+}
+
+impl BankManager {
+    #[must_use]
+    pub fn new(
+        epoch: Arc<ActiveEpoch>,
+        intake: Arc<EpochIntake>,
+        completion_deadline_ns: u64,
+        fence_drain_deadline_ns: u64,
+    ) -> Self {
+        Self {
+            epoch,
+            intake,
+            pending: BTreeMap::new(),
+            completed: BTreeMap::new(),
+            sealed_banks: BTreeSet::new(),
+            roots: BTreeMap::new(),
+            authoritative_by_slot: BTreeMap::new(),
+            retired: BTreeMap::new(),
+            dead_slots: BTreeSet::new(),
+            published_chain: BTreeSet::new(),
+            published_head: None,
+            baseline_anchors: BTreeSet::new(),
+            gc_floor_slot: 0,
+            completion_deadline_ns,
+            fence_drain_deadline_ns,
+        }
+    }
+
+    #[must_use]
+    pub const fn epoch(&self) -> &Arc<ActiveEpoch> {
+        &self.epoch
+    }
+
+    #[must_use]
+    pub fn completed(&self, key: BankKey) -> Option<&CompletedDelta> {
+        self.completed.get(&key)
+    }
+
+    #[must_use]
+    pub const fn completed_map(&self) -> &BTreeMap<BankKey, CompletedDelta> {
+        &self.completed
+    }
+
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[must_use]
+    pub fn is_retired(&self, key: BankKey) -> bool {
+        self.retired.contains_key(&key)
+    }
+
+    #[must_use]
+    pub fn root_for_slot(&self, slot: u64) -> Option<&RootRecord> {
+        self.roots.get(&slot)
+    }
+
+    #[must_use]
+    pub const fn roots(&self) -> &BTreeMap<u64, RootRecord> {
+        &self.roots
+    }
+
+    pub fn mark_baseline_anchor(&mut self, key: BankKey) {
+        self.baseline_anchors.insert(key);
+    }
+
+    pub fn mark_published_bank(&mut self, key: BankKey) {
+        self.published_chain.insert(key);
+        self.published_head = Some(key);
+    }
+
+    #[must_use]
+    pub const fn published_head(&self) -> Option<BankKey> {
+        self.published_head
+    }
+
+    /// Returns completed child banks whose resolved parent matches `parent_key` and `slot > parent_slot`.
+    pub fn completed_children_of(&self, parent_key: BankKey) -> Vec<BankKey> {
+        let Some(parent_delta) = self.completed.get(&parent_key) else {
+            return Vec::new();
+        };
+        let parent_hash = parent_delta.bank.last_blockhash;
+        self.completed
+            .iter()
+            .filter_map(|(&k, d)| {
+                let has_parent_id = (d.bank.flags & BANK_FLAG_PARENT_ID_PRESENT) != 0;
+                if has_parent_id
+                    && d.bank.slot > parent_key.0
+                    && d.bank.parent_slot == parent_key.0
+                    && d.bank.parent_bank_id == parent_key.1
+                    && d.bank.parent_last_blockhash == parent_hash
+                    && !self.published_chain.contains(&k)
+                    && !self.retired.contains_key(&k)
+                {
+                    Some(k)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Processes a single data-plane intake event and returns any newly completed bank keys.
+    pub fn handle_intake_event(
+        &mut self,
+        event: IntakeEvent,
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        if self.epoch.is_revoked() {
+            return Ok(Vec::new());
+        }
+        match event {
+            IntakeEvent::Account { account, .. } => self.on_account(account, now_mono_ns),
+            IntakeEvent::CreatedBank {
+                slot,
+                bank_id,
+                parent_slot,
+                ingress_seq,
+                callback_mono_ns,
+                ..
+            } => self.on_created_bank(
+                slot,
+                bank_id,
+                parent_slot,
+                ingress_seq,
+                callback_mono_ns,
+                now_mono_ns,
+            ),
+            IntakeEvent::Processed {
+                slot,
+                bank_id,
+                parent_slot,
+                ingress_seq,
+                callback_mono_ns,
+                ..
+            } => self.on_processed(
+                slot,
+                bank_id,
+                parent_slot,
+                ingress_seq,
+                callback_mono_ns,
+                now_mono_ns,
+            ),
+            IntakeEvent::Confirmed {
+                slot,
+                bank_id,
+                parent_slot,
+                ingress_seq,
+                ..
+            } => {
+                self.on_confirmed(slot, bank_id, parent_slot, ingress_seq)?;
+                Ok(Vec::new())
+            }
+            IntakeEvent::Rooted {
+                slot,
+                bank_id,
+                parent_slot,
+                ingress_seq,
+                ..
+            } => {
+                self.on_rooted(slot, bank_id, parent_slot, ingress_seq)?;
+                Ok(Vec::new())
+            }
+            IntakeEvent::BlockMeta {
+                meta,
+                account_fence_seq,
+                ..
+            } => self.on_block_meta(meta, account_fence_seq, now_mono_ns),
+            IntakeEvent::BlockFooter {
+                slot,
+                bank_id,
+                footer_digest,
+                ingress_seq,
+                callback_mono_ns,
+                ..
+            } => self.on_block_footer(
+                slot,
+                bank_id,
+                footer_digest,
+                ingress_seq,
+                callback_mono_ns,
+                now_mono_ns,
+            ),
+            IntakeEvent::Transaction {
+                slot,
+                bank_id,
+                index,
+                signature,
+                is_vote,
+                failed,
+                ..
+            } => self.on_transaction(
+                slot,
+                bank_id,
+                index,
+                signature,
+                is_vote,
+                failed,
+                now_mono_ns,
+            ),
+            IntakeEvent::Entry {
+                slot,
+                bank_id,
+                index,
+                starting_transaction_index,
+                executed_transaction_count,
+                num_hashes,
+                hash,
+                ..
+            } => self.on_entry(
+                slot,
+                bank_id,
+                index,
+                starting_transaction_index,
+                executed_transaction_count,
+                num_hashes,
+                hash,
+                now_mono_ns,
+            ),
+            IntakeEvent::DeadSlot { slot, .. } => {
+                self.on_dead_slot(slot)?;
+                Ok(Vec::new())
+            }
+            IntakeEvent::ClearedBank {
+                slot,
+                cleared_bank_id,
+                ..
+            } => {
+                self.on_cleared_bank(slot, cleared_bank_id)?;
+                Ok(Vec::new())
+            }
+            IntakeEvent::ReconstructionGc { cutoff_slot, .. } => {
+                self.gc_floor_slot = self.gc_floor_slot.max(cutoff_slot);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Processes a control-plane receipt from `block_reconstruction_v2`.
+    pub fn handle_control_event(
+        &mut self,
+        event: ControlEvent,
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        if self.epoch.is_revoked() {
+            return Ok(Vec::new());
+        }
+        match event {
+            ControlEvent::ReconstructionReceipt { receipt, .. } => {
+                self.on_reconstruction_receipt(receipt, now_mono_ns)
+            }
+        }
+    }
+
+    /// Sweeps pending banks against fixed completion (15s) and fence-drain (1s) deadlines.
+    /// Partial progress NEVER extends `first_observed_mono_ns` (§2.2.5).
+    pub fn poll_pending_and_deadlines(
+        &mut self,
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        if self.epoch.is_revoked() {
+            return Ok(Vec::new());
+        }
+        let keys: Vec<BankKey> = self.pending.keys().copied().collect();
+        let mut newly_completed = Vec::new();
+        for key in keys {
+            if !self.pending.contains_key(&key) {
+                continue;
+            }
+            if let Some(done) = self.try_complete_bank(key, now_mono_ns)? {
+                newly_completed.extend(done);
+                continue;
+            }
+            if let Some(acc) = self.pending.get(&key) {
+                let elapsed = now_mono_ns.saturating_sub(acc.first_observed_mono_ns);
+                if elapsed >= self.completion_deadline_ns {
+                    return Err(self.fail_epoch(Invalidation::CompletionTimeout));
+                }
+                if let Some(gate) = self.intake.get_gate(key.0, key.1) {
+                    let fenced_at = gate.fenced_mono_ns();
+                    if fenced_at > 0
+                        && gate.active_guards() > 0
+                        && now_mono_ns.saturating_sub(fenced_at) >= self.fence_drain_deadline_ns
+                    {
+                        return Err(self.fail_epoch(Invalidation::CompletionTimeout));
+                    }
+                }
+            }
+        }
+        Ok(newly_completed)
+    }
+
+    fn fail_epoch(&self, reason: Invalidation) -> PublicationError {
+        let rev = self.epoch.invalidate(reason);
+        PublicationError::Revoked {
+            reason,
+            revocation_epoch: rev,
+        }
+    }
+
+    fn check_data_not_late_or_retired(&mut self, key: BankKey) -> Result<bool, PublicationError> {
+        if key.0 < self.gc_floor_slot {
+            return Err(self.fail_epoch(Invalidation::LateData));
+        }
+        if self.sealed_banks.contains(&key) {
+            return Err(self.fail_epoch(Invalidation::LateData));
+        }
+        if self.retired.contains_key(&key) || self.dead_slots.contains(&key.0) {
+            return Ok(false);
+        }
+        if is_abandoned(&self.roots, key) {
+            self.retire_bank(key, RetiredReason::Abandoned)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn get_or_create_pending(
+        &mut self,
+        key: BankKey,
+        observed_mono_ns: u64,
+    ) -> Result<&mut BankAccumulator, PublicationError> {
+        if !self.pending.contains_key(&key) {
+            let pending_ticket = match self.epoch.budgets.pending_banks.reserve(1) {
+                Ok(t) => t,
+                Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+            };
+            let init_bytes = FIXED_ENTRY_OVERHEAD_BYTES
+                .saturating_add((self.epoch.manifest.len() as u64).saturating_mul(16));
+            let delta_ticket = match self.epoch.budgets.retained_delta_bytes.reserve(init_bytes) {
+                Ok(t) => t,
+                Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+            };
+            if init_bytes > self.epoch.budgets.per_bank_delta_cap {
+                return Err(self.fail_epoch(Invalidation::ResourceLimit));
+            }
+            let first_obs = self
+                .intake
+                .get_gate(key.0, key.1)
+                .map(|g| g.first_observed_mono_ns())
+                .filter(|&t| t > 0)
+                .unwrap_or(observed_mono_ns);
+            let acc = BankAccumulator::new(
+                key.0,
+                key.1,
+                self.epoch.manifest.len(),
+                first_obs,
+                delta_ticket,
+                pending_ticket,
+            );
+            self.pending.insert(key, acc);
+        }
+        self.pending
+            .get_mut(&key)
+            .ok_or_else(|| self.fail_epoch(Invalidation::SourceGap))
+    }
+
+    fn on_account(
+        &mut self,
+        account: OwnedAccount,
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        let bank_key = (account.slot, account.bank_id);
+        if !self.check_data_not_late_or_retired(bank_key)? {
+            return Ok(Vec::new());
+        }
+        let Some(key_idx) = self.epoch.lookup_key(&account.key) else {
+            return Ok(Vec::new());
+        };
+
+        let owned_rec = build_committed_account_record(&account)?;
+        let charge = account_payload_charge(owned_rec.data.len()).and_then(|c| {
+            c.checked_mul(2)
+                .ok_or(PublicationError::ArithmeticOverflow {
+                    context: "account_retention_charge",
+                })
+        })?;
+
+        let per_bank_cap = self.epoch.budgets.per_bank_delta_cap;
+        let max_bank_callbacks = self.epoch.limits.bank_account_callbacks;
+        let result = {
+            let acc = self.get_or_create_pending(bank_key, account.callback_mono_ns)?;
+            if acc.charge_delta(charge, per_bank_cap).is_err() {
+                Err(Invalidation::ResourceLimit)
+            } else if acc.account_events.contains_key(&account.ingress_seq) {
+                Err(Invalidation::SourceConflict)
+            } else {
+                let id_key = (account.key, account.write_version);
+                let mut is_duplicate = false;
+                let mut conflict = false;
+                if let Some(prev) = acc.identities.get(&id_key) {
+                    if !accounts_identically_equal(prev, &owned_rec) {
+                        conflict = true;
+                    } else {
+                        is_duplicate = true;
+                    }
+                } else {
+                    acc.identities.insert(id_key, owned_rec.clone());
+                }
+
+                if conflict {
+                    Err(Invalidation::SourceConflict)
+                } else {
+                    if is_duplicate {
+                        acc.duplicate_account_callbacks =
+                            acc.duplicate_account_callbacks.saturating_add(1);
+                    }
+                    if account.signature.is_some() {
+                        acc.signed_callbacks = acc.signed_callbacks.saturating_add(1);
+                    } else {
+                        acc.null_callbacks = acc.null_callbacks.saturating_add(1);
+                    }
+                    acc.per_key_retained[key_idx] = acc.per_key_retained[key_idx].saturating_add(1);
+                    acc.per_key_last_seq[key_idx] =
+                        acc.per_key_last_seq[key_idx].max(account.ingress_seq);
+                    if acc.first_account_seq == 0 || account.ingress_seq < acc.first_account_seq {
+                        acc.first_account_seq = account.ingress_seq;
+                        acc.first_account_mono_ns = account.callback_mono_ns;
+                    }
+                    if account.ingress_seq >= acc.last_account_seq {
+                        acc.last_account_seq = account.ingress_seq;
+                        acc.last_account_mono_ns = account.callback_mono_ns;
+                    }
+
+                    // Select final version for this bank strictly by max write_version within bank.
+                    match acc.selected_by_key.get(&key_idx) {
+                        Some((cur_wv, _)) if *cur_wv > account.write_version => {}
+                        _ => {
+                            acc.selected_by_key
+                                .insert(key_idx, (account.write_version, owned_rec.clone()));
+                        }
+                    }
+
+                    acc.account_events.insert(
+                        account.ingress_seq,
+                        RetainedAccountEvent {
+                            ingress_seq: account.ingress_seq,
+                            callback_mono_ns: account.callback_mono_ns,
+                            owned: owned_rec,
+                        },
+                    );
+                    if (acc.account_events.len() as u64) > max_bank_callbacks {
+                        Err(Invalidation::ResourceLimit)
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+        };
+        if let Err(reason) = result {
+            return Err(self.fail_epoch(reason));
+        }
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+    }
+
+    fn on_created_bank(
+        &mut self,
+        slot: u64,
+        bank_id: u64,
+        parent_slot: Option<u64>,
+        ingress_seq: u64,
+        callback_mono_ns: u64,
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        let bank_key = (slot, bank_id);
+        if !self.check_data_not_late_or_retired(bank_key)? {
+            return Ok(Vec::new());
+        }
+        let conflict = {
+            let acc = self.get_or_create_pending(bank_key, callback_mono_ns)?;
+            if let Some((existing_parent, _, _)) = acc.created_bank {
+                existing_parent != parent_slot
+            } else {
+                acc.created_bank = Some((parent_slot, ingress_seq, callback_mono_ns));
+                false
+            }
+        };
+        if conflict {
+            return Err(self.fail_epoch(Invalidation::SourceConflict));
+        }
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+    }
+
+    fn on_processed(
+        &mut self,
+        slot: u64,
+        bank_id: u64,
+        parent_slot: Option<u64>,
+        ingress_seq: u64,
+        callback_mono_ns: u64,
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        let bank_key = (slot, bank_id);
+        if self.sealed_banks.contains(&bank_key) {
+            // Own Processed already arrived before seal; duplicate/contradicting Processed is conflict.
+            if let Some(done) = self.completed.get(&bank_key) {
+                if parent_slot.is_some_and(|p| p != done.bank.parent_slot) {
+                    return Err(self.fail_epoch(Invalidation::SourceConflict));
+                }
+            }
+            return Ok(Vec::new());
+        }
+        if !self.check_data_not_late_or_retired(bank_key)? {
+            return Ok(Vec::new());
+        }
+        let conflict = {
+            let acc = self.get_or_create_pending(bank_key, callback_mono_ns)?;
+            if let Some((existing_parent, _, _)) = acc.processed {
+                existing_parent != parent_slot
+            } else {
+                acc.processed = Some((parent_slot, ingress_seq, callback_mono_ns));
+                false
+            }
+        };
+        if conflict {
+            return Err(self.fail_epoch(Invalidation::SourceConflict));
+        }
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+    }
+
+    fn on_block_meta(
+        &mut self,
+        meta: BankMeta,
+        account_fence_seq: u64,
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        let bank_key = (meta.slot, meta.bank_id);
+        if !self.check_data_not_late_or_retired(bank_key)? {
+            return Ok(Vec::new());
+        }
+        let err = {
+            let acc = self.get_or_create_pending(bank_key, meta.callback_mono_ns)?;
+            if acc.blockmeta.is_some() {
+                Some(Invalidation::LateData)
+            } else {
+                acc.blockmeta = Some((meta, account_fence_seq));
+                // Immediately check whether already-received transactions/entries exceed expected.
+                if (acc.transactions.len() as u64) > meta.executed_transaction_count
+                    || (acc.entries.len() as u64) > meta.entries_count
+                {
+                    Some(Invalidation::SourceConflict)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(reason) = err {
+            return Err(self.fail_epoch(reason));
+        }
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+    }
+
+    fn on_block_footer(
+        &mut self,
+        slot: u64,
+        bank_id: u64,
+        footer_digest: [u8; 32],
+        ingress_seq: u64,
+        callback_mono_ns: u64,
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        let bank_key = (slot, bank_id);
+        if !self.check_data_not_late_or_retired(bank_key)? {
+            return Ok(Vec::new());
+        }
+        let conflict = {
+            let acc = self.get_or_create_pending(bank_key, callback_mono_ns)?;
+            if acc.footer.is_some() {
+                true
+            } else {
+                acc.footer = Some((footer_digest, ingress_seq, callback_mono_ns));
+                false
+            }
+        };
+        if conflict {
+            return Err(self.fail_epoch(Invalidation::SourceConflict));
+        }
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_transaction(
+        &mut self,
+        slot: u64,
+        bank_id: u64,
+        index: u64,
+        signature: [u8; 64],
+        is_vote: bool,
+        failed: bool,
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        let bank_key = (slot, bank_id);
+        if !self.check_data_not_late_or_retired(bank_key)? {
+            return Ok(Vec::new());
+        }
+        let max_txs = self.epoch.limits.bank_transactions;
+        let per_bank_cap = self.epoch.budgets.per_bank_delta_cap;
+        let err = {
+            let acc = self.get_or_create_pending(bank_key, now_mono_ns)?;
+            if acc
+                .charge_delta(FIXED_ENTRY_OVERHEAD_BYTES, per_bank_cap)
+                .is_err()
+            {
+                Some(Invalidation::ResourceLimit)
+            } else if acc.transactions.contains_key(&index) || !acc.tx_signatures.insert(signature)
+            {
+                Some(Invalidation::SourceConflict)
+            } else {
+                acc.transactions.insert(
+                    index,
+                    TxRecord {
+                        signature,
+                        is_vote,
+                        failed,
+                    },
+                );
+                let count = acc.transactions.len() as u64;
+                if count > max_txs {
+                    Some(Invalidation::ResourceLimit)
+                } else if acc.blockmeta.is_some_and(|(m, _)| {
+                    count > m.executed_transaction_count || index >= m.executed_transaction_count
+                }) {
+                    Some(Invalidation::SourceConflict)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(reason) = err {
+            return Err(self.fail_epoch(reason));
+        }
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_entry(
+        &mut self,
+        slot: u64,
+        bank_id: u64,
+        index: u64,
+        starting_transaction_index: u64,
+        executed_transaction_count: u64,
+        num_hashes: u64,
+        hash: [u8; 32],
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        let bank_key = (slot, bank_id);
+        if !self.check_data_not_late_or_retired(bank_key)? {
+            return Ok(Vec::new());
+        }
+        let max_entries = self.epoch.limits.bank_entries;
+        let per_bank_cap = self.epoch.budgets.per_bank_delta_cap;
+        let err = {
+            let acc = self.get_or_create_pending(bank_key, now_mono_ns)?;
+            if acc
+                .charge_delta(FIXED_ENTRY_OVERHEAD_BYTES, per_bank_cap)
+                .is_err()
+            {
+                Some(Invalidation::ResourceLimit)
+            } else if acc.entries.contains_key(&index) {
+                Some(Invalidation::SourceConflict)
+            } else {
+                acc.entries.insert(
+                    index,
+                    EntryRecord {
+                        starting_transaction_index,
+                        executed_transaction_count,
+                        num_hashes,
+                        hash,
+                    },
+                );
+                let count = acc.entries.len() as u64;
+                if count > max_entries {
+                    Some(Invalidation::ResourceLimit)
+                } else if acc
+                    .blockmeta
+                    .is_some_and(|(m, _)| count > m.entries_count || index >= m.entries_count)
+                {
+                    Some(Invalidation::SourceConflict)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(reason) = err {
+            return Err(self.fail_epoch(reason));
+        }
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+    }
+
+    fn on_reconstruction_receipt(
+        &mut self,
+        receipt: ReconstructionReceipt,
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        let bank_key = (receipt.slot, receipt.bank_id);
+        if self.sealed_banks.contains(&bank_key) {
+            return Err(self.fail_epoch(Invalidation::LateData));
+        }
+        if !self.check_data_not_late_or_retired(bank_key)? {
+            return Ok(Vec::new());
+        }
+        let err = {
+            let acc = self.get_or_create_pending(bank_key, now_mono_ns)?;
+            if acc.receipt.is_some() {
+                Some(Invalidation::SourceConflict)
+            } else {
+                acc.receipt = Some(receipt);
+                None
+            }
+        };
+        if let Some(reason) = err {
+            return Err(self.fail_epoch(reason));
+        }
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+    }
+
+    fn on_confirmed(
+        &mut self,
+        slot: u64,
+        bank_id: u64,
+        _parent_slot: Option<u64>,
+        _ingress_seq: u64,
+    ) -> Result<(), PublicationError> {
+        if let Some(&existing) = self.authoritative_by_slot.get(&slot) {
+            if existing != bank_id {
+                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+            }
+        } else {
+            self.authoritative_by_slot.insert(slot, bank_id);
+        }
+        // If published chain included a different bank at this slot, supersede immediately.
+        let published_loser = self
+            .published_chain
+            .iter()
+            .any(|&(s, b)| s == slot && b != bank_id);
+        let baseline_loser = self
+            .baseline_anchors
+            .iter()
+            .any(|&(s, b)| s == slot && b != bank_id);
+        if published_loser || baseline_loser {
+            return Err(self.fail_epoch(Invalidation::ForkSuperseded));
+        }
+        // Retire unpublished sibling losers at this slot.
+        let losers: Vec<BankKey> = self
+            .pending
+            .keys()
+            .chain(self.completed.keys())
+            .copied()
+            .filter(|&(s, b)| s == slot && b != bank_id)
+            .collect();
+        for loser in losers {
+            self.retire_bank_and_descendants(loser, RetiredReason::Abandoned)?;
+        }
+        Ok(())
+    }
+
+    fn on_rooted(
+        &mut self,
+        slot: u64,
+        bank_id: u64,
+        parent_slot: Option<u64>,
+        ingress_seq: u64,
+    ) -> Result<(), PublicationError> {
+        if let Some(&existing) = self.authoritative_by_slot.get(&slot) {
+            if existing != bank_id {
+                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+            }
+        } else {
+            self.authoritative_by_slot.insert(slot, bank_id);
+        }
+        if let Some(existing) = self.roots.get(&slot) {
+            if existing.bank_id != bank_id
+                || (existing.parent_slot.is_some()
+                    && parent_slot.is_some()
+                    && existing.parent_slot != parent_slot)
+            {
+                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+            }
+        } else {
+            let entry_ticket = match self.epoch.budgets.root_retired_entries.reserve(1) {
+                Ok(t) => t,
+                Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+            };
+            self.roots.insert(
+                slot,
+                RootRecord {
+                    slot,
+                    bank_id,
+                    parent_slot,
+                    rooted_ingress_seq: ingress_seq,
+                    _entry_ticket: entry_ticket,
+                },
+            );
+        }
+
+        // Check whether published or baseline chain is on a losing fork for `(parent_slot, slot]`.
+        let published_abandoned = self
+            .published_chain
+            .iter()
+            .any(|&bk| is_abandoned(&self.roots, bk));
+        let baseline_abandoned = self
+            .baseline_anchors
+            .iter()
+            .any(|&bk| is_abandoned(&self.roots, bk));
+        if published_abandoned || baseline_abandoned {
+            return Err(self.fail_epoch(Invalidation::ForkSuperseded));
+        }
+
+        // Immediately retire provably abandoned unpublished pending/completed banks (§2.2.4 / §2.2.5).
+        let abandoned_pending: Vec<BankKey> = self
+            .pending
+            .keys()
+            .copied()
+            .filter(|&bk| is_abandoned(&self.roots, bk))
+            .collect();
+        for bk in abandoned_pending {
+            self.retire_bank(bk, RetiredReason::Abandoned)?;
+        }
+        let abandoned_completed: Vec<BankKey> = self
+            .completed
+            .keys()
+            .copied()
+            .filter(|&bk| !self.published_chain.contains(&bk) && is_abandoned(&self.roots, bk))
+            .collect();
+        for bk in abandoned_completed {
+            self.retire_bank_and_descendants(bk, RetiredReason::Abandoned)?;
+        }
+        Ok(())
+    }
+
+    fn on_dead_slot(&mut self, slot: u64) -> Result<(), PublicationError> {
+        self.dead_slots.insert(slot);
+        let affects_published = self.published_chain.iter().any(|&(s, _)| s == slot)
+            || self.has_published_descendant_of_slot(slot);
+        let affects_baseline = self.baseline_anchors.iter().any(|&(s, _)| s == slot);
+        let affected_banks: Vec<BankKey> = self
+            .pending
+            .keys()
+            .chain(self.completed.keys())
+            .copied()
+            .filter(|&(s, _)| s == slot)
+            .collect();
+
+        // Conservative §2.2.5 rule: Dead(slot) lacks bank_id. If it touches the published chain,
+        // baseline chain, or cannot be proven unrelated (i.e. a published head exists at or after
+        // `slot` without a verified rooted ancestor skipping `slot`), invalidate the epoch.
+        let proven_unrelated = !affects_published
+            && !affects_baseline
+            && self.is_slot_proven_unrelated_to_published(slot);
+        if !proven_unrelated {
+            return Err(self.fail_epoch(Invalidation::DeadFork));
+        }
+
+        for bk in affected_banks {
+            self.retire_bank_and_descendants(bk, RetiredReason::Dead)?;
+        }
+        Ok(())
+    }
+
+    fn on_cleared_bank(&mut self, slot: u64, cleared_bank_id: u64) -> Result<(), PublicationError> {
+        let target = (slot, cleared_bank_id);
+        let affects_published =
+            self.published_chain.contains(&target) || self.has_published_descendant_of_bank(target);
+        let affects_baseline = self.baseline_anchors.contains(&target);
+        if affects_published || affects_baseline {
+            return Err(self.fail_epoch(Invalidation::ClearedBank));
+        }
+        self.retire_bank_and_descendants(target, RetiredReason::Cleared)?;
+        Ok(())
+    }
+
+    fn is_slot_proven_unrelated_to_published(&self, slot: u64) -> bool {
+        let Some(head) = self.published_head else {
+            // Before any publication (CatchingUp), Dead(slot) is only unrelated if a Rooted bank
+            // already skipped `slot` via `(parent_slot, root_slot]`.
+            return self
+                .roots
+                .range(slot..)
+                .next()
+                .is_some_and(|(&root_slot, r)| {
+                    r.parent_slot.is_some_and(|p| p < slot) && root_slot > slot
+                });
+        };
+        if slot > head.0 {
+            // Future slot relative to published head; check whether any pending bank we depend on is affected.
+            return !self.pending.keys().any(|&(s, _)| s == slot);
+        }
+        // `slot <= head.0`: proven unrelated only if published chain has an edge jumping strictly over `slot`.
+        self.published_chain.iter().any(|&bk| {
+            self.completed
+                .get(&bk)
+                .is_some_and(|d| d.bank.parent_slot < slot && d.bank.slot > slot)
+        })
+    }
+
+    fn has_published_descendant_of_slot(&self, slot: u64) -> bool {
+        self.published_chain.iter().any(|&bk| {
+            self.completed
+                .get(&bk)
+                .is_some_and(|d| d.bank.parent_slot == slot)
+        })
+    }
+
+    fn has_published_descendant_of_bank(&self, target: BankKey) -> bool {
+        self.published_chain.iter().any(|&bk| {
+            self.completed.get(&bk).is_some_and(|d| {
+                (d.bank.flags & BANK_FLAG_PARENT_ID_PRESENT) != 0
+                    && d.bank.parent_slot == target.0
+                    && d.bank.parent_bank_id == target.1
+            })
+        })
+    }
+
+    fn retire_bank(&mut self, key: BankKey, reason: RetiredReason) -> Result<(), PublicationError> {
+        self.pending.remove(&key);
+        self.completed.remove(&key);
+        self.intake.remove_gate(key.0, key.1);
+        if !self.retired.contains_key(&key) {
+            let entry_ticket = match self.epoch.budgets.root_retired_entries.reserve(1) {
+                Ok(t) => t,
+                Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+            };
+            self.retired.insert(
+                key,
+                RetiredEntry {
+                    reason,
+                    _entry_ticket: entry_ticket,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn retire_bank_and_descendants(
+        &mut self,
+        root_target: BankKey,
+        reason: RetiredReason,
+    ) -> Result<(), PublicationError> {
+        let mut queue = vec![root_target];
+        let mut visited = BTreeSet::new();
+        while let Some(cur) = queue.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            // Find completed descendants that explicitly link to `cur`.
+            let children: Vec<BankKey> = self
+                .completed
+                .iter()
+                .filter_map(|(&k, d)| {
+                    ((d.bank.flags & BANK_FLAG_PARENT_ID_PRESENT) != 0
+                        && d.bank.parent_slot == cur.0
+                        && d.bank.parent_bank_id == cur.1)
+                        .then_some(k)
+                })
+                .collect();
+            queue.extend(children);
+            self.retire_bank(cur, reason)?;
+        }
+        Ok(())
+    }
+
+    fn try_complete_bank_or_empty(
+        &mut self,
+        key: BankKey,
+        now_mono_ns: u64,
+    ) -> Result<Vec<BankKey>, PublicationError> {
+        Ok(self
+            .try_complete_bank(key, now_mono_ns)?
+            .unwrap_or_default())
+    }
+
+    fn try_complete_bank(
+        &mut self,
+        key: BankKey,
+        now_mono_ns: u64,
+    ) -> Result<Option<Vec<BankKey>>, PublicationError> {
+        let Some(acc) = self.pending.get(&key) else {
+            return Ok(None);
+        };
+
+        // 1. Require CreatedBank, BlockMeta, own Processed, and ReconstructionReceipt.
+        let (created_parent, created_seq, created_mono_ns) = match acc.created_bank {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let (processed_parent, processed_seq, processed_mono_ns) = match acc.processed {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let (meta, account_fence_seq) = match acc.blockmeta {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let Some(receipt) = acc.receipt else {
+            return Ok(None);
+        };
+
+        // Cross-check parent_slot consistency across CreatedBank, Processed, BlockMeta, and Receipt.
+        if created_parent.is_some_and(|p| p != meta.parent_slot)
+            || processed_parent.is_some_and(|p| p != meta.parent_slot)
+            || receipt.parent_slot != meta.parent_slot
+        {
+            return Err(self.fail_epoch(Invalidation::SourceConflict));
+        }
+
+        // 2. Check independent account gate closure, active guard drain, and per-key counts.
+        let Some(gate) = self.intake.get_gate(key.0, key.1) else {
+            return Err(self.fail_epoch(Invalidation::SourceGap));
+        };
+        if gate.has_late_account() {
+            return Err(self.fail_epoch(Invalidation::LateData));
+        }
+        if !gate.is_drained() {
+            // Account gate closed, but in-flight account guards have not finished committing yet.
+            return Ok(None);
+        }
+
+        let admitted_total = gate.admitted_total();
+        let retained_total = acc.account_events.len() as u64;
+        if admitted_total != retained_total {
+            // If gate is drained and all events are still queued on intake channel, wait for
+            // intake drain unless per-key counts exceed admitted. If admitted < retained -> conflict.
+            if retained_total > admitted_total {
+                return Err(self.fail_epoch(Invalidation::SourceGap));
+            }
+            return Ok(None);
+        }
+        // Verify per-key admitted == retained for every manifest key (including zero-write keys!).
+        let mut per_key_sum: u64 = 0;
+        for i in 0..self.epoch.manifest.len() {
+            let adm = gate.per_key_admitted(i);
+            let ret = acc.per_key_retained[i];
+            if adm != ret {
+                return Err(self.fail_epoch(Invalidation::SourceGap));
+            }
+            per_key_sum = per_key_sum
+                .checked_add(ret)
+                .ok_or_else(|| self.fail_epoch(Invalidation::ResourceLimit))?;
+        }
+        if per_key_sum != retained_total
+            || acc
+                .signed_callbacks
+                .checked_add(acc.null_callbacks)
+                .is_none_or(|s| s != retained_total)
+        {
+            return Err(self.fail_epoch(Invalidation::SourceGap));
+        }
+
+        // 3. Verify 4 must-have sysvars & Alpenglow footer readiness across LS and reconstruction.
+        const ALL_FOUR_SYSVARS: u8 = 0x0f;
+        if gate.sysvar_mask() != ALL_FOUR_SYSVARS || receipt.sysvar_mask != ALL_FOUR_SYSVARS {
+            return Ok(None);
+        }
+        let footer_required = gate.footer_required() || receipt.footer_required;
+        if footer_required {
+            if !receipt.footer_present {
+                return Ok(None);
+            }
+            let Some((footer_digest, _, _)) = acc.footer else {
+                return Ok(None);
+            };
+            if footer_digest != receipt.footer_digest {
+                return Err(self.fail_epoch(Invalidation::SourceConflict));
+            }
+        } else if receipt.footer_present || acc.footer.is_some() {
+            return Err(self.fail_epoch(Invalidation::SourceConflict));
+        }
+
+        // 4. Verify exact transactions count, contiguous 0..count-1 indices, unique signatures.
+        let expected_tx = meta.executed_transaction_count;
+        let observed_tx = acc.transactions.len() as u64;
+        if observed_tx > expected_tx || receipt.tx_count != expected_tx {
+            if observed_tx > expected_tx || receipt.tx_count > expected_tx {
+                return Err(self.fail_epoch(Invalidation::SourceConflict));
+            }
+            return Ok(None);
+        }
+        if observed_tx < expected_tx {
+            return Ok(None);
+        }
+        for idx in 0..expected_tx {
+            if !acc.transactions.contains_key(&idx) {
+                return Err(self.fail_epoch(Invalidation::SourceConflict));
+            }
+        }
+
+        // 5. Verify exact entries count, contiguous 0..count-1 indices, and gapless tx intervals.
+        let expected_entries = meta.entries_count;
+        let observed_entries = acc.entries.len() as u64;
+        if observed_entries > expected_entries || receipt.entry_count != expected_entries {
+            if observed_entries > expected_entries || receipt.entry_count > expected_entries {
+                return Err(self.fail_epoch(Invalidation::SourceConflict));
+            }
+            return Ok(None);
+        }
+        if observed_entries < expected_entries {
+            return Ok(None);
+        }
+        let mut tx_cursor: u64 = 0;
+        for idx in 0..expected_entries {
+            let Some(entry) = acc.entries.get(&idx) else {
+                return Err(self.fail_epoch(Invalidation::SourceConflict));
+            };
+            if entry.starting_transaction_index != tx_cursor {
+                return Err(self.fail_epoch(Invalidation::SourceConflict));
+            }
+            tx_cursor = tx_cursor
+                .checked_add(entry.executed_transaction_count)
+                .ok_or_else(|| self.fail_epoch(Invalidation::SourceConflict))?;
+        }
+        if expected_entries > 0 && tx_cursor != expected_tx {
+            return Err(self.fail_epoch(Invalidation::SourceConflict));
+        }
+        if expected_entries == 0 && expected_tx != 0 {
+            return Err(self.fail_epoch(Invalidation::SourceConflict));
+        }
+
+        // 6. Disambiguate parent bank by `(parent_slot, parent_last_blockhash)` (§2.2.4 / §2.2.5).
+        let parent_matches: Vec<u64> = self
+            .completed
+            .iter()
+            .filter_map(|(&(s, b), d)| {
+                (s == meta.parent_slot && d.bank.last_blockhash == meta.parent_last_blockhash)
+                    .then_some(b)
+            })
+            .collect();
+        let (parent_bank_id, parent_id_present) = match parent_matches.as_slice() {
+            [unique_parent] => (*unique_parent, true),
+            [] => {
+                if meta.parent_slot <= self.epoch.activation_slot_exclusive {
+                    // Baseline source DeltaProof whose parent predates activation (§2.1.4).
+                    (0, false)
+                } else {
+                    // Parent bank after activation is not yet completed; stay pending.
+                    return Ok(None);
+                }
+            }
+            _ => {
+                // Ambiguous parent (multiple banks with identical slot + blockhash): never guess.
+                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+            }
+        };
+
+        // 7. Build Bank256 and cross-check BlockMeta digest against ReconstructionReceipt.
+        let mut bank_flags = 0u64;
+        if parent_id_present {
+            bank_flags |= BANK_FLAG_PARENT_ID_PRESENT;
+        }
+        let footer_digest = if footer_required {
+            bank_flags |= BANK_FLAG_FOOTER_REQUIRED | BANK_FLAG_FOOTER_PRESENT;
+            acc.footer.map_or([0u8; 32], |(d, _, _)| d)
+        } else {
+            [0u8; 32]
+        };
+        let bank = BankRecord {
+            slot: meta.slot,
+            bank_id: meta.bank_id,
+            parent_slot: meta.parent_slot,
+            parent_bank_id,
+            flags: bank_flags,
+            last_blockhash: meta.last_blockhash,
+            parent_last_blockhash: meta.parent_last_blockhash,
+            bank_hash: [0u8; 32],
+            footer_digest,
+            created_seq,
+            processed_seq,
+            blockmeta_seq: account_fence_seq,
+            created_mono_ns,
+            processed_mono_ns,
+            blockmeta_mono_ns: meta.callback_mono_ns,
+        };
+        let blockmeta_digest = hash_blockmeta(&bank, expected_tx, expected_entries);
+        if blockmeta_digest != receipt.blockmeta_digest {
+            return Err(self.fail_epoch(Invalidation::SourceConflict));
+        }
+        let processed_digest = hash_processed(&bank);
+
+        // 8. Compute all digests (charging publisher scratch before assembling buffers).
+        let scratch_est = acc
+            .bank_delta_bytes
+            .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES * 8);
+        let _scratch_ticket = match self
+            .epoch
+            .budgets
+            .publisher_scratch_bytes
+            .reserve(scratch_est)
+        {
+            Ok(t) => t,
+            Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+        };
+
+        let mut key_counts = Vec::with_capacity(self.epoch.manifest.len());
+        let mut delta_accounts = Vec::with_capacity(acc.selected_by_key.len());
+        for (i, entry) in self.epoch.manifest.iter().enumerate() {
+            let count = acc.per_key_retained[i];
+            let (last_seq, selected_wv) = if count > 0 {
+                let Some((wv, owned)) = acc.selected_by_key.get(&i) else {
+                    return Err(self.fail_epoch(Invalidation::SourceGap));
+                };
+                delta_accounts.push(owned.clone());
+                (acc.per_key_last_seq[i], *wv)
+            } else {
+                (0, 0)
+            };
+            key_counts.push(KeyCountRecord {
+                key: entry.key,
+                admitted: count,
+                retained: count,
+                last_ingress_seq: last_seq,
+                selected_write_version: selected_wv,
+            });
+        }
+
+        let key_counts_digest = compute_key_counts_digest(&key_counts)
+            .map_err(|_| self.fail_epoch(Invalidation::SourceGap))?;
+        let event_tuples: Vec<(u64, u64, OwnedAccountRecord)> = acc
+            .account_events
+            .values()
+            .map(|ev| {
+                let mut rec = ev.owned.clone();
+                rec.record.covered_observed_seq = ev.ingress_seq;
+                (ev.ingress_seq, ev.callback_mono_ns, rec)
+            })
+            .collect();
+        let account_events_digest = compute_account_events_digest(&event_tuples)
+            .map_err(|_| self.fail_epoch(Invalidation::SourceGap))?;
+        let delta_digest = compute_delta_digest(&delta_accounts)
+            .map_err(|_| self.fail_epoch(Invalidation::SourceGap))?;
+
+        let tx_tuples: Vec<(u64, [u8; 64], bool, bool)> = (0..expected_tx)
+            .filter_map(|idx| {
+                acc.transactions
+                    .get(&idx)
+                    .map(|t| (idx, t.signature, t.is_vote, t.failed))
+            })
+            .collect();
+        let transactions_digest =
+            hash_transactions(&tx_tuples).map_err(|_| self.fail_epoch(Invalidation::SourceGap))?;
+
+        let entry_tuples: Vec<(u64, u64, u64, u64, [u8; 32])> = (0..expected_entries)
+            .filter_map(|idx| {
+                acc.entries.get(&idx).map(|e| {
+                    (
+                        idx,
+                        e.starting_transaction_index,
+                        e.executed_transaction_count,
+                        e.num_hashes,
+                        e.hash,
+                    )
+                })
+            })
+            .collect();
+        let entries_digest =
+            hash_entries(&entry_tuples).map_err(|_| self.fail_epoch(Invalidation::SourceGap))?;
+
+        let comp_flags = if retained_total > 0 {
+            COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS
+        } else {
+            0
+        };
+        let completion = CompletionRecord {
+            kind: CompletionKind::DeltaProof,
+            checks: COMPLETION_CHECKS_FULL,
+            account_fence_seq,
+            admitted_account_callbacks: admitted_total,
+            retained_account_callbacks: retained_total,
+            signed_callbacks: acc.signed_callbacks,
+            null_callbacks: acc.null_callbacks,
+            expected_transactions: expected_tx,
+            observed_transactions: observed_tx,
+            expected_entries,
+            observed_entries,
+            first_account_seq: if retained_total > 0 {
+                acc.first_account_seq
+            } else {
+                0
+            },
+            last_account_seq: if retained_total > 0 {
+                acc.last_account_seq
+            } else {
+                0
+            },
+            distinct_changed_keys: delta_accounts.len() as u64,
+            duplicate_account_callbacks: acc.duplicate_account_callbacks,
+            parent_publication_id: [0u8; 32],
+            baseline_root_digest: [0u8; 32],
+            key_counts_digest,
+            account_events_digest,
+            transactions_digest,
+            entries_digest,
+            delta_digest,
+            blockmeta_digest,
+            processed_digest,
+            footer_digest,
+            normalization_path_digest: [0u8; 32],
+            first_account_mono_ns: if retained_total > 0 {
+                acc.first_account_mono_ns
+            } else {
+                0
+            },
+            last_account_mono_ns: if retained_total > 0 {
+                acc.last_account_mono_ns
+            } else {
+                0
+            },
+            seal_mono_ns: now_mono_ns,
+            error_code: 0,
+            flags: comp_flags,
+        };
+
+        // Reserve retained delta & metadata budgets for CompletedDelta before dropping accumulator.
+        let retained_bytes: u64 =
+            delta_accounts
+                .iter()
+                .try_fold(FIXED_ENTRY_OVERHEAD_BYTES, |sum, a| {
+                    account_payload_charge(a.data.len()).and_then(|c| {
+                        sum.checked_add(c)
+                            .ok_or(PublicationError::ArithmeticOverflow {
+                                context: "completed_delta_bytes",
+                            })
+                    })
+                })?;
+        let delta_ticket = match self
+            .epoch
+            .budgets
+            .retained_delta_bytes
+            .reserve(retained_bytes)
+        {
+            Ok(t) => t,
+            Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+        };
+        let meta_bytes = (key_counts.len() as u64)
+            .saturating_mul(64)
+            .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES);
+        let meta_ticket = match self.epoch.budgets.metadata_index_bytes.reserve(meta_bytes) {
+            Ok(t) => t,
+            Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+        };
+
+        // Move bank from pending -> completed & mark sealed.
+        let removed = self.pending.remove(&key);
+        drop(removed);
+        self.sealed_banks.insert(key);
+        self.completed.insert(
+            key,
+            CompletedDelta {
+                bank,
+                completion,
+                key_counts,
+                delta_accounts,
+                executed_transaction_count: expected_tx,
+                entries_count: expected_entries,
+                seal_mono_ns: now_mono_ns,
+                _delta_ticket: delta_ticket,
+                _meta_ticket: meta_ticket,
+            },
+        );
+
+        let mut completed_keys = vec![key];
+        // Re-check any pending child bank waiting on this newly completed parent.
+        let waiting_children: Vec<BankKey> = self
+            .pending
+            .iter()
+            .filter_map(|(&ck, acc)| {
+                acc.blockmeta
+                    .is_some_and(|(m, _)| m.parent_slot == key.0)
+                    .then_some(ck)
+            })
+            .collect();
+        for child_key in waiting_children {
+            if let Some(child_done) = self.try_complete_bank(child_key, now_mono_ns)? {
+                completed_keys.extend(child_done);
+            }
+        }
+
+        Ok(Some(completed_keys))
+    }
+}
+
+/// Exact abandoned-fork predicate matching `tracked_history.rs:117` (`(parent_slot, root_slot]`).
+#[must_use]
+pub fn is_abandoned(roots: &BTreeMap<u64, RootRecord>, bank: BankKey) -> bool {
+    let (slot, bank_id) = bank;
+    let Some((&root_slot, root)) = roots.range(slot..).next() else {
+        return false;
+    };
+    let Some(parent_slot) = root.parent_slot else {
+        return false;
+    };
+    parent_slot < slot && !(root_slot == slot && root.bank_id == bank_id)
+}
+
+fn build_committed_account_record(
+    account: &OwnedAccount,
+) -> Result<OwnedAccountRecord, PublicationError> {
+    let data_len =
+        u64::try_from(account.data.len()).map_err(|_| PublicationError::ArithmeticOverflow {
+            context: "committed_account_data_len",
+        })?;
+    let mut flags = ACCOUNT_FLAG_LAST_WRITE_PAIR | ACCOUNT_FLAG_WRITE_VERSION;
+    let signature = if let Some(sig) = account.signature {
+        flags |= ACCOUNT_FLAG_SIGNATURE;
+        sig
+    } else {
+        [0u8; 64]
+    };
+    let state = if account.lamports > 0 {
+        AccountState::Present
+    } else {
+        // Raw tombstone preserves original owner/executable/rent/data/signature (§2.1.4).
+        flags |= ACCOUNT_FLAG_RAW_TOMBSTONE;
+        AccountState::Absent
+    };
+    let record = AccountRecord {
+        key: account.key,
+        owner: account.owner,
+        lamports: account.lamports,
+        rent_epoch: account.rent_epoch,
+        data_offset: 0,
+        data_len,
+        last_write_slot: account.slot,
+        last_write_bank_id: account.bank_id,
+        write_version: account.write_version,
+        baseline_observed_slot: 0,
+        baseline_observed_bank_id: 0,
+        covered_observed_seq: account.ingress_seq,
+        signature,
+        data_sha256: raw_sha256(&account.data),
+        state,
+        source_kind: AccountSourceKind::CommittedStore,
+        executable: account.executable,
+        flags,
+    };
+    Ok(OwnedAccountRecord {
+        record,
+        data: account.data.clone(),
+    })
+}
+
+fn accounts_identically_equal(a: &OwnedAccountRecord, b: &OwnedAccountRecord) -> bool {
+    let ra = &a.record;
+    let rb = &b.record;
+    ra.key == rb.key
+        && ra.owner == rb.owner
+        && ra.lamports == rb.lamports
+        && ra.executable == rb.executable
+        && ra.rent_epoch == rb.rent_epoch
+        && ra.write_version == rb.write_version
+        && ra.signature == rb.signature
+        && ra.state == rb.state
+        && ra.flags == rb.flags
+        && a.data == b.data
+}
