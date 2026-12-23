@@ -42,6 +42,8 @@ pub struct Config {
     pub prometheus: Option<ConfigPrometheus>,
     #[serde(default)]
     pub shm: Option<ConfigShm>,
+    #[serde(default)]
+    pub publication: Option<ConfigPublication>,
     /// Collect client filters, processed slot and make it available on prometheus port `/debug_clients`
     #[serde(default)]
     #[deprecated(note = "This option is deprecated and will be removed in future versions.")]
@@ -65,6 +67,121 @@ impl Config {
 #[serde(deny_unknown_fields)]
 pub struct ConfigShm {
     pub shm_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigPublication {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "ConfigPublication::default_control_socket")]
+    pub control_socket: PathBuf,
+    #[serde(default = "ConfigPublication::default_data_root")]
+    pub data_root: PathBuf,
+    pub consumer_uid: u32,
+    pub node_binding: ConfigPublicationNodeBinding,
+    #[serde(default)]
+    pub limits: Option<ConfigPublicationLimits>,
+}
+
+impl ConfigPublication {
+    pub fn default_control_socket() -> PathBuf {
+        PathBuf::from("/run/solana-tsw/lsb-v2/control.sock")
+    }
+
+    pub fn default_data_root() -> PathBuf {
+        PathBuf::from("/dev/shm/solana-tsw-lsb-v2")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigPublicationNodeBinding {
+    pub genesis_hash: String,
+    pub validator_identity: String,
+    pub validator_git: String,
+    pub build_manifest_hash: String,
+    pub deployment_binding_hash: String,
+    #[serde(default)]
+    pub runtime_profile_hash: Option<String>,
+    #[serde(default)]
+    pub os_boot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigPublicationLimits {
+    #[serde(default)]
+    pub manifest_keys: Option<u64>,
+    #[serde(default)]
+    pub account_data_bytes: Option<u64>,
+    #[serde(default)]
+    pub publication_file_bytes: Option<u64>,
+    #[serde(default)]
+    pub retained_shm_bytes: Option<u64>,
+    #[serde(default)]
+    pub retained_publications: Option<u64>,
+    #[serde(default)]
+    pub intake_bytes: Option<u64>,
+    #[serde(default)]
+    pub intake_jobs: Option<u64>,
+    #[serde(default)]
+    pub retained_delta_bytes: Option<u64>,
+    #[serde(default)]
+    pub pending_banks: Option<u64>,
+    #[serde(default)]
+    pub bank_account_callbacks: Option<u64>,
+    #[serde(default)]
+    pub bank_transactions: Option<u64>,
+    #[serde(default)]
+    pub bank_entries: Option<u64>,
+    #[serde(default)]
+    pub control_frame_bytes: Option<u64>,
+    #[serde(default)]
+    pub baseline_raw_bytes: Option<u64>,
+    #[serde(default)]
+    pub readers: Option<u64>,
+    #[serde(default)]
+    pub pins_per_reader: Option<u64>,
+}
+
+impl ConfigPublicationLimits {
+    pub fn resolve(
+        &self,
+    ) -> Result<
+        solana_shm_accounts::publication::Limits,
+        solana_shm_accounts::publication::PublicationError,
+    > {
+        let hard = solana_shm_accounts::publication::Limits::hard_limits();
+        let resolved = solana_shm_accounts::publication::Limits {
+            manifest_keys: self.manifest_keys.unwrap_or(hard.manifest_keys),
+            account_data_bytes: self.account_data_bytes.unwrap_or(hard.account_data_bytes),
+            publication_file_bytes: self
+                .publication_file_bytes
+                .unwrap_or(hard.publication_file_bytes),
+            retained_shm_bytes: self.retained_shm_bytes.unwrap_or(hard.retained_shm_bytes),
+            retained_publications: self
+                .retained_publications
+                .unwrap_or(hard.retained_publications),
+            intake_bytes: self.intake_bytes.unwrap_or(hard.intake_bytes),
+            intake_jobs: self.intake_jobs.unwrap_or(hard.intake_jobs),
+            retained_delta_bytes: self
+                .retained_delta_bytes
+                .unwrap_or(hard.retained_delta_bytes),
+            pending_banks: self.pending_banks.unwrap_or(hard.pending_banks),
+            bank_account_callbacks: self
+                .bank_account_callbacks
+                .unwrap_or(hard.bank_account_callbacks),
+            bank_transactions: self.bank_transactions.unwrap_or(hard.bank_transactions),
+            bank_entries: self.bank_entries.unwrap_or(hard.bank_entries),
+            control_frame_bytes: self.control_frame_bytes.unwrap_or(hard.control_frame_bytes),
+            baseline_raw_bytes: self.baseline_raw_bytes.unwrap_or(hard.baseline_raw_bytes),
+            readers: self.readers.unwrap_or(hard.readers),
+            pins_per_reader: self.pins_per_reader.unwrap_or(hard.pins_per_reader),
+        };
+        resolved.validate()?;
+        Ok(resolved)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1137,5 +1254,45 @@ mod tests {
         let json = minimal_config_json(r#", "shm": null"#);
         let config: super::Config = serde_json::from_str(&json).unwrap();
         assert!(config.shm.is_none());
+    }
+
+    #[test]
+    fn test_config_publication_defaults_to_none() {
+        let json = minimal_config_json("");
+        let config: super::Config = serde_json::from_str(&json).unwrap();
+        assert!(config.publication.is_none());
+    }
+
+    #[test]
+    fn test_config_publication_disabled_by_default_when_section_present() {
+        let json = minimal_config_json(
+            r#", "publication": {
+                "consumer_uid": 1000,
+                "node_binding": {
+                    "genesis_hash": "11111111111111111111111111111111",
+                    "validator_identity": "11111111111111111111111111111111",
+                    "validator_git": "0123456789abcdef0123456789abcdef01234567",
+                    "build_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "deployment_binding_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }
+            }"#,
+        );
+        let config: super::Config = serde_json::from_str(&json).unwrap();
+        let pub_cfg = config.publication.expect("publication section");
+        assert!(!pub_cfg.enabled);
+        assert_eq!(
+            pub_cfg.control_socket,
+            Path::new("/run/solana-tsw/lsb-v2/control.sock")
+        );
+        assert_eq!(pub_cfg.data_root, Path::new("/dev/shm/solana-tsw-lsb-v2"));
+    }
+
+    #[test]
+    fn test_config_publication_limits_reject_above_hard_limit() {
+        let limits = super::ConfigPublicationLimits {
+            manifest_keys: Some(4097),
+            ..Default::default()
+        };
+        assert!(limits.resolve().is_err());
     }
 }
