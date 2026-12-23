@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -64,6 +64,7 @@ pub(crate) struct RetainedGeneration {
 pub(crate) struct PinRegistryState {
     pub source_digest: [u8; 32],
     pub limits: Limits,
+    pub first_generation: Option<u64>,
     pub latest_generation: u64,
     pub last_publication_id: Option<[u8; 32]>,
     pub revoked: bool,
@@ -73,6 +74,7 @@ pub(crate) struct PinRegistryState {
     pub active_readers: HashMap<u64, usize>, // session_id -> pin_count
     pub next_pin_id: u64,
     pub active_pins: HashMap<u64, (u64, u64)>, // pin_id -> (session_id, generation)
+    pub test_fail_unlink: bool,
 }
 
 impl PinRegistryState {
@@ -80,6 +82,7 @@ impl PinRegistryState {
         Self {
             source_digest,
             limits,
+            first_generation: None,
             latest_generation: 0,
             last_publication_id: None,
             revoked: false,
@@ -89,22 +92,86 @@ impl PinRegistryState {
             active_readers: HashMap::new(),
             next_pin_id: 1,
             active_pins: HashMap::new(),
+            test_fail_unlink: false,
         }
     }
 
-    pub(crate) fn reclaim_unpinned_old(&mut self) {
-        let latest = self.latest_generation;
-        let to_remove: Vec<u64> = self
-            .retained
-            .iter()
-            .filter(|&(&gen_id, desc)| gen_id != latest && desc.pin_count == 0)
-            .map(|(&gen_id, _)| gen_id)
-            .collect();
-        for gen_id in to_remove {
+    fn try_unlink_generation(&mut self, gen_id: u64) -> bool {
+        let Some(path) = self.retained.get(&gen_id).map(|d| d.path.clone()) else {
+            return false;
+        };
+        let unlink_ok = if self.test_fail_unlink {
+            false
+        } else {
+            match fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == ErrorKind::NotFound => true,
+                Err(_) => false,
+            }
+        };
+        // P1-08: ONLY remove descriptor and refund retained_shm_bytes AFTER unlink succeeds (or NotFound).
+        if unlink_ok {
             if let Some(desc) = self.retained.remove(&gen_id) {
                 self.retained_shm_bytes = self.retained_shm_bytes.saturating_sub(desc.file_len);
-                let _ = fs::remove_file(&desc.path);
             }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reclaims unpinned old generations before publishing a new generation of `incoming_file_len`.
+    ///
+    /// - P1-15: preserves `first_generation` (BootstrapRoot + PathProof) so clients can retrieve
+    ///   and verify normalization even after successors advance, reclaiming it only if strictly
+    ///   required to stay within `retained_publications` or `retained_shm_bytes`.
+    /// - P1-08: refunds `retained_shm_bytes` strictly after `remove_file` succeeds (or `NotFound`).
+    pub(crate) fn reclaim_unpinned_old(&mut self, incoming_file_len: u64) {
+        let latest = self.latest_generation;
+        let first = self.first_generation;
+
+        // Pass 1: reclaim all unpinned intermediate generations (neither latest nor first_generation).
+        let intermediate: Vec<u64> = self
+            .retained
+            .iter()
+            .filter(|&(&gen_id, desc)| {
+                gen_id != latest && Some(gen_id) != first && desc.pin_count == 0
+            })
+            .map(|(&gen_id, _)| gen_id)
+            .collect();
+        for gen_id in intermediate {
+            let _ = self.try_unlink_generation(gen_id);
+        }
+
+        // Pass 2: if capacity still cannot accommodate the incoming generation, reclaim unpinned
+        // `first_generation` (when it is no longer `latest`).
+        if let Some(first_gen) = first {
+            let count_tight =
+                (self.retained.len() as u64).saturating_add(1) > self.limits.retained_publications;
+            let bytes_tight = self.retained_shm_bytes.saturating_add(incoming_file_len)
+                > self.limits.retained_shm_bytes;
+            if (count_tight || bytes_tight)
+                && first_gen != latest
+                && self
+                    .retained
+                    .get(&first_gen)
+                    .is_some_and(|d| d.pin_count == 0)
+            {
+                let _ = self.try_unlink_generation(first_gen);
+            }
+        }
+    }
+
+    /// Reclaims ALL unpinned generation files of a revoked epoch, including its old `latest` (P1-08).
+    pub(crate) fn reclaim_all_revoked_unpinned(&mut self) {
+        let candidates: Vec<u64> = self
+            .retained
+            .iter()
+            .filter(|&(_, desc)| desc.pin_count == 0)
+            .map(|(&gen_id, _)| gen_id)
+            .collect();
+        for gen_id in candidates {
+            let _ = self.try_unlink_generation(gen_id);
         }
     }
 
@@ -222,6 +289,48 @@ impl ActiveEpoch {
         f()
     }
 
+    /// Forces `remove_file` during generation reclamation to fail (deterministic P1-08 test hook).
+    pub fn set_fail_unlink_for_test(&self, fail: bool) {
+        if let Ok(mut guard) = self.pins.lock() {
+            guard.test_fail_unlink = fail;
+        }
+    }
+
+    /// Returns currently retained `(generation_count, retained_shm_bytes)` for accounting assertions.
+    #[must_use]
+    pub fn retained_shm_stats(&self) -> (usize, u64) {
+        self.pins
+            .lock()
+            .map_or((0, 0), |g| (g.retained.len(), g.retained_shm_bytes))
+    }
+
+    /// Cleans up old generation files, `control.shm`, and the coverage directory once this epoch
+    /// is revoked and no active pins remain (P1-08). Returns `true` when fully cleaned.
+    pub fn cleanup_revoked_files(&self) -> bool {
+        if !self.is_revoked() {
+            return false;
+        }
+        let all_gens_gone = {
+            let Ok(mut guard) = self.pins.lock() else {
+                return false;
+            };
+            guard.reclaim_all_revoked_unpinned();
+            guard.retained.is_empty() && guard.active_pins.is_empty()
+        };
+        if !all_gens_gone {
+            return false;
+        }
+        let ctrl_removed = match fs::remove_file(self.control.path()) {
+            Ok(()) => true,
+            Err(err) if err.kind() == ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if ctrl_removed {
+            let _ = fs::remove_dir(&self.coverage_dir);
+        }
+        ctrl_removed
+    }
+
     /// Publishes a U1-verified [`VerifiedPublication`] under the single publish/pin lock
     /// (§2.1.7, P1-14). Accepts only privately constructed `VerifiedPublication` values built
     /// from producer-verified facts.
@@ -270,7 +379,7 @@ impl ActiveEpoch {
                 ));
             }
 
-            guard.reclaim_unpinned_old();
+            guard.reclaim_unpinned_old(file_len);
 
             let next_count = (guard.retained.len() as u64).checked_add(1).ok_or(
                 PublicationError::ArithmeticOverflow {
@@ -341,7 +450,7 @@ impl ActiveEpoch {
             return Err(err);
         }
 
-        guard.reclaim_unpinned_old();
+        guard.reclaim_unpinned_old(file_len);
         let next_count = (guard.retained.len() as u64).saturating_add(1);
         let next_bytes = guard.retained_shm_bytes.saturating_add(file_len);
         let max_pubs = guard.limits.retained_publications;
@@ -375,6 +484,9 @@ impl ActiveEpoch {
             },
         );
         guard.retained_shm_bytes = next_bytes;
+        if is_bootstrap && guard.first_generation.is_none() {
+            guard.first_generation = Some(gen_num);
+        }
         guard.latest_generation = gen_num;
         guard.last_publication_id = Some(identity.publication_id);
 
@@ -602,6 +714,7 @@ struct RegistryState {
     active_owner_session: Option<u64>,
     active_epoch: Option<Arc<ActiveEpoch>>,
     active_intake: Option<Arc<EpochIntake>>,
+    retired_epochs: Vec<Arc<ActiveEpoch>>,
     source_shutdown: bool,
 }
 
@@ -688,6 +801,7 @@ impl PublicationRegistry {
                 active_owner_session: None,
                 active_epoch: None,
                 active_intake: None,
+                retired_epochs: Vec::new(),
                 source_shutdown: false,
             }),
             test_after_sample_s_hook: Mutex::new(None),
@@ -966,13 +1080,17 @@ impl PublicationRegistry {
                     context: "coverage_epoch",
                 })?;
 
-        // Ensure any previous epoch control file is Invalid before opening the new epoch.
+        // Ensure any previous epoch control file is Invalid and move it to retired cleanup (P1-08).
         if let Some(old_epoch) = guard.active_epoch.take() {
             if !old_epoch.is_revoked() {
                 old_epoch.invalidate(Invalidation::CoverageChanged);
             }
+            guard.retired_epochs.push(old_epoch);
         }
         guard.active_intake = None;
+        guard
+            .retired_epochs
+            .retain(|ep| !ep.cleanup_revoked_files());
 
         let coverage_dir = self
             .source_dir
@@ -1126,23 +1244,46 @@ impl PublicationRegistry {
         if let Some(epoch) = self.active_epoch() {
             epoch.release_reader_session(session_id);
         }
+        if let Ok(mut guard) = self.state.lock() {
+            for ep in &guard.retired_epochs {
+                ep.release_reader_session(session_id);
+            }
+            guard
+                .retired_epochs
+                .retain(|ep| !ep.cleanup_revoked_files());
+        }
+    }
+
+    /// Attempts to reclaim files from all retired/revoked epochs (P1-08).
+    pub fn cleanup_retired_epochs(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard
+                .retired_epochs
+                .retain(|ep| !ep.cleanup_revoked_files());
+        }
     }
 
     /// Permanently marks this source shut down (plugin unload/reload) and invalidates any epoch.
     pub fn shutdown(&self) {
-        let active = {
+        let (active, mut retired) = {
             if let Ok(mut guard) = self.state.lock() {
                 guard.source_shutdown = true;
                 guard.active_owner_session = None;
                 guard.active_intake = None;
                 self.active_or_registering.store(0, Ordering::SeqCst);
-                guard.active_epoch.as_ref().map(Arc::clone)
+                let active = guard.active_epoch.as_ref().map(Arc::clone);
+                let retired = std::mem::take(&mut guard.retired_epochs);
+                (active, retired)
             } else {
-                None
+                (None, Vec::new())
             }
         };
         if let Some(epoch) = active {
             epoch.invalidate(Invalidation::SourceChanged);
+            let _ = epoch.cleanup_revoked_files();
+        }
+        for ep in retired.drain(..) {
+            let _ = ep.cleanup_revoked_files();
         }
     }
 }

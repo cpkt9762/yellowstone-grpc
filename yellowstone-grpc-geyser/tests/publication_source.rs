@@ -4403,3 +4403,790 @@ fn p1_06_fixed_deadlines_reject_last_item_at_and_after_deadline() {
         assert!(!st.target_completed);
     }
 }
+
+#[test]
+fn p1_07_real_scale_large_accounts_baseline_and_encoding_scratch_accounting() {
+    // Manifest with a large 1 MiB account capacity (realistic ProgramData / AMM account scale).
+    let large_len = 1024 * 1024usize;
+    let large_data = vec![0x5au8; large_len];
+    let mut large_manifest = vec![
+        ManifestEntry {
+            key: [0x01; 32],
+            roles: 1,
+            max_data_len: 2 * 1024 * 1024,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::AmmState,
+        },
+        ManifestEntry {
+            key: CLOCK_SYSVAR_KEY,
+            roles: 1 << 13,
+            max_data_len: 40,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::ProgramAndRuntime,
+        },
+    ];
+    sorted_manifest(&mut large_manifest);
+
+    // 1. BootstrapRoot scratch must charge ALL simultaneously live copies (old code reserved <= 16 KiB!).
+    // With 1 MiB account + ~1.33 MiB base64 baseline JSON, peak copies > 5 MiB.
+    // A 2 MiB publisher_scratch_bytes cap MUST fail closed with ResourceLimit!
+    {
+        let td = TestDir::new("p107-boot-scratch");
+        let mut extra = ExtraBudgetCaps::hard_caps();
+        extra.publisher_scratch_bytes = 2 * 1024 * 1024;
+        let producer = start_producer(
+            &td,
+            85,
+            Limits::hard_limits(),
+            extra,
+            ProducerTimingConfig::default(),
+            false,
+        );
+        producer.observe_callback(97);
+        let ack = register_epoch(&producer, large_manifest.clone(), 0, Limits::hard_limits());
+        complete_bank_events(
+            &producer,
+            98,
+            98,
+            97,
+            [98u8; 32],
+            [97u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            now_ns(),
+        );
+        // Submit baseline with a 1 MiB account -> decode scratch alone (3x raw_response ~ 4 MiB)
+        // exceeds the 2 MiB scratch cap and fails closed with ResourceLimit!
+        let b0 = make_rpc_baseline_batch(
+            ack.coverage.ack_digest,
+            0,
+            98,
+            98,
+            98,
+            0,
+            &large_manifest,
+            &[
+                Some(([0x02; 32], 500, false, 1, large_data.clone())),
+                Some((SYSVAR_OWNER, 1, false, 0, clock_data(98))),
+            ],
+        );
+        let err = producer
+            .submit_baseline(b0)
+            .expect_err("large baseline decode scratch must hit 2 MiB cap");
+        assert!(matches!(
+            err,
+            PublicationError::ResourceLimit { .. }
+                | PublicationError::Revoked {
+                    reason: Invalidation::ResourceLimit,
+                    ..
+                }
+        ));
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").fatal_code,
+            Invalidation::ResourceLimit.code()
+        );
+    }
+
+    // 2. IPC SubmitBaselineBatch copy scratch: with 512 KiB scratch cap, extracting a 1 MiB
+    // baseline payload over Unix socket must fail closed with ResourceLimit (P1-07).
+    {
+        let td = TestDir::new("p107-ipc-copy-scratch");
+        let mut extra = ExtraBudgetCaps::hard_caps();
+        extra.publisher_scratch_bytes = 512 * 1024;
+        let producer = start_producer(
+            &td,
+            86,
+            Limits::hard_limits(),
+            extra,
+            ProducerTimingConfig::default(),
+            true,
+        );
+        producer.observe_callback(97);
+        let mut client =
+            IpcControlClient::connect(&td.sock_path, Duration::from_secs(5)).expect("conn");
+        let (_src, _lims) = client.hello().expect("hello");
+        let ack = client
+            .register_manifest(
+                producer.registry().source_digest(),
+                0,
+                Limits::hard_limits(),
+                &large_manifest,
+            )
+            .expect("reg");
+        complete_bank_events(
+            &producer,
+            98,
+            98,
+            97,
+            [98u8; 32],
+            [97u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            now_ns(),
+        );
+        let b0 = make_rpc_baseline_batch(
+            ack.coverage.ack_digest,
+            0,
+            98,
+            98,
+            98,
+            0,
+            &large_manifest,
+            &[
+                Some(([0x02; 32], 500, false, 1, large_data.clone())),
+                Some((SYSVAR_OWNER, 1, false, 0, clock_data(98))),
+            ],
+        );
+        let (code, _detail) = client
+            .submit_baseline_batch(ack.coverage.coverage_epoch, &b0)
+            .expect_err("IPC baseline extraction copy must respect publisher_scratch_bytes");
+        assert_eq!(code, IpcErrorCode::ResourceLimit);
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").fatal_code,
+            Invalidation::ResourceLimit.code()
+        );
+    }
+
+    // 3. Descendant scratch & Arc deduplication: allow BootstrapRoot (with 20 MiB scratch),
+    // verify duplicate callbacks on 1 MiB account share one Arc and charge accurately, and verify
+    // Descendant publication succeeds cleanly with scratch returning to 0 afterwards.
+    {
+        let td = TestDir::new("p107-large-ok");
+        let mut extra = ExtraBudgetCaps::hard_caps();
+        extra.publisher_scratch_bytes = 24 * 1024 * 1024;
+        let producer = start_producer(
+            &td,
+            87,
+            Limits::hard_limits(),
+            extra,
+            ProducerTimingConfig::default(),
+            false,
+        );
+        producer.observe_callback(97);
+        let ack = register_epoch(&producer, large_manifest.clone(), 0, Limits::hard_limits());
+        let t0 = now_ns();
+        complete_bank_events(
+            &producer,
+            98,
+            98,
+            97,
+            [98u8; 32],
+            [97u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            t0,
+        );
+        complete_bank_events(
+            &producer,
+            99,
+            99,
+            98,
+            [99u8; 32],
+            [98u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            t0 + 5_000,
+        );
+        let b0 = make_rpc_baseline_batch(
+            ack.coverage.ack_digest,
+            0,
+            99,
+            99,
+            98,
+            0,
+            &large_manifest,
+            &[
+                Some(([0x02; 32], 500, false, 1, large_data.clone())),
+                Some((SYSVAR_OWNER, 1, false, 0, clock_data(99))),
+            ],
+        );
+        producer.submit_baseline(b0).expect("submit large baseline");
+        let active = producer.active_epoch().expect("active");
+        let retained_before_finish = active.budgets.retained_delta_bytes.used();
+        assert!(
+            retained_before_finish >= large_len as u64,
+            "decoded baseline accounts must be charged to retained_delta_bytes before finish"
+        );
+        producer
+            .finish_baseline()
+            .expect("finish large BootstrapRoot");
+        assert_eq!(
+            active.budgets.publisher_scratch_bytes.used(),
+            0,
+            "scratch budget must refund cleanly after BootstrapRoot"
+        );
+
+        // Publish Descendant bank 100 updating the 1 MiB account with an identical duplicate callback.
+        let new_large_data = vec![0x7bu8; large_len];
+        complete_bank_events(
+            &producer,
+            100,
+            100,
+            99,
+            [100u8; 32],
+            [99u8; 32],
+            &[
+                (
+                    [0x01; 32],
+                    [0x02; 32],
+                    501,
+                    false,
+                    1,
+                    &new_large_data,
+                    20,
+                    None,
+                ),
+                (
+                    [0x01; 32],
+                    [0x02; 32],
+                    501,
+                    false,
+                    1,
+                    &new_large_data,
+                    20,
+                    None,
+                ),
+            ],
+            0,
+            0,
+            false,
+            t0 + 20_000,
+        );
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").latest_generation,
+            2
+        );
+        assert_eq!(active.budgets.publisher_scratch_bytes.used(), 0);
+        let page2 = read_generation_page(&producer, 1, 2);
+        assert_eq!(page2.completion().duplicate_account_callbacks, 1);
+        let acc = page2
+            .accounts()
+            .iter()
+            .find(|a| a.record.key == [0x01; 32])
+            .expect("large account");
+        assert_eq!(acc.data.len(), large_len);
+        assert_eq!(acc.data[0], 0x7b);
+    }
+
+    // 4. Descendant scratch tight cap: BootstrapRoot succeeds with 1 MiB account when scratch is
+    // 6.5 MiB (wait: if we use 512 KiB account, baseline+bootstrap fits in 4.5 MiB, then growing
+    // account to 1.5 MiB on Descendant requires > 5 MiB scratch -> fails closed with ResourceLimit).
+    {
+        let td = TestDir::new("p107-desc-scratch");
+        let mut extra = ExtraBudgetCaps::hard_caps();
+        extra.publisher_scratch_bytes = 5 * 1024 * 1024;
+        let producer = start_producer(
+            &td,
+            88,
+            Limits::hard_limits(),
+            extra,
+            ProducerTimingConfig::default(),
+            false,
+        );
+        producer.observe_callback(97);
+        let ack = register_epoch(&producer, large_manifest.clone(), 0, Limits::hard_limits());
+        let t0 = now_ns();
+        complete_bank_events(
+            &producer,
+            98,
+            98,
+            97,
+            [98u8; 32],
+            [97u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            t0,
+        );
+        complete_bank_events(
+            &producer,
+            99,
+            99,
+            98,
+            [99u8; 32],
+            [98u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            t0 + 5_000,
+        );
+        let b0 = make_rpc_baseline_batch(
+            ack.coverage.ack_digest,
+            0,
+            99,
+            99,
+            98,
+            0,
+            &large_manifest,
+            &[
+                Some(([0x02; 32], 500, false, 1, vec![0x11; 64])),
+                Some((SYSVAR_OWNER, 1, false, 0, clock_data(99))),
+            ],
+        );
+        producer.submit_baseline(b0).expect("submit small baseline");
+        producer.finish_baseline().expect("finish BootstrapRoot");
+
+        // Now bank 100 writes a 2 MiB account -> Descendant scratch needs >= 3x * 2 MiB = 6 MiB > 5 MiB cap!
+        let two_mib = vec![0xeeu8; 2 * 1024 * 1024];
+        complete_bank_events(
+            &producer,
+            100,
+            100,
+            99,
+            [100u8; 32],
+            [99u8; 32],
+            &[([0x01; 32], [0x02; 32], 600, false, 1, &two_mib, 30, None)],
+            0,
+            0,
+            false,
+            t0 + 20_000,
+        );
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::ResourceLimit.code());
+        assert_eq!(snap.latest_generation, 1);
+    }
+}
+
+#[test]
+fn p1_08_reclaim_over_4096_normal_banks_cross_epoch_cleanup_and_unlink_failure() {
+    // Part A: More than 4096 consecutive normal banks (4200 banks) advancing behind proven GC floor
+    // must reclaim gates, completed deltas, sealed records, published chain, and roots cleanly.
+    {
+        let td = TestDir::new("p108-4200-banks");
+        let producer = start_producer(
+            &td,
+            89,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+        let total_banks: u64 = 4200;
+        let mut prev_bh = [100u8; 32];
+        for step in 1..=total_banks {
+            let slot = 100 + step;
+            let mut bh = [0u8; 32];
+            bh[0..8].copy_from_slice(&slot.to_le_bytes());
+            let ts = now_ns();
+
+            producer
+                .on_created_bank(slot, slot, Some(slot - 1), ts)
+                .expect("cb");
+            feed_four_sysvars(&producer, slot, slot, ts + 10);
+            producer
+                .close_accounts(BankMeta {
+                    slot,
+                    bank_id: slot,
+                    parent_slot: slot - 1,
+                    last_blockhash: bh,
+                    parent_last_blockhash: prev_bh,
+                    executed_transaction_count: 0,
+                    entries_count: 0,
+                    callback_mono_ns: ts + 20,
+                })
+                .expect("close");
+            producer
+                .on_processed(slot, slot, Some(slot - 1), ts + 30)
+                .expect("proc");
+            producer
+                .on_reconstructed(ReconstructionReceipt {
+                    slot,
+                    bank_id: slot,
+                    parent_slot: slot - 1,
+                    sysvar_mask: 0x0f,
+                    footer_required: false,
+                    footer_present: false,
+                    tx_count: 0,
+                    entry_count: 0,
+                    blockmeta_digest: hash_block_meta_fields(
+                        slot,
+                        slot,
+                        slot - 1,
+                        bh,
+                        prev_bh,
+                        0,
+                        0,
+                    ),
+                    footer_digest: [0u8; 32],
+                })
+                .expect("receipt");
+
+            // Advance proven GC floor periodically via Rooted + ReconstructionGc (every 32 banks).
+            if step % 32 == 0 {
+                producer.flush().expect("flush batch");
+                producer
+                    .on_rooted(slot, slot, Some(slot - 1), ts + 40)
+                    .expect("rooted");
+                producer
+                    .on_reconstruction_gc(slot)
+                    .expect("reconstruction gc");
+                producer.flush().expect("flush gc");
+            }
+            prev_bh = bh;
+        }
+        producer.flush().expect("final flush");
+
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Ready));
+        assert_eq!(snap.latest_generation, 1 + total_banks);
+        let active = producer.active_epoch().expect("active");
+        let intake = producer.registry().active_intake().expect("intake");
+        assert!(
+            intake.gate_count() < 128,
+            "old gates must be reclaimed behind GC floor, got {}",
+            intake.gate_count()
+        );
+        assert!(
+            active.budgets.root_retired_entries.used() < 128,
+            "old root entries must be reclaimed behind GC floor, got {}",
+            active.budgets.root_retired_entries.used()
+        );
+        // Retained generations on disk stay O(1) bounded (first_generation + previous + latest <= 3).
+        let (retained_gens, _) = active.retained_shm_stats();
+        assert!(
+            retained_gens <= 3,
+            "expected <= 3 retained gens, got {retained_gens}"
+        );
+    }
+
+    // Part B: Re-register across epochs cleans old-epoch latest generation, control.shm, and dir.
+    {
+        let td = TestDir::new("p108-cross-epoch-clean");
+        let producer = start_producer(
+            &td,
+            90,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack1, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep1 = producer.active_epoch().expect("ep1");
+        let ep1_dir = ep1.coverage_dir.clone();
+        let ep1_ctrl = ep1_dir.join("control.shm");
+        let ep1_gen1 = ep1.generation_path(1);
+        assert!(ep1_ctrl.exists());
+        assert!(ep1_gen1.exists());
+
+        producer
+            .invalidate(Invalidation::CoverageChanged)
+            .expect("invalidate ep1");
+        let ack2 = register_epoch(&producer, standard_manifest(), 1, Limits::hard_limits());
+        assert_eq!(ack2.coverage.coverage_epoch, 2);
+
+        // Old epoch 1's latest generation file, control.shm, and coverage directory MUST be cleaned!
+        assert!(
+            !ep1_gen1.exists(),
+            "old epoch latest generation file must be removed on re-registration"
+        );
+        assert!(
+            !ep1_ctrl.exists(),
+            "old epoch control.shm must be removed on re-registration"
+        );
+        assert!(
+            !ep1_dir.exists(),
+            "empty old epoch coverage directory must be removed"
+        );
+    }
+
+    // Part C: Unlink failure MUST NOT refund retained_shm_bytes or evict the retained descriptor.
+    {
+        let td = TestDir::new("p108-unlink-fail");
+        let mut lim = Limits::hard_limits();
+        lim.retained_publications = 2;
+        let producer = start_producer(
+            &td,
+            91,
+            lim,
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, lim);
+        complete_bank_events(
+            &producer,
+            101,
+            101,
+            100,
+            [101u8; 32],
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            now_ns() + 30_000,
+        );
+        let active = producer.active_epoch().expect("active");
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").latest_generation,
+            2
+        );
+        let (count_before, bytes_before) = active.retained_shm_stats();
+        assert_eq!(count_before, 2);
+        assert!(bytes_before > 0);
+
+        // Inject unlink failure: attempting to publish gen 3 needs to reclaim gen 1, but unlink
+        // fails -> must NOT refund bytes or drop descriptor -> ResourceLimit!
+        active.set_fail_unlink_for_test(true);
+        complete_bank_events(
+            &producer,
+            102,
+            102,
+            101,
+            [102u8; 32],
+            [101u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            now_ns() + 40_000,
+        );
+        let snap = producer.control_snapshot().expect("ctrl after unlink fail");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::ResourceLimit.code());
+        assert_eq!(snap.latest_generation, 2);
+        let (count_after, bytes_after) = active.retained_shm_stats();
+        assert_eq!(
+            count_after, count_before,
+            "failed unlink must not drop retained generation descriptor"
+        );
+        assert_eq!(
+            bytes_after, bytes_before,
+            "failed unlink must not refund retained_shm_bytes"
+        );
+        active.set_fail_unlink_for_test(false);
+    }
+}
+
+#[test]
+fn p1_15_finish_baseline_ack_and_first_generation_normalization_verifiable() {
+    let td = TestDir::new("p115-first-gen");
+    let producer = start_producer(
+        &td,
+        92,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        true,
+    );
+    producer.observe_callback(97);
+    let manifest = standard_manifest();
+    let mut owner =
+        IpcControlClient::connect(&td.sock_path, Duration::from_secs(5)).expect("owner conn");
+    let (src, _lims) = owner.hello().expect("hello");
+    let ack = owner
+        .register_manifest(
+            producer.registry().source_digest(),
+            0,
+            Limits::hard_limits(),
+            &manifest,
+        )
+        .expect("reg");
+
+    // Complete rooted 98 -> 99 -> 100 AND also complete processed successors 101 -> 102 BEFORE
+    // calling FinishBaseline!
+    let t0 = now_ns();
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
+    complete_bank_events(
+        &producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            42,
+            true,
+            9,
+            &[0x00, 0x01, 0xfe],
+            11,
+            None,
+        )],
+        0,
+        0,
+        true,
+        t0 + 10_000,
+    );
+    complete_bank_events(
+        &producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 20_000,
+    );
+    complete_bank_events(
+        &producer,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        t0 + 30_000,
+    );
+    complete_bank_events(
+        &producer,
+        102,
+        102,
+        101,
+        [102u8; 32],
+        [101u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        t0 + 40_000,
+    );
+
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        98,
+        98,
+        98,
+        0,
+        &manifest[0..1],
+        &[Some(([0x02; 32], 41, true, 9, vec![0x00, 0x01, 0xfd]))],
+    );
+    let b1 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        1,
+        99,
+        99,
+        98,
+        1,
+        &manifest[1..2],
+        &[None],
+    );
+    let b2 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        2,
+        99,
+        99,
+        98,
+        2,
+        &manifest[2..3],
+        &[Some((SYSVAR_OWNER, 1, false, 0, clock_data(99)))],
+    );
+    let owned_batches = vec![
+        OwnedBaselineBatch {
+            record: b0.record,
+            raw_request: b0.raw_request.clone(),
+            raw_response: b0.raw_response.clone(),
+        },
+        OwnedBaselineBatch {
+            record: b1.record,
+            raw_request: b1.raw_request.clone(),
+            raw_response: b1.raw_response.clone(),
+        },
+        OwnedBaselineBatch {
+            record: b2.record,
+            raw_request: b2.raw_request.clone(),
+            raw_response: b2.raw_response.clone(),
+        },
+    ];
+    let baseline_digest = compute_baselines_digest(&owned_batches).expect("baseline digest");
+    owner
+        .submit_baseline_batch(ack.coverage.coverage_epoch, &b0)
+        .expect("sub b0");
+    owner
+        .submit_baseline_batch(ack.coverage.coverage_epoch, &b1)
+        .expect("sub b1");
+    owner
+        .submit_baseline_batch(ack.coverage.coverage_epoch, &b2)
+        .expect("sub b2");
+
+    let ready = owner
+        .finish_baseline(
+            ack.coverage.coverage_epoch,
+            ack.coverage.ack_digest,
+            3,
+            baseline_digest,
+        )
+        .expect("finish baseline");
+    assert_eq!(ready.first_generation, 1);
+
+    // Advance successors (101, 102, plus 103) so latest_generation moves well past first_generation.
+    complete_bank_events(
+        &producer,
+        103,
+        103,
+        102,
+        [103u8; 32],
+        [102u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        t0 + 50_000,
+    );
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        4
+    );
+
+    // Even after successors advanced to gen 4, `first_generation` (gen 1) MUST remain pinned/retrievable
+    // and carry the complete BootstrapRoot + PathProof for independent normalization verification!
+    let pin1 = owner
+        .pin(
+            ack.coverage.coverage_epoch,
+            producer.registry().source_digest(),
+            ready.first_generation,
+            ready.publication_id,
+        )
+        .expect("first_generation must stay retrievable even after successors advance");
+    assert_eq!(pin1.generation, 1);
+    assert_eq!(pin1.publication_id, ready.publication_id);
+    let page1 = read_generation_page(&producer, ack.coverage.coverage_epoch, 1);
+    assert_eq!(
+        page1.completion().kind,
+        solana_shm_accounts::publication::CompletionKind::BootstrapRoot
+    );
+    assert_eq!(page1.identity().publication_id, ready.publication_id);
+    let path = page1
+        .path_proof()
+        .expect("first_generation must carry PathProof");
+    assert_eq!(path.nodes.len(), 2, "expected PathProof nodes 99 and 100");
+    assert_eq!(path.nodes[0].bank.slot, 99);
+    assert_eq!(path.nodes[1].bank.slot, 100);
+    assert_eq!(src.source_uuid, page1.source().source_uuid);
+    owner
+        .release_pin(ack.coverage.coverage_epoch, pin1.pin_id)
+        .expect("release pin 1");
+}

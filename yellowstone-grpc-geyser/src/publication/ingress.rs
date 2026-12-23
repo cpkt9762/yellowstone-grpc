@@ -567,6 +567,8 @@ pub struct EpochIntake {
     /// Count of admitted revocation obligations (`DeadSlot` / `ClearedBank`) not yet consumed by
     /// the publisher worker (P1-05).
     in_flight_revocations: AtomicU64,
+    /// Proven GC floor slot below which gates are reclaimed and any new callback is LateData (P1-08).
+    gc_floor_slot: AtomicU64,
 }
 
 /// Pair of bounded receivers created alongside [`EpochIntake`].
@@ -588,7 +590,27 @@ impl EpochIntake {
             intake_tx,
             control_tx,
             in_flight_revocations: AtomicU64::new(0),
+            gc_floor_slot: AtomicU64::new(0),
         })
+    }
+
+    /// Advances the proven GC floor slot and reclaims all drained gates strictly below `floor`
+    /// so normally advancing chains never exhaust `pending_banks` or `metadata_index_bytes` (P1-08).
+    pub fn advance_gc_floor_and_reclaim(&self, floor_slot: u64) {
+        self.gc_floor_slot.fetch_max(floor_slot, Ordering::AcqRel);
+        if let Ok(mut map) = self.gates.lock() {
+            map.retain(|&(slot, _), gate| slot >= floor_slot || gate.active_guards() > 0);
+        }
+    }
+
+    #[must_use]
+    pub fn gc_floor_slot(&self) -> u64 {
+        self.gc_floor_slot.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn gate_count(&self) -> usize {
+        self.gates.lock().map_or(0, |m| m.len())
     }
 
     /// Returns the number of admitted revocation events (`DeadSlot` / `ClearedBank`) not yet
@@ -713,6 +735,13 @@ impl EpochIntake {
             }
             if input.slot <= intake.epoch.activation_slot_exclusive {
                 return Ok(None);
+            }
+            if input.slot < intake.gc_floor_slot() {
+                let rev = intake.epoch.invalidate(Invalidation::LateData);
+                return Err(PublicationError::Revoked {
+                    reason: Invalidation::LateData,
+                    revocation_epoch: rev,
+                });
             }
             let key_idx = intake.epoch.lookup_key(&input.key);
             let is_special = is_special_readiness_key(&input.key);
@@ -878,6 +907,13 @@ impl EpochIntake {
             if meta.slot <= intake.epoch.activation_slot_exclusive {
                 return Ok(None);
             }
+            if meta.slot < intake.gc_floor_slot() {
+                let rev = intake.epoch.invalidate(Invalidation::LateData);
+                return Err(PublicationError::Revoked {
+                    reason: Invalidation::LateData,
+                    revocation_epoch: rev,
+                });
+            }
             let gate = intake.get_or_create_gate(meta.slot, meta.bank_id, meta.callback_mono_ns)?;
             let newly_closed = gate.close(fence_seq, meta.callback_mono_ns);
             if !newly_closed {
@@ -902,8 +938,34 @@ impl EpochIntake {
         })
     }
 
-    /// Linearizes any non-account callback with registration so no `slot > S` callback can ever
-    /// observe an empty or stale intake (P1-02).
+    /// Linearizes consensus status callbacks (`Confirmed` / `Rooted`) without rejecting
+    /// below `gc_floor_slot` at intake (consistency is checked in `BankManager`).
+    pub(crate) fn sequence_covered_status_intake(
+        registry: &PublicationRegistry,
+        slot: u64,
+    ) -> Result<Option<(Arc<EpochIntake>, u64)>, PublicationError> {
+        registry.with_linearized_intake(slot, |seq, opt_intake| {
+            let Some(intake) = opt_intake else {
+                return Ok(None);
+            };
+            if intake.epoch.is_revoked() {
+                return Err(PublicationError::Revoked {
+                    reason: intake
+                        .epoch
+                        .fatal_reason()
+                        .unwrap_or(Invalidation::SourceChanged),
+                    revocation_epoch: intake.epoch.control_snapshot().revocation_epoch,
+                });
+            }
+            if slot <= intake.epoch.activation_slot_exclusive {
+                return Ok(None);
+            }
+            Ok(Some((Arc::clone(intake), seq)))
+        })
+    }
+
+    /// Linearizes any non-account data callback with registration so no `slot > S` callback can
+    /// ever observe an empty or stale intake (P1-02). Data below `gc_floor_slot` is `LateData`.
     pub(crate) fn sequence_covered_intake(
         registry: &PublicationRegistry,
         slot: u64,
@@ -923,6 +985,13 @@ impl EpochIntake {
             }
             if slot <= intake.epoch.activation_slot_exclusive {
                 return Ok(None);
+            }
+            if slot < intake.gc_floor_slot() {
+                let rev = intake.epoch.invalidate(Invalidation::LateData);
+                return Err(PublicationError::Revoked {
+                    reason: Invalidation::LateData,
+                    revocation_epoch: rev,
+                });
             }
             Ok(Some((Arc::clone(intake), seq)))
         })
@@ -1056,7 +1125,7 @@ impl EpochIntake {
         parent_slot: Option<u64>,
         callback_mono_ns: u64,
     ) -> Result<(), PublicationError> {
-        let Some((intake, seq)) = Self::sequence_covered_intake(registry, slot)? else {
+        let Some((intake, seq)) = Self::sequence_covered_status_intake(registry, slot)? else {
             return Ok(());
         };
         let (job_ticket, byte_ticket) = intake.reserve_intake_item(FIXED_ENTRY_OVERHEAD_BYTES)?;
@@ -1078,7 +1147,7 @@ impl EpochIntake {
         parent_slot: Option<u64>,
         callback_mono_ns: u64,
     ) -> Result<(), PublicationError> {
-        let Some((intake, seq)) = Self::sequence_covered_intake(registry, slot)? else {
+        let Some((intake, seq)) = Self::sequence_covered_status_intake(registry, slot)? else {
             return Ok(());
         };
         let (job_ticket, byte_ticket) = intake.reserve_intake_item(FIXED_ENTRY_OVERHEAD_BYTES)?;

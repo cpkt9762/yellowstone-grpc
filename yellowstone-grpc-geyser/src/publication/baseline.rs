@@ -2,6 +2,7 @@
 //! `BootstrapRoot` (§2.1.4, §2.1.8, §2.2.2, §2.3.1).
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use solana_shm_accounts::publication::codec::{
@@ -13,13 +14,15 @@ use solana_shm_accounts::publication::identity::{
     EMPTY_DATA_SHA256,
 };
 use solana_shm_accounts::publication::layout::{
-    AccountSourceKind, AccountState, CompletionKind, PresencePolicy, ACCOUNT_FLAG_BASELINE_PAIR,
-    BANK_FLAG_PARENT_ID_PRESENT, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
+    align4096, AccountSourceKind, AccountState, CompletionKind, PresencePolicy,
+    ACCOUNT_FLAG_BASELINE_PAIR, BANK_FLAG_PARENT_ID_PRESENT, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
 };
-use solana_shm_accounts::publication::{Invalidation, IpcErrorCode};
+use solana_shm_accounts::publication::{Invalidation, IpcErrorCode, PublicationError};
 
 use crate::publication::bank::{BankKey, BankManager};
-use crate::publication::budget::{BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES};
+use crate::publication::budget::{
+    account_payload_charge, vec_capacity_charge, BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES,
+};
 use crate::publication::protocol::{invalidation_for_pub_err, map_pub_err_to_ipc, BaselineBatch};
 use crate::publication::registry::ActiveEpoch;
 
@@ -32,7 +35,8 @@ struct StoredBaselineBatch {
     resolved_bank_id: u64,
     first_key_index: usize,
     decoded_accounts: Vec<OwnedAccountRecord>,
-    // Ticket drops LAST, after payload vectors.
+    // Tickets drop LAST, after payload vectors are freed (P1-07).
+    _decoded_ticket: BudgetTicket,
     _raw_ticket: BudgetTicket,
 }
 
@@ -49,8 +53,8 @@ pub struct NormalizedBootstrap {
     pub anchor_key: BankKey,
     pub full_chain: Vec<BankKey>,
     pub verified: VerifiedPublication,
-    pub accounts: Vec<OwnedAccountRecord>,
-    pub baselines: Vec<OwnedBaselineBatch>,
+    pub accounts: Vec<Arc<OwnedAccountRecord>>,
+    pub accounts_ticket: BudgetTicket,
 }
 
 impl BaselineStore {
@@ -60,6 +64,39 @@ impl BaselineStore {
             batches: Vec::new(),
             next_key_index: 0,
         }
+    }
+
+    /// Releases long-lived decoded baseline accounts once `BootstrapRoot` has been published,
+    /// refunding their retained delta budget while keeping raw batches under `_raw_ticket` (P1-07).
+    pub fn release_decoded_accounts(&mut self) {
+        for batch in &mut self.batches {
+            batch.decoded_accounts.clear();
+            batch.decoded_accounts.shrink_to_fit();
+            let amt = batch._decoded_ticket.amount();
+            batch._decoded_ticket.shrink(amt);
+        }
+    }
+
+    /// Returns total byte cost of cloning all stored raw baseline batches for Descendant encoding.
+    pub fn raw_batches_charge(&self) -> Result<u64, PublicationError> {
+        self.batches.iter().try_fold(0u64, |sum, b| {
+            let item = (b.batch.raw_request.len() as u64)
+                .checked_add(b.batch.raw_response.len() as u64)
+                .and_then(|v| v.checked_add(128 + FIXED_ENTRY_OVERHEAD_BYTES))
+                .ok_or(PublicationError::ArithmeticOverflow {
+                    context: "raw_batches_charge",
+                })?;
+            sum.checked_add(item)
+                .ok_or(PublicationError::ArithmeticOverflow {
+                    context: "raw_batches_charge",
+                })
+        })
+    }
+
+    /// Clones stored raw baseline batches (caller MUST charge scratch first; P1-07).
+    #[must_use]
+    pub fn clone_owned_batches(&self) -> Vec<OwnedBaselineBatch> {
+        self.batches.iter().map(|b| b.batch.clone()).collect()
     }
 
     /// Returns `(batch_count, baselines_digest)` for all currently submitted batches.
@@ -206,11 +243,19 @@ impl BaselineStore {
             ));
         }
 
-        // Charge decode scratch BEFORE parsing JSON payloads (§2.1.6 / sol-review #1).
+        // Charge decode scratch BEFORE parsing JSON payloads (covers JSON Value tree + base64
+        // decode buffers simultaneously live with raw bytes; P1-07 / §2.1.6 / sol-review #1).
         let scratch_need = (batch.raw_request.len() as u64)
-            .saturating_add(batch.raw_response.len() as u64)
-            .saturating_mul(2)
-            .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES * 8);
+            .checked_add(batch.raw_response.len() as u64)
+            .and_then(|v| v.checked_mul(3))
+            .and_then(|v| v.checked_add(FIXED_ENTRY_OVERHEAD_BYTES * 8))
+            .ok_or_else(|| {
+                epoch.invalidate(Invalidation::ResourceLimit);
+                (
+                    IpcErrorCode::ResourceLimit,
+                    "baseline decode scratch overflow".to_owned(),
+                )
+            })?;
         let _scratch_ticket = epoch
             .budgets
             .publisher_scratch_bytes
@@ -243,6 +288,42 @@ impl BaselineStore {
             (code, msg)
         })?;
 
+        // Reserve a dedicated long-lived retention ticket for decoded_accounts distinct from
+        // `_raw_ticket`, since raw and decoded accounts have separate lifetimes (P1-07).
+        let decoded_charge = decoded_accounts
+            .iter()
+            .try_fold(FIXED_ENTRY_OVERHEAD_BYTES, |sum, acc| {
+                vec_capacity_charge(
+                    acc.data.capacity(),
+                    (std::mem::size_of::<OwnedAccountRecord>() as u64)
+                        .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES),
+                )
+                .and_then(|c| {
+                    sum.checked_add(c)
+                        .ok_or(PublicationError::ArithmeticOverflow {
+                            context: "baseline_decoded_charge",
+                        })
+                })
+            })
+            .map_err(|_| {
+                epoch.invalidate(Invalidation::ResourceLimit);
+                (
+                    IpcErrorCode::ResourceLimit,
+                    "baseline decoded retention overflow".to_owned(),
+                )
+            })?;
+        let decoded_ticket = epoch
+            .budgets
+            .retained_delta_bytes
+            .reserve(decoded_charge)
+            .map_err(|_| {
+                epoch.invalidate(Invalidation::ResourceLimit);
+                (
+                    IpcErrorCode::ResourceLimit,
+                    "retained_delta_bytes exhausted by decoded baseline accounts".to_owned(),
+                )
+            })?;
+
         bank_mgr.mark_baseline_anchor((rec.context_slot, rec.resolved_bank_id));
 
         self.batches.push(StoredBaselineBatch {
@@ -255,6 +336,7 @@ impl BaselineStore {
             resolved_bank_id: rec.resolved_bank_id,
             first_key_index: rec.first_key_index as usize,
             decoded_accounts,
+            _decoded_ticket: decoded_ticket,
             _raw_ticket: raw_ticket,
         });
         self.next_key_index = end_key_index;
@@ -360,7 +442,122 @@ impl BaselineStore {
             ));
         };
 
+        // Pre-charge ALL simultaneously live copies for BootstrapRoot construction, encoding,
+        // and re-decode inside VerifiedPublication::verify (P1-07):
+        //   - normalized accounts (kept for PublishedHeadState via accounts_ticket + input copy + decoded ValidatedPage copy)
+        //   - owned baseline batches (input copy + decoded ValidatedPage copy)
+        //   - PathProof nodes (input copy + decoded ValidatedPage copy)
+        //   - encoded 4096-aligned generation file bytes
+        let baselines_bytes = self.raw_batches_charge().map_err(|_| {
+            epoch.invalidate(Invalidation::ResourceLimit);
+            (
+                IpcErrorCode::ResourceLimit,
+                "baseline bytes charge overflow".to_owned(),
+            )
+        })?;
+        let mut path_proof_bytes = FIXED_ENTRY_OVERHEAD_BYTES;
+        for &node_key in &path_chain {
+            let Some(delta) = bank_mgr.completed(node_key) else {
+                epoch.invalidate(Invalidation::ForkUnproven);
+                return Err((
+                    IpcErrorCode::ForkUnproven,
+                    "missing path node during PathProof sizing".to_owned(),
+                ));
+            };
+            let kc_bytes = (delta.key_counts.len() as u64).saturating_mul(64);
+            let da_bytes = delta
+                .delta_accounts
+                .iter()
+                .try_fold(0u64, |sum, a| {
+                    account_payload_charge(a.data.len()).and_then(|c| {
+                        sum.checked_add(c)
+                            .ok_or(PublicationError::ArithmeticOverflow {
+                                context: "path_proof_delta_bytes",
+                            })
+                    })
+                })
+                .map_err(|_| {
+                    epoch.invalidate(Invalidation::ResourceLimit);
+                    (
+                        IpcErrorCode::ResourceLimit,
+                        "path proof size overflow".to_owned(),
+                    )
+                })?;
+            path_proof_bytes = path_proof_bytes
+                .checked_add(768 + kc_bytes)
+                .and_then(|v| v.checked_add(da_bytes))
+                .ok_or_else(|| {
+                    epoch.invalidate(Invalidation::ResourceLimit);
+                    (
+                        IpcErrorCode::ResourceLimit,
+                        "path proof size overflow".to_owned(),
+                    )
+                })?;
+        }
+
+        // First compute exact normalized accounts bytes before cloning for inputs.
         let n = epoch.manifest.len();
+        let mut est_accounts_bytes = FIXED_ENTRY_OVERHEAD_BYTES;
+        for batch in &self.batches {
+            for acc in &batch.decoded_accounts {
+                est_accounts_bytes = est_accounts_bytes
+                    .saturating_add(account_payload_charge(acc.data.len()).unwrap_or(u64::MAX));
+            }
+        }
+        // Account for any larger delta replacement along path_chain.
+        est_accounts_bytes = est_accounts_bytes.saturating_add(path_proof_bytes);
+        let fixed_tables = 2048u64
+            .saturating_add((n as u64).saturating_mul(64 + 256 + 64))
+            .saturating_add((self.batches.len() as u64).saturating_mul(128));
+        let raw_file_est = fixed_tables
+            .checked_add(est_accounts_bytes)
+            .and_then(|v| v.checked_add(baselines_bytes))
+            .and_then(|v| v.checked_add(path_proof_bytes))
+            .ok_or_else(|| {
+                epoch.invalidate(Invalidation::ResourceLimit);
+                (
+                    IpcErrorCode::ResourceLimit,
+                    "bootstrap file size estimate overflow".to_owned(),
+                )
+            })?;
+        let encoded_file_est = align4096(raw_file_est).map_err(|_| {
+            epoch.invalidate(Invalidation::ResourceLimit);
+            (
+                IpcErrorCode::ResourceLimit,
+                "bootstrap aligned file size overflow".to_owned(),
+            )
+        })?;
+        // Simultaneously live during VerifiedPublication::verify:
+        //   inputs (accounts + baselines + path_proof)
+        //   + encoded bytes (encoded_file_est)
+        //   + ValidatedPage re-decode (accounts + baselines + path_proof)
+        //   + working copy while building normalized_accounts
+        let live_copies_bytes = est_accounts_bytes
+            .checked_add(baselines_bytes)
+            .and_then(|v| v.checked_add(path_proof_bytes))
+            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_add(encoded_file_est))
+            .and_then(|v| v.checked_add(fixed_tables))
+            .ok_or_else(|| {
+                epoch.invalidate(Invalidation::ResourceLimit);
+                (
+                    IpcErrorCode::ResourceLimit,
+                    "bootstrap scratch calculation overflow".to_owned(),
+                )
+            })?;
+        let _bootstrap_scratch = epoch
+            .budgets
+            .publisher_scratch_bytes
+            .reserve(live_copies_bytes)
+            .map_err(|_| {
+                epoch.invalidate(Invalidation::ResourceLimit);
+                (
+                    IpcErrorCode::ResourceLimit,
+                    "publisher_scratch_bytes exhausted for BootstrapRoot assembly and encoding"
+                        .to_owned(),
+                )
+            })?;
+
         let mut accounts: Vec<Option<(u64, OwnedAccountRecord)>> = vec![None; n];
         for batch in &self.batches {
             for (offset, acc) in batch.decoded_accounts.iter().enumerate() {
@@ -500,6 +697,43 @@ impl BaselineStore {
             map_pub_err_to_ipc(err)
         })?;
 
+        // Reserve persistent retained budget for PublishedHeadState's shared Arc accounts (P1-07).
+        let shared_accounts: Vec<Arc<OwnedAccountRecord>> =
+            normalized_accounts.iter().cloned().map(Arc::new).collect();
+        let retained_head_bytes = shared_accounts
+            .iter()
+            .try_fold(FIXED_ENTRY_OVERHEAD_BYTES, |sum, a| {
+                vec_capacity_charge(
+                    a.data.capacity(),
+                    (std::mem::size_of::<OwnedAccountRecord>() as u64)
+                        .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES),
+                )
+                .and_then(|c| {
+                    sum.checked_add(c)
+                        .ok_or(PublicationError::ArithmeticOverflow {
+                            context: "published_head_accounts_bytes",
+                        })
+                })
+            })
+            .map_err(|_| {
+                epoch.invalidate(Invalidation::ResourceLimit);
+                (
+                    IpcErrorCode::ResourceLimit,
+                    "published head account retention overflow".to_owned(),
+                )
+            })?;
+        let accounts_ticket = epoch
+            .budgets
+            .retained_delta_bytes
+            .reserve(retained_head_bytes)
+            .map_err(|_| {
+                epoch.invalidate(Invalidation::ResourceLimit);
+                (
+                    IpcErrorCode::ResourceLimit,
+                    "retained_delta_bytes exhausted by published head accounts".to_owned(),
+                )
+            })?;
+
         let inputs = PublicationInputs {
             generation: 1,
             source,
@@ -515,9 +749,9 @@ impl BaselineStore {
             bank: f_bank,
             completion,
             manifest: epoch.manifest.clone(),
-            accounts: normalized_accounts.clone(),
+            accounts: normalized_accounts,
             key_counts: f_delta.key_counts.clone(),
-            baselines: owned_batches.clone(),
+            baselines: owned_batches,
             path_proof: Some(PathProof { nodes: path_nodes }),
             published_mono_ns: now_mono_ns,
             publish_ingress_high_seq,
@@ -533,8 +767,8 @@ impl BaselineStore {
             anchor_key: f_key,
             full_chain,
             verified,
-            accounts: normalized_accounts,
-            baselines: owned_batches,
+            accounts: shared_accounts,
+            accounts_ticket,
         })
     }
 }

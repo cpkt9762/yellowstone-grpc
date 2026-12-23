@@ -596,11 +596,29 @@ fn dispatch_request(
                 );
                 return false;
             };
-            let batch = match decode_submit_baseline_payload(&payload) {
+            let Some(active) = registry.active_epoch() else {
+                let _ = send_error(
+                    stream,
+                    hdr.request_id,
+                    hdr.coverage_epoch,
+                    IpcErrorCode::CoverageChanged,
+                    "no active epoch for SubmitBaselineBatch",
+                    max_frame_bytes,
+                );
+                return false;
+            };
+            // Charge peak copy buffer while `payload` and extracted `raw_request`/`raw_response`
+            // are simultaneously live, then drop `payload` before refunding scratch (P1-07).
+            let batch = match decode_submit_baseline_payload_charged(payload, &active) {
                 Ok(b) => b,
                 Err((code, msg)) => {
+                    let inv = if code == IpcErrorCode::ResourceLimit {
+                        Invalidation::ResourceLimit
+                    } else {
+                        Invalidation::SourceGap
+                    };
                     if matches!(*role, SessionRole::Owner(_)) {
-                        backend.on_owner_closed(session_id, Invalidation::SourceGap);
+                        backend.on_owner_closed(session_id, inv);
                     }
                     let _ = send_error(
                         stream,
@@ -1164,7 +1182,10 @@ fn encode_register_ack_payload(ack: &RegistrationAck) -> Vec<u8> {
     out
 }
 
-fn decode_submit_baseline_payload(payload: &[u8]) -> Result<BaselineBatch, (IpcErrorCode, String)> {
+fn decode_submit_baseline_payload_charged(
+    payload: Vec<u8>,
+    active: &crate::publication::registry::ActiveEpoch,
+) -> Result<BaselineBatch, (IpcErrorCode, String)> {
     const FIXED_PREFIX: usize = 32 + BASELINE_STRIDE;
     if payload.len() < FIXED_PREFIX + 16 {
         return Err((
@@ -1182,16 +1203,43 @@ fn decode_submit_baseline_payload(payload: &[u8]) -> Result<BaselineBatch, (IpcE
             "SubmitBaselineBatch Baseline128 offsets must be zero".to_owned(),
         ));
     }
-    let mut cursor = FIXED_PREFIX;
-    let (raw_request, next) = read_framed_bytes(payload, cursor)?;
-    cursor = next;
-    let (raw_response, next) = read_framed_bytes(payload, cursor)?;
+    let (req_range, cursor) = parse_framed_range(&payload, FIXED_PREFIX)?;
+    let (resp_range, next) = parse_framed_range(&payload, cursor)?;
     if next != payload.len() {
         return Err((
             IpcErrorCode::InvalidRequest,
             "SubmitBaselineBatch trailing bytes rejected".to_owned(),
         ));
     }
+
+    // Reserve scratch for the extracted copy while the outer `payload` buffer is still live (P1-07).
+    let copy_bytes = ((req_range.end - req_range.start) as u64)
+        .checked_add((resp_range.end - resp_range.start) as u64)
+        .and_then(|v| v.checked_add(FIXED_ENTRY_OVERHEAD_BYTES * 2))
+        .ok_or_else(|| {
+            (
+                IpcErrorCode::ResourceLimit,
+                "baseline copy scratch overflow".to_owned(),
+            )
+        })?;
+    let copy_scratch = active
+        .budgets
+        .publisher_scratch_bytes
+        .reserve(copy_bytes)
+        .map_err(|_| {
+            active.invalidate(Invalidation::ResourceLimit);
+            (
+                IpcErrorCode::ResourceLimit,
+                "publisher_scratch_bytes exhausted while extracting SubmitBaselineBatch".to_owned(),
+            )
+        })?;
+
+    let raw_request = payload[req_range].to_vec();
+    let raw_response = payload[resp_range].to_vec();
+    // Free outer `payload` BEFORE dropping `copy_scratch` so peak memory is never undercounted.
+    drop(payload);
+    drop(copy_scratch);
+
     Ok(BaselineBatch {
         ack_digest,
         record,
@@ -1200,10 +1248,10 @@ fn decode_submit_baseline_payload(payload: &[u8]) -> Result<BaselineBatch, (IpcE
     })
 }
 
-fn read_framed_bytes(
+fn parse_framed_range(
     buf: &[u8],
     offset: usize,
-) -> Result<(Vec<u8>, usize), (IpcErrorCode, String)> {
+) -> Result<(std::ops::Range<usize>, usize), (IpcErrorCode, String)> {
     let end_len = offset.checked_add(8).ok_or_else(|| {
         (
             IpcErrorCode::InvalidRequest,
@@ -1244,7 +1292,7 @@ fn read_framed_bytes(
             "framed bytes exceed payload".to_owned(),
         ));
     }
-    Ok((buf[end_len..end_data].to_vec(), end_data))
+    Ok((end_len..end_data, end_data))
 }
 
 /// Decoded `FinishBaseline` request payload.

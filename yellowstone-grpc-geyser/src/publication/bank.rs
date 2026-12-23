@@ -20,7 +20,7 @@ use solana_shm_accounts::publication::layout::{
 use solana_shm_accounts::publication::{Invalidation, PublicationError};
 
 use crate::publication::budget::{
-    account_payload_charge, BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES,
+    account_payload_charge, vec_capacity_charge, BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES,
 };
 use crate::publication::ingress::{
     BankMeta, ControlEvent, EpochIntake, IntakeEvent, OwnedAccount, ReconstructionReceipt,
@@ -39,7 +39,7 @@ pub type BankKey = (u64, u64);
 struct RetainedAccountEvent {
     ingress_seq: u64,
     callback_mono_ns: u64,
-    owned: OwnedAccountRecord,
+    owned: Arc<OwnedAccountRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,12 +116,12 @@ struct BankAccumulator {
     footer: Option<([u8; 32], u64, u64)>,          // (footer_digest, seq, mono_ns)
     receipt: Option<ReconstructionReceipt>,
 
-    // Account callbacks retained in ingress_seq order.
+    // Account callbacks retained in ingress_seq order (sharing Arc payload, zero extra copies; P1-07).
     account_events: BTreeMap<u64, RetainedAccountEvent>,
-    // Deduplication / conflict map keyed by (key, write_version).
-    identities: HashMap<([u8; 32], u64), OwnedAccountRecord>,
-    // Highest write_version selected per manifest key index.
-    selected_by_key: BTreeMap<usize, (u64, OwnedAccountRecord)>,
+    // Deduplication / conflict map keyed by (key, write_version); sole data allocation per unique version.
+    identities: HashMap<([u8; 32], u64), Arc<OwnedAccountRecord>>,
+    // Highest write_version selected per manifest key index (shares Arc with `identities`).
+    selected_by_key: BTreeMap<usize, (u64, Arc<OwnedAccountRecord>)>,
     per_key_retained: Vec<u64>,
     per_key_last_seq: Vec<u64>,
     signed_callbacks: u64,
@@ -510,6 +510,9 @@ impl BankManager {
             }
             IntakeEvent::ReconstructionGc { cutoff_slot, .. } => {
                 self.gc_floor_slot = self.gc_floor_slot.max(cutoff_slot);
+                if self.published_head.is_some() {
+                    self.reclaim_behind_floor(cutoff_slot);
+                }
                 Ok(Vec::new())
             }
         }
@@ -700,89 +703,100 @@ impl BankManager {
             return Ok(Vec::new());
         };
 
-        let owned_rec = build_committed_account_record(&account)?;
-        let charge = account_payload_charge(owned_rec.data.len()).and_then(|c| {
-            c.checked_mul(2)
-                .ok_or(PublicationError::ArithmeticOverflow {
-                    context: "account_retention_charge",
-                })
-        })?;
+        let owned_rec = build_committed_account_record(account)?;
+        let account_key = owned_rec.owned.record.key;
+        let account_wv = owned_rec.owned.record.write_version;
+        let account_seq = owned_rec.owned.record.covered_observed_seq;
+        let account_mono = owned_rec.callback_mono_ns;
+        let has_sig = owned_rec.has_signature;
+        let new_identity_charge = vec_capacity_charge(
+            owned_rec.owned.data.capacity(),
+            (std::mem::size_of::<OwnedAccountRecord>() as u64)
+                .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES.saturating_mul(3)),
+        )?;
 
         let per_bank_cap = self.epoch.budgets.per_bank_delta_cap;
         let max_bank_callbacks = self.epoch.limits.bank_account_callbacks;
         let result = {
-            let acc = self.get_or_create_pending(bank_key, account.callback_mono_ns)?;
-            if acc.charge_delta(charge, per_bank_cap).is_err() {
-                Err(Invalidation::ResourceLimit)
-            } else if acc.account_events.contains_key(&account.ingress_seq) {
+            let acc = self.get_or_create_pending(bank_key, account_mono)?;
+            if acc.account_events.contains_key(&account_seq) {
                 Err(Invalidation::SourceConflict)
             } else {
-                let id_key = (account.key, account.write_version);
+                let id_key = (account_key, account_wv);
                 let mut is_duplicate = false;
-                let mut conflict = false;
-                if let Some(prev) = acc.identities.get(&id_key) {
-                    if !accounts_identically_equal(prev, &owned_rec) {
-                        conflict = true;
-                    } else {
-                        is_duplicate = true;
+                let shared_rec = if let Some(prev) = acc.identities.get(&id_key).map(Arc::clone) {
+                    if !accounts_identically_equal(&prev, &owned_rec.owned) {
+                        return Err(self.fail_epoch(Invalidation::SourceConflict));
                     }
+                    is_duplicate = true;
+                    // Duplicate callback shares the existing Arc payload; charge only the event node.
+                    if acc
+                        .charge_delta(FIXED_ENTRY_OVERHEAD_BYTES, per_bank_cap)
+                        .is_err()
+                    {
+                        return Err(self.fail_epoch(Invalidation::ResourceLimit));
+                    }
+                    prev
                 } else {
-                    acc.identities.insert(id_key, owned_rec.clone());
+                    // New unique (key, write_version): charge full allocated capacity + all 3 index
+                    // entries once, then share one Arc across identities, selected_by_key, and
+                    // account_events (P1-07).
+                    if acc.charge_delta(new_identity_charge, per_bank_cap).is_err() {
+                        return Err(self.fail_epoch(Invalidation::ResourceLimit));
+                    }
+                    let shared = Arc::new(owned_rec.owned);
+                    acc.identities.insert(id_key, Arc::clone(&shared));
+                    shared
+                };
+
+                if is_duplicate {
+                    acc.duplicate_account_callbacks =
+                        acc.duplicate_account_callbacks.saturating_add(1);
+                }
+                if has_sig {
+                    acc.signed_callbacks = acc.signed_callbacks.saturating_add(1);
+                } else {
+                    acc.null_callbacks = acc.null_callbacks.saturating_add(1);
+                }
+                acc.per_key_retained[key_idx] = acc.per_key_retained[key_idx].saturating_add(1);
+                acc.per_key_last_seq[key_idx] = acc.per_key_last_seq[key_idx].max(account_seq);
+                if acc.first_account_seq == 0 || account_seq < acc.first_account_seq {
+                    acc.first_account_seq = account_seq;
+                    acc.first_account_mono_ns = account_mono;
+                }
+                if account_seq >= acc.last_account_seq {
+                    acc.last_account_seq = account_seq;
+                    acc.last_account_mono_ns = account_mono;
                 }
 
-                if conflict {
-                    Err(Invalidation::SourceConflict)
+                // Select final version for this bank strictly by max write_version within bank.
+                match acc.selected_by_key.get(&key_idx) {
+                    Some((cur_wv, _)) if *cur_wv > account_wv => {}
+                    _ => {
+                        acc.selected_by_key
+                            .insert(key_idx, (account_wv, Arc::clone(&shared_rec)));
+                    }
+                }
+
+                acc.account_events.insert(
+                    account_seq,
+                    RetainedAccountEvent {
+                        ingress_seq: account_seq,
+                        callback_mono_ns: account_mono,
+                        owned: shared_rec,
+                    },
+                );
+                if (acc.account_events.len() as u64) > max_bank_callbacks {
+                    Err(Invalidation::ResourceLimit)
                 } else {
-                    if is_duplicate {
-                        acc.duplicate_account_callbacks =
-                            acc.duplicate_account_callbacks.saturating_add(1);
-                    }
-                    if account.signature.is_some() {
-                        acc.signed_callbacks = acc.signed_callbacks.saturating_add(1);
-                    } else {
-                        acc.null_callbacks = acc.null_callbacks.saturating_add(1);
-                    }
-                    acc.per_key_retained[key_idx] = acc.per_key_retained[key_idx].saturating_add(1);
-                    acc.per_key_last_seq[key_idx] =
-                        acc.per_key_last_seq[key_idx].max(account.ingress_seq);
-                    if acc.first_account_seq == 0 || account.ingress_seq < acc.first_account_seq {
-                        acc.first_account_seq = account.ingress_seq;
-                        acc.first_account_mono_ns = account.callback_mono_ns;
-                    }
-                    if account.ingress_seq >= acc.last_account_seq {
-                        acc.last_account_seq = account.ingress_seq;
-                        acc.last_account_mono_ns = account.callback_mono_ns;
-                    }
-
-                    // Select final version for this bank strictly by max write_version within bank.
-                    match acc.selected_by_key.get(&key_idx) {
-                        Some((cur_wv, _)) if *cur_wv > account.write_version => {}
-                        _ => {
-                            acc.selected_by_key
-                                .insert(key_idx, (account.write_version, owned_rec.clone()));
-                        }
-                    }
-
-                    acc.account_events.insert(
-                        account.ingress_seq,
-                        RetainedAccountEvent {
-                            ingress_seq: account.ingress_seq,
-                            callback_mono_ns: account.callback_mono_ns,
-                            owned: owned_rec,
-                        },
-                    );
-                    if (acc.account_events.len() as u64) > max_bank_callbacks {
-                        Err(Invalidation::ResourceLimit)
-                    } else {
-                        Ok(())
-                    }
+                    Ok(())
                 }
             }
         };
         if let Err(reason) = result {
             return Err(self.fail_epoch(reason));
         }
-        self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(account.callback_mono_ns))
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(account_mono))
     }
 
     fn on_created_bank(
@@ -1180,7 +1194,51 @@ impl BankManager {
         for bk in abandoned_completed {
             self.retire_bank_and_descendants(bk, RetiredReason::Abandoned)?;
         }
+
+        // P1-08: once Ready, a Rooted bank on the published chain proves every strictly earlier
+        // bank is finalized and can be safely reclaimed behind this proven GC floor.
+        if let Some(head) = self.published_head {
+            if slot <= head.0 && self.published_chain.contains(&(slot, bank_id)) {
+                self.reclaim_behind_floor(slot);
+            }
+        }
         Ok(())
+    }
+
+    /// Reclaims normally advancing banks (gates, completed deltas, sealed records, published
+    /// history, old roots, and retired entries) strictly behind the proven GC floor while keeping
+    /// the current `published_head` and the root anchor at `safe_floor` intact (P1-08).
+    fn reclaim_behind_floor(&mut self, floor_slot: u64) {
+        let Some(head) = self.published_head else {
+            return;
+        };
+        let safe_floor = floor_slot.min(head.0);
+        if safe_floor == 0 {
+            return;
+        }
+        self.gc_floor_slot = self.gc_floor_slot.max(safe_floor);
+        self.intake.advance_gc_floor_and_reclaim(safe_floor);
+
+        self.completed
+            .retain(|&k, _| k.0 >= safe_floor || k == head);
+        self.sealed_banks
+            .retain(|&k| k.0 >= safe_floor || k == head);
+        self.published_chain
+            .retain(|&k| k.0 >= safe_floor || k == head);
+        self.published_by_slot
+            .retain(|&s, _| s >= safe_floor || s == head.0);
+        self.published_children_by_parent
+            .retain(|&(ps, _), &mut (cs, _)| ps >= safe_floor || cs >= safe_floor);
+        self.normalization_chain
+            .retain(|&k| k.0 >= safe_floor || k == head);
+        self.baseline_anchors
+            .retain(|&k| k.0 >= safe_floor || k == head);
+        self.lineage_parents
+            .retain(|&child, _| child.0 >= safe_floor || child == head);
+        self.roots.retain(|&s, _| s >= safe_floor);
+        self.authoritative_by_slot.retain(|&s, _| s >= safe_floor);
+        self.retired.retain(|&k, _| k.0 >= safe_floor);
+        self.dead_slots.retain(|&s| s >= safe_floor);
     }
 
     fn on_dead_slot(&mut self, slot: u64) -> Result<(), PublicationError> {
@@ -1620,10 +1678,41 @@ impl BankManager {
         }
         let processed_digest = hash_processed(&bank);
 
-        // 8. Compute all digests (charging publisher scratch before assembling buffers).
-        let scratch_est = acc
-            .bank_delta_bytes
+        // 8. Compute all digests (charging publisher scratch for EVERY simultaneously live
+        // temporary copy: event_tuples, delta_accounts, key_counts, tx_tuples, entry_tuples; P1-07).
+        let event_tuples_bytes: u64 = acc
+            .account_events
+            .values()
+            .try_fold(0u64, |sum, ev| {
+                account_payload_charge(ev.owned.data.len()).and_then(|c| {
+                    sum.checked_add(c)
+                        .ok_or(PublicationError::ArithmeticOverflow {
+                            context: "event_tuples_scratch",
+                        })
+                })
+            })
+            .map_err(|_| self.fail_epoch(Invalidation::ResourceLimit))?;
+        let delta_copy_bytes: u64 = acc
+            .selected_by_key
+            .values()
+            .try_fold(0u64, |sum, (_, owned)| {
+                account_payload_charge(owned.data.len()).and_then(|c| {
+                    sum.checked_add(c)
+                        .ok_or(PublicationError::ArithmeticOverflow {
+                            context: "delta_copy_scratch",
+                        })
+                })
+            })
+            .map_err(|_| self.fail_epoch(Invalidation::ResourceLimit))?;
+        let table_scratch = (self.epoch.manifest.len() as u64)
+            .saturating_mul(64)
+            .saturating_add(expected_tx.saturating_mul(96))
+            .saturating_add(expected_entries.saturating_mul(96))
             .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES * 8);
+        let scratch_est = event_tuples_bytes
+            .checked_add(delta_copy_bytes)
+            .and_then(|v| v.checked_add(table_scratch))
+            .ok_or_else(|| self.fail_epoch(Invalidation::ResourceLimit))?;
         let _scratch_ticket = match self
             .epoch
             .budgets
@@ -1642,7 +1731,7 @@ impl BankManager {
                 let Some((wv, owned)) = acc.selected_by_key.get(&i) else {
                     return Err(self.fail_epoch(Invalidation::SourceGap));
                 };
-                delta_accounts.push(owned.clone());
+                delta_accounts.push((**owned).clone());
                 (acc.per_key_last_seq[i], *wv)
             } else {
                 (0, 0)
@@ -1662,7 +1751,7 @@ impl BankManager {
             .account_events
             .values()
             .map(|ev| {
-                let mut rec = ev.owned.clone();
+                let mut rec = (*ev.owned).clone();
                 rec.record.covered_observed_seq = ev.ingress_seq;
                 (ev.ingress_seq, ev.callback_mono_ns, rec)
             })
@@ -1872,14 +1961,21 @@ pub fn is_abandoned(roots: &BTreeMap<u64, RootRecord>, bank: BankKey) -> bool {
     parent_slot < slot && !(root_slot == slot && root.bank_id == bank_id)
 }
 
+struct BuiltCommittedAccount {
+    owned: OwnedAccountRecord,
+    callback_mono_ns: u64,
+    has_signature: bool,
+}
+
 fn build_committed_account_record(
-    account: &OwnedAccount,
-) -> Result<OwnedAccountRecord, PublicationError> {
+    account: OwnedAccount,
+) -> Result<BuiltCommittedAccount, PublicationError> {
     let data_len =
         u64::try_from(account.data.len()).map_err(|_| PublicationError::ArithmeticOverflow {
             context: "committed_account_data_len",
         })?;
     let mut flags = ACCOUNT_FLAG_LAST_WRITE_PAIR | ACCOUNT_FLAG_WRITE_VERSION;
+    let has_signature = account.signature.is_some();
     let signature = if let Some(sig) = account.signature {
         flags |= ACCOUNT_FLAG_SIGNATURE;
         sig
@@ -1913,9 +2009,13 @@ fn build_committed_account_record(
         executable: account.executable,
         flags,
     };
-    Ok(OwnedAccountRecord {
-        record,
-        data: account.data.clone(),
+    Ok(BuiltCommittedAccount {
+        owned: OwnedAccountRecord {
+            record,
+            data: account.data,
+        },
+        callback_mono_ns: account.callback_mono_ns,
+        has_signature,
     })
 }
 

@@ -14,10 +14,10 @@ use solana_shm_accounts::publication::codec::{
 };
 use solana_shm_accounts::publication::control::{monotonic_now_ns, ControlSnapshot};
 use solana_shm_accounts::publication::identity::{
-    CompletionRecord, KeyCountRecord, OwnedAccountRecord, OwnedBaselineBatch, PublicationIdentity,
+    CompletionRecord, KeyCountRecord, OwnedAccountRecord, PublicationIdentity,
 };
 use solana_shm_accounts::publication::layout::{
-    CompletionKind, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
+    align4096, CompletionKind, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
 };
 use solana_shm_accounts::publication::{Invalidation, IpcErrorCode, PublicationError};
 
@@ -25,7 +25,9 @@ use crate::publication::bank::{
     BankKey, BankManager, DEFAULT_COMPLETION_DEADLINE_NS, DEFAULT_FENCE_DRAIN_DEADLINE_NS,
 };
 use crate::publication::baseline::{BaselineStore, NormalizedBootstrap};
-use crate::publication::budget::{BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES};
+use crate::publication::budget::{
+    account_payload_charge, vec_capacity_charge, BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES,
+};
 use crate::publication::ingress::{
     AccountIngress, BankMeta, BorrowedAccount, ControlEvent, EpochIntake, IntakeEvent,
     ReconstructionReceipt,
@@ -129,12 +131,13 @@ struct PublishedHeadState {
     bank_key: BankKey,
     generation: u64,
     publication_id: [u8; 32],
-    accounts: Vec<OwnedAccountRecord>,
-    baselines: Vec<OwnedBaselineBatch>,
+    accounts: Vec<Arc<OwnedAccountRecord>>,
     anchor_slot: u64,
     anchor_bank_id: u64,
     anchor_last_blockhash: [u8; 32],
     ready_ack: ReadyAck,
+    // Ticket drops LAST, after `accounts` are freed (P1-07).
+    _accounts_ticket: BudgetTicket,
 }
 
 struct WorkerEpochState {
@@ -1095,31 +1098,13 @@ fn finish_baseline_in_worker(
     })?;
     let publish_seq = registry.current_ingress_seq();
 
-    // Charge scratch before assembling & encoding full BootstrapRoot page (§2.1.6).
-    let scratch_est = st
-        .epoch
-        .limits
-        .publication_file_bytes
-        .min(FIXED_ENTRY_OVERHEAD_BYTES * 64);
-    let _scratch = st
-        .epoch
-        .budgets
-        .publisher_scratch_bytes
-        .reserve(scratch_est)
-        .map_err(|_| {
-            st.epoch.invalidate(Invalidation::ResourceLimit);
-            (
-                IpcErrorCode::ResourceLimit,
-                "publisher scratch budget exhausted before BootstrapRoot".to_owned(),
-            )
-        })?;
-
+    // Full simultaneous-copy scratch accounting is enforced inside build_bootstrap_publication (P1-07).
     let NormalizedBootstrap {
         anchor_key: f_key,
         full_chain,
         verified,
         accounts: normalized_accounts,
-        baselines: owned_batches,
+        accounts_ticket,
     } = st.baseline.build_bootstrap_publication(
         &st.epoch,
         *registry.source(),
@@ -1155,6 +1140,8 @@ fn finish_baseline_in_worker(
         .publish_verified(verified)
         .map_err(map_pub_err_to_ipc)?;
 
+    // P1-07: release decoded baseline accounts now that BootstrapRoot is published.
+    st.baseline.release_decoded_accounts();
     st.bank_mgr.mark_normalization_chain(&full_chain);
     st.bank_mgr.mark_published_bank(f_key);
     let ready_ack = ReadyAck {
@@ -1167,15 +1154,17 @@ fn finish_baseline_in_worker(
         generation: identity.generation,
         publication_id: identity.publication_id,
         accounts: normalized_accounts,
-        baselines: owned_batches,
         anchor_slot: coverage.anchor_slot,
         anchor_bank_id: coverage.anchor_bank_id,
         anchor_last_blockhash: coverage.anchor_last_blockhash,
         ready_ack,
+        _accounts_ticket: accounts_ticket,
     });
 
-    // Immediately publish any already-completed processed descendant banks extending F.
-    try_publish_descendants(registry, st);
+    // P1-15 (strict policy): do NOT publish successor Descendants before returning the
+    // FinishBaseline/PollReady ACK so the client observes `latest_generation == first_generation`
+    // and can immediately pin & verify BootstrapRoot + PathProof. Subsequent worker ticks will
+    // publish completed descendants while PinRegistryState preserves `first_generation`.
     Ok(ready_ack)
 }
 
@@ -1206,14 +1195,83 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             return;
         };
 
-        // Charge scratch before cloning & encoding the Descendant page (§2.1.6).
-        let scratch_est = head
-            .accounts
-            .iter()
-            .fold(FIXED_ENTRY_OVERHEAD_BYTES * 8, |acc, a| {
-                acc.saturating_add(a.data.len() as u64)
-                    .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES)
-            });
+        // P1-07: charge EVERY simultaneously live copy during Descendant construction,
+        // VerifiedPublication::verify encoding, and re-decode:
+        //   - newly changed Arc accounts
+        //   - input accounts + input baselines
+        //   - encoded aligned generation file bytes
+        //   - ValidatedPage re-decoded accounts + baselines inside VerifiedPublication::verify
+        let mut next_accounts_bytes = FIXED_ENTRY_OVERHEAD_BYTES;
+        let mut next_retained_head_bytes = FIXED_ENTRY_OVERHEAD_BYTES;
+        let mut changed_delta_bytes = 0u64;
+        for (idx, entry) in st.epoch.manifest.iter().enumerate() {
+            let kc = child_delta.key_counts[idx];
+            if kc.admitted > 0 {
+                let Ok(pos) = child_delta
+                    .delta_accounts
+                    .binary_search_by_key(&entry.key, |a| a.record.key)
+                else {
+                    st.epoch.invalidate(Invalidation::SourceGap);
+                    return;
+                };
+                let d_len = child_delta.delta_accounts[pos].data.len();
+                let Ok(c) = account_payload_charge(d_len) else {
+                    st.epoch.invalidate(Invalidation::ResourceLimit);
+                    return;
+                };
+                let Ok(ret_c) = vec_capacity_charge(
+                    d_len,
+                    (std::mem::size_of::<OwnedAccountRecord>() as u64)
+                        .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES),
+                ) else {
+                    st.epoch.invalidate(Invalidation::ResourceLimit);
+                    return;
+                };
+                next_accounts_bytes = next_accounts_bytes.saturating_add(c);
+                next_retained_head_bytes = next_retained_head_bytes.saturating_add(ret_c);
+                changed_delta_bytes = changed_delta_bytes.saturating_add(ret_c);
+            } else {
+                let a = &head.accounts[idx];
+                let Ok(c) = account_payload_charge(a.data.len()) else {
+                    st.epoch.invalidate(Invalidation::ResourceLimit);
+                    return;
+                };
+                let Ok(ret_c) = vec_capacity_charge(
+                    a.data.capacity(),
+                    (std::mem::size_of::<OwnedAccountRecord>() as u64)
+                        .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES),
+                ) else {
+                    st.epoch.invalidate(Invalidation::ResourceLimit);
+                    return;
+                };
+                next_accounts_bytes = next_accounts_bytes.saturating_add(c);
+                next_retained_head_bytes = next_retained_head_bytes.saturating_add(ret_c);
+            }
+        }
+        let Ok(baselines_bytes) = st.baseline.raw_batches_charge() else {
+            st.epoch.invalidate(Invalidation::ResourceLimit);
+            return;
+        };
+        let fixed_tables = 2048u64
+            .saturating_add((st.epoch.manifest.len() as u64).saturating_mul(64 + 256 + 64))
+            .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES * 4);
+        let raw_file_est = fixed_tables
+            .saturating_add(next_accounts_bytes)
+            .saturating_add(baselines_bytes);
+        let Ok(encoded_file_est) = align4096(raw_file_est) else {
+            st.epoch.invalidate(Invalidation::ResourceLimit);
+            return;
+        };
+        let Some(scratch_est) = next_accounts_bytes
+            .checked_add(baselines_bytes)
+            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_add(encoded_file_est))
+            .and_then(|v| v.checked_add(changed_delta_bytes))
+            .and_then(|v| v.checked_add(fixed_tables))
+        else {
+            st.epoch.invalidate(Invalidation::ResourceLimit);
+            return;
+        };
         let Ok(_scratch) = st
             .epoch
             .budgets
@@ -1224,7 +1282,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             return;
         };
 
-        let mut next_accounts = head.accounts.clone();
+        // Build next_accounts sharing Arc for unchanged keys (zero extra copies of unchanged data).
+        let mut next_shared_accounts: Vec<Arc<OwnedAccountRecord>> =
+            Vec::with_capacity(head.accounts.len());
+        let mut input_accounts: Vec<OwnedAccountRecord> = Vec::with_capacity(head.accounts.len());
         for (idx, entry) in st.epoch.manifest.iter().enumerate() {
             let kc = child_delta.key_counts[idx];
             if kc.admitted > 0 {
@@ -1237,7 +1298,12 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                 };
                 let mut updated = child_delta.delta_accounts[pos].clone();
                 updated.record.covered_observed_seq = kc.last_ingress_seq;
-                next_accounts[idx] = updated;
+                input_accounts.push(updated.clone());
+                next_shared_accounts.push(Arc::new(updated));
+            } else {
+                let shared = Arc::clone(&head.accounts[idx]);
+                input_accounts.push((*shared).clone());
+                next_shared_accounts.push(shared);
             }
         }
 
@@ -1302,9 +1368,9 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             bank: child_delta.bank,
             completion,
             manifest: st.epoch.manifest.clone(),
-            accounts: next_accounts.clone(),
+            accounts: input_accounts,
             key_counts: child_delta.key_counts.clone(),
-            baselines: head.baselines.clone(),
+            baselines: st.baseline.clone_owned_batches(),
             path_proof: None,
             published_mono_ns: now_mono_ns,
             publish_ingress_high_seq: registry.current_ingress_seq(),
@@ -1330,10 +1396,26 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
 
         st.bank_mgr.mark_published_bank(child_key);
         if let Some(ref mut head_mut) = st.published {
+            let old_amt = head_mut._accounts_ticket.amount();
+            if next_retained_head_bytes > old_amt
+                && head_mut
+                    ._accounts_ticket
+                    .grow(next_retained_head_bytes - old_amt)
+                    .is_err()
+            {
+                st.epoch.invalidate(Invalidation::ResourceLimit);
+                return;
+            }
+            let old_accounts = std::mem::replace(&mut head_mut.accounts, next_shared_accounts);
+            drop(old_accounts);
+            if old_amt > next_retained_head_bytes {
+                head_mut
+                    ._accounts_ticket
+                    .shrink(old_amt - next_retained_head_bytes);
+            }
             head_mut.bank_key = child_key;
             head_mut.generation = identity.generation;
             head_mut.publication_id = identity.publication_id;
-            head_mut.accounts = next_accounts;
         }
     }
 }
