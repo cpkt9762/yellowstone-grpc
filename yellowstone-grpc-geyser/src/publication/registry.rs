@@ -7,7 +7,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
@@ -31,6 +31,7 @@ use solana_shm_accounts::publication::{
 };
 
 use crate::publication::budget::{ExtraBudgetCaps, LsBudgets};
+use crate::publication::ingress::{ControlEvent, EpochIntake, IntakeEvent};
 
 /// Frozen `RegisterManifest` request payload (§2.2.2 / §2.2.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +141,6 @@ pub struct ActiveEpoch {
     pub budgets: Arc<LsBudgets>,
     pub(crate) pins: Mutex<PinRegistryState>,
     revoked: AtomicBool,
-    fatal_code: AtomicU64,
     ready: AtomicBool,
 }
 
@@ -148,6 +148,7 @@ impl ActiveEpoch {
     #[must_use]
     pub fn is_revoked(&self) -> bool {
         self.revoked.load(Ordering::Acquire)
+            || self.control.read_snapshot().state == Some(ControlState::Invalid)
     }
 
     #[must_use]
@@ -155,9 +156,10 @@ impl ActiveEpoch {
         self.ready.load(Ordering::Acquire) && !self.is_revoked()
     }
 
+    /// Returns the single authoritative first-rejection reason recorded in shared `control.shm`.
     #[must_use]
     pub fn fatal_reason(&self) -> Option<Invalidation> {
-        let code = self.fatal_code.load(Ordering::Acquire);
+        let code = self.control.read_snapshot().fatal_code;
         if code == 0 {
             None
         } else {
@@ -195,23 +197,29 @@ impl ActiveEpoch {
             .update_watermark(key, ingress_seq, callback_slot)
     }
 
-    /// Invalidates this epoch in strict §2.2.5 order:
-    /// 1. preserve first fatal code;
-    /// 2. `revocation_epoch.fetch_add(1, AcqRel)`;
-    /// 3. `state.store(Invalid, Release)`.
+    /// Invalidates this epoch in strict §2.2.5 order with a single first-rejection source of truth:
+    /// 1. Atomically record first `fatal_code`, increment `revocation_epoch`, and store `Invalid`
+    ///    in shared `control.shm` FIRST without ever waiting on `pins.lock()` (P1-03 / §4);
+    /// 2. Mirror `revoked`/`ready` atomically;
+    /// 3. Opportunistically mark `pins` via `try_lock()` (all pin/publish paths re-check control).
     pub fn invalidate(&self, reason: Invalidation) -> u64 {
-        let _ =
-            self.fatal_code
-                .compare_exchange(0, reason.code(), Ordering::AcqRel, Ordering::Acquire);
+        let rev = self.control.invalidate(reason);
         self.revoked.store(true, Ordering::Release);
         self.ready.store(false, Ordering::Release);
-        if let Ok(mut guard) = self.pins.lock() {
+        if let Ok(mut guard) = self.pins.try_lock() {
             guard.revoked = true;
             if guard.fatal_reason.is_none() {
-                guard.fatal_reason = Some(reason);
+                guard.fatal_reason = self.fatal_reason().or(Some(reason));
             }
         }
-        self.control.invalidate(reason)
+        rev
+    }
+
+    /// Runs `f` while holding the internal pin registry mutex (used by deterministic P1-03
+    /// non-blocking invalidation tests).
+    pub fn with_pin_registry_lock_for_test<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.pins.lock();
+        f()
     }
 
     /// Publishes a U1-verified [`VerifiedPublication`] under the single publish/pin lock
@@ -397,9 +405,8 @@ impl ActiveEpoch {
             || snap.state == Some(ControlState::Invalid)
             || snap.fatal_code != 0
         {
-            let reason = guard
-                .fatal_reason
-                .or_else(|| Invalidation::from_code(snap.fatal_code))
+            let reason = Invalidation::from_code(snap.fatal_code)
+                .or(guard.fatal_reason)
                 .unwrap_or(Invalidation::SourceChanged);
             return Err(PublicationError::Revoked {
                 reason,
@@ -494,9 +501,8 @@ impl ActiveEpoch {
             || snap.state == Some(ControlState::Invalid)
             || snap.fatal_code != 0
         {
-            let reason = guard
-                .fatal_reason
-                .or_else(|| Invalidation::from_code(snap.fatal_code))
+            let reason = Invalidation::from_code(snap.fatal_code)
+                .or(guard.fatal_reason)
                 .unwrap_or(Invalidation::SourceChanged);
             return Err(PublicationError::Revoked {
                 reason,
@@ -553,19 +559,13 @@ impl ActiveEpoch {
         current: u64,
         limit: u64,
     ) -> PublicationError {
-        let _ = self.fatal_code.compare_exchange(
-            0,
-            Invalidation::ResourceLimit.code(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let _ = self.control.invalidate(Invalidation::ResourceLimit);
         self.revoked.store(true, Ordering::Release);
         self.ready.store(false, Ordering::Release);
         guard.revoked = true;
         if guard.fatal_reason.is_none() {
-            guard.fatal_reason = Some(Invalidation::ResourceLimit);
+            guard.fatal_reason = self.fatal_reason().or(Some(Invalidation::ResourceLimit));
         }
-        let _ = self.control.invalidate(Invalidation::ResourceLimit);
         PublicationError::ResourceLimit {
             resource,
             current,
@@ -584,17 +584,29 @@ pub struct PublicationRegistryConfig {
     pub extra_caps: ExtraBudgetCaps,
 }
 
+/// Returned from atomic epoch registration so the caller can hand receivers to the worker thread.
+pub struct RegisteredEpochBundle {
+    pub ack: RegistrationAck,
+    pub epoch: Arc<ActiveEpoch>,
+    pub intake: Arc<EpochIntake>,
+    pub intake_rx: crossbeam_channel::Receiver<IntakeEvent>,
+    pub control_rx: crossbeam_channel::Receiver<ControlEvent>,
+}
+
+type TestPauseHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Debug)]
 struct RegistryState {
     last_epoch: u64,
     sampled_slot_high: u64,
     active_owner_session: Option<u64>,
     active_epoch: Option<Arc<ActiveEpoch>>,
+    active_intake: Option<Arc<EpochIntake>>,
     source_shutdown: bool,
 }
 
-/// Linearizes callback watermarks, `ingress_seq`, owner registration, and epoch invalidation (§2.2.2).
-#[derive(Debug)]
+/// Linearizes callback watermarks, `ingress_seq`, owner registration, intake installation,
+/// per-bank account admission/fence, and epoch invalidation (§2.2.2, P1-02, P1-03).
 pub struct PublicationRegistry {
     data_root: PathBuf,
     source_dir: PathBuf,
@@ -606,7 +618,25 @@ pub struct PublicationRegistry {
     callback_slot_high_water: AtomicU64,
     ingress_seq: AtomicU64,
     active_epoch_num: AtomicU64,
+    active_or_registering: AtomicUsize,
     state: Mutex<RegistryState>,
+    test_after_sample_s_hook: Mutex<Option<TestPauseHook>>,
+    test_after_admit_seq_hook: Mutex<Option<TestPauseHook>>,
+}
+
+impl std::fmt::Debug for PublicationRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicationRegistry")
+            .field(
+                "active_epoch_num",
+                &self.active_epoch_num.load(Ordering::Acquire),
+            )
+            .field(
+                "callback_slot_high_water",
+                &self.callback_slot_high_water.load(Ordering::Acquire),
+            )
+            .finish()
+    }
 }
 
 impl PublicationRegistry {
@@ -651,14 +681,56 @@ impl PublicationRegistry {
             callback_slot_high_water: AtomicU64::new(0),
             ingress_seq: AtomicU64::new(0),
             active_epoch_num: AtomicU64::new(0),
+            active_or_registering: AtomicUsize::new(0),
             state: Mutex::new(RegistryState {
                 last_epoch: 0,
                 sampled_slot_high: 0,
                 active_owner_session: None,
                 active_epoch: None,
+                active_intake: None,
                 source_shutdown: false,
             }),
+            test_after_sample_s_hook: Mutex::new(None),
+            test_after_admit_seq_hook: Mutex::new(None),
         })
+    }
+
+    /// Installs a deterministic synchronization hook invoked inside registration after sampling
+    /// `S` and before installing the new epoch/intake (P1-02 testing).
+    pub fn set_after_sample_s_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut guard) = self.test_after_sample_s_hook.lock() {
+            *guard = hook;
+        }
+    }
+
+    /// Installs a deterministic synchronization hook invoked inside account admission right after
+    /// the `(seq, gate)` linearization point and before budget/commit (P1-03 testing).
+    pub fn set_after_admit_seq_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut guard) = self.test_after_admit_seq_hook.lock() {
+            *guard = hook;
+        }
+    }
+
+    fn fire_after_sample_s_hook(&self) {
+        let hook = self
+            .test_after_sample_s_hook
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone));
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    pub(crate) fn fire_after_admit_seq_hook(&self) {
+        let hook = self
+            .test_after_admit_seq_hook
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone));
+        if let Some(h) = hook {
+            h();
+        }
     }
 
     #[must_use]
@@ -732,6 +804,20 @@ impl PublicationRegistry {
             .and_then(|guard| guard.active_epoch.as_ref().map(Arc::clone))
     }
 
+    /// Returns a snapshot of the active epoch's intake (if any).
+    pub fn active_intake(&self) -> Option<Arc<EpochIntake>> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.active_intake.as_ref().map(Arc::clone))
+    }
+
+    /// Returns whether an epoch is active or currently in registration (Dekker fast-path check).
+    #[inline]
+    pub(crate) fn has_active_or_registering(&self) -> bool {
+        self.active_or_registering.load(Ordering::SeqCst) > 0
+    }
+
     /// Linearizes callback admission with registration under the same short critical section (§2.2.2).
     pub fn admit_sequence_point(
         &self,
@@ -750,12 +836,35 @@ impl PublicationRegistry {
         Ok((seq, active))
     }
 
-    /// Registers a new manifest coverage epoch for `owner_session_id` (or direct API caller).
+    /// Atomically sequences a callback and runs `f` with the active [`EpochIntake`] under the
+    /// single registration/admission linearization lock (P1-02 / P1-03).
+    pub(crate) fn with_linearized_intake<R>(
+        &self,
+        slot: u64,
+        f: impl FnOnce(u64, Option<&Arc<EpochIntake>>) -> Result<R, PublicationError>,
+    ) -> Result<R, PublicationError> {
+        self.observe_callback(slot);
+        if !self.has_active_or_registering() {
+            return f(0, None);
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PublicationError::SourceUnhealthy {
+                reason: "publication registry mutex poisoned",
+            })?;
+        guard.sampled_slot_high = guard.sampled_slot_high.max(slot);
+        let seq = self.next_ingress_seq(slot)?;
+        f(seq, guard.active_intake.as_ref())
+    }
+
+    /// Registers a new manifest coverage epoch and installs its prepared [`EpochIntake`] at the
+    /// exact same ordering point as sampling `S` (P1-02 / §2.2.2).
     pub fn register_for_session(
         &self,
         owner_session_id: Option<u64>,
         request: RegisterManifest,
-    ) -> Result<(RegistrationAck, Arc<ActiveEpoch>), PublicationError> {
+    ) -> Result<RegisteredEpochBundle, PublicationError> {
         if request.expected_source_digest != self.source_digest {
             return Err(PublicationError::SourceMismatch);
         }
@@ -765,6 +874,26 @@ impl PublicationRegistry {
         let manifest_digest = compute_manifest_digest(&request.manifest)?;
         let limits_digest = hash_limits(&negotiated_limits);
         let keys: Vec<[u8; 32]> = request.manifest.iter().map(|m| m.key).collect();
+
+        // Prepare bounded queues, budgets, and key lookup table BEFORE entering the critical
+        // section and BEFORE sampling S (P1-02).
+        let budgets = Arc::new(LsBudgets::new(negotiated_limits, self.extra_caps)?);
+        let intake_cap = usize::try_from(negotiated_limits.intake_jobs).map_err(|_| {
+            PublicationError::ArithmeticOverflow {
+                context: "intake_jobs_capacity",
+            }
+        })?;
+        let control_cap = usize::try_from(budgets.control_queue_jobs.limit()).map_err(|_| {
+            PublicationError::ArithmeticOverflow {
+                context: "control_queue_jobs_capacity",
+            }
+        })?;
+        let (intake_tx, intake_rx) = crossbeam_channel::bounded(intake_cap.max(1));
+        let (control_tx, control_rx) = crossbeam_channel::bounded(control_cap.max(1));
+        let mut key_index = HashMap::with_capacity(request.manifest.len());
+        for (idx, entry) in request.manifest.iter().enumerate() {
+            key_index.insert(entry.key, idx);
+        }
 
         let mut guard = self
             .state
@@ -794,6 +923,25 @@ impl PublicationRegistry {
             });
         }
 
+        // Dekker barrier (SeqCst): force any concurrent callback that observes `slot > S` to enter
+        // `self.state.lock()` and wait until S, epoch, manifest, and intake are all installed.
+        struct RegisteringGuard<'a> {
+            counter: &'a AtomicUsize,
+            committed: bool,
+        }
+        impl Drop for RegisteringGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    self.counter.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+        self.active_or_registering.fetch_add(1, Ordering::SeqCst);
+        let mut reg_guard = RegisteringGuard {
+            counter: &self.active_or_registering,
+            committed: false,
+        };
+
         // Linearization point: sample callback slot high-water S and ingress_seq under lock.
         let s = self
             .callback_slot_high_water
@@ -806,6 +954,9 @@ impl PublicationRegistry {
                 context: "activation_slot_plus_one",
             })?;
         let activation_seq = self.ingress_seq.load(Ordering::SeqCst);
+
+        // Deterministic P1-02 test hook: pause AFTER sampling S and BEFORE installing intake.
+        self.fire_after_sample_s_hook();
 
         let coverage_epoch =
             guard
@@ -821,6 +972,7 @@ impl PublicationRegistry {
                 old_epoch.invalidate(Invalidation::CoverageChanged);
             }
         }
+        guard.active_intake = None;
 
         let coverage_dir = self
             .source_dir
@@ -866,12 +1018,6 @@ impl PublicationRegistry {
         };
         coverage.ack_digest = compute_ack_digest(&self.source, &negotiated_limits, &coverage);
 
-        let budgets = Arc::new(LsBudgets::new(negotiated_limits, self.extra_caps)?);
-        let mut key_index = HashMap::with_capacity(request.manifest.len());
-        for (idx, entry) in request.manifest.iter().enumerate() {
-            key_index.insert(entry.key, idx);
-        }
-
         let active = Arc::new(ActiveEpoch {
             coverage_epoch,
             activation_slot_exclusive: s,
@@ -886,15 +1032,21 @@ impl PublicationRegistry {
             budgets,
             pins: Mutex::new(PinRegistryState::new(self.source_digest, negotiated_limits)),
             revoked: AtomicBool::new(false),
-            fatal_code: AtomicU64::new(0),
             ready: AtomicBool::new(false),
         });
+        let intake =
+            EpochIntake::from_prepared_channels(Arc::clone(&active), intake_tx, control_tx);
 
+        // Install epoch and intake atomically under the same lock that sampled S (P1-02).
         guard.last_epoch = coverage_epoch;
         guard.active_owner_session = owner_session_id;
         guard.active_epoch = Some(Arc::clone(&active));
+        guard.active_intake = Some(Arc::clone(&intake));
         self.active_epoch_num
-            .store(coverage_epoch, Ordering::Release);
+            .store(coverage_epoch, Ordering::SeqCst);
+        reg_guard.committed = true;
+        // Keep active_or_registering at 1 (avoid unbounded growth across re-registrations).
+        self.active_or_registering.store(1, Ordering::SeqCst);
 
         let ack = RegistrationAck {
             source: self.source,
@@ -902,7 +1054,13 @@ impl PublicationRegistry {
             coverage,
             manifest: request.manifest,
         };
-        Ok((ack, active))
+        Ok(RegisteredEpochBundle {
+            ack,
+            epoch: active,
+            intake,
+            intake_rx,
+            control_rx,
+        })
     }
 
     /// Invalidates the current active epoch (if any) in strict §2.2.5 order.
@@ -976,6 +1134,8 @@ impl PublicationRegistry {
             if let Ok(mut guard) = self.state.lock() {
                 guard.source_shutdown = true;
                 guard.active_owner_session = None;
+                guard.active_intake = None;
+                self.active_or_registering.store(0, Ordering::SeqCst);
                 guard.active_epoch.as_ref().map(Arc::clone)
             } else {
                 None

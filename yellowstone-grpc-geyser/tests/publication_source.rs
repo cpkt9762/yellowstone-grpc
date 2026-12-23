@@ -3493,3 +3493,353 @@ fn heartbeat_default_is_100ms_and_encoding_preserves_resource_limit_classificati
     assert_eq!(snap.fatal_code, Invalidation::ResourceLimit.code());
     assert_eq!(snap.latest_generation, 0);
 }
+
+#[test]
+fn p1_02_registration_after_sample_s_pause_never_misses_slot_gt_s_callback() {
+    let td = TestDir::new("p102-reg-window");
+    let producer = start_producer(
+        &td,
+        74,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    producer.observe_callback(99);
+
+    // Pause registration AFTER sampling S=99 and BEFORE installing epoch + intake.
+    let sampled_s = Arc::new(Barrier::new(2));
+    let release_reg = Arc::new(Barrier::new(2));
+    {
+        let s_bar = Arc::clone(&sampled_s);
+        let r_bar = Arc::clone(&release_reg);
+        producer
+            .registry()
+            .set_after_sample_s_hook_for_test(Some(Arc::new(move || {
+                s_bar.wait();
+                r_bar.wait();
+            })));
+    }
+
+    let prod_reg = Arc::clone(&producer);
+    let reg_handle = std::thread::spawn(move || {
+        register_epoch(&prod_reg, standard_manifest(), 0, Limits::hard_limits())
+    });
+
+    // Wait until registration has sampled S=99 inside the linearization lock.
+    sampled_s.wait();
+
+    // Launch a concurrent slot=100 (> S) account callback while intake is not yet installed.
+    let prod_cb = Arc::clone(&producer);
+    let cb_handle = std::thread::spawn(move || {
+        let borrowed = BorrowedAccount {
+            slot: 100,
+            bank_id: 100,
+            key: [0x01; 32],
+            owner: [0x02; 32],
+            lamports: 777,
+            executable: false,
+            rent_epoch: 1,
+            data: &[0xde, 0xad, 0xbe, 0xef],
+            write_version: 9,
+            signature: None,
+            callback_mono_ns: now_ns() + 10_000,
+        };
+        let ingress = prod_cb.admit_account(borrowed).expect("admit slot 100");
+        assert!(
+            ingress.is_tracked(),
+            "slot > S callback must NEVER observe empty intake during registration"
+        );
+        let seq = ingress.ingress_seq().expect("assigned seq");
+        let owned = OwnedAccount::from_borrowed(borrowed, seq).expect("owned");
+        ingress.commit(owned).expect("commit slot 100");
+        seq
+    });
+
+    // Give the callback thread time to hit the Dekker/lock barrier before releasing registration.
+    std::thread::sleep(Duration::from_millis(15));
+    release_reg.wait();
+
+    let ack1 = reg_handle.join().expect("reg1 join");
+    let cb_seq = cb_handle.join().expect("cb1 join");
+    producer.registry().set_after_sample_s_hook_for_test(None);
+
+    assert_eq!(ack1.coverage.coverage_epoch, 1);
+    assert_eq!(ack1.coverage.activation_slot_exclusive, 99);
+    assert!(cb_seq > ack1.coverage.activation_seq);
+
+    // Complete bank 100 and confirm the concurrently admitted account was retained.
+    producer
+        .on_created_bank(100, 100, Some(99), now_ns() + 10_010)
+        .expect("cb 100");
+    feed_four_sysvars(&producer, 100, 100, now_ns() + 10_020);
+    producer
+        .close_accounts(BankMeta {
+            slot: 100,
+            bank_id: 100,
+            parent_slot: 99,
+            last_blockhash: [100u8; 32],
+            parent_last_blockhash: [99u8; 32],
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: now_ns() + 10_030,
+        })
+        .expect("close 100");
+    producer
+        .on_processed(100, 100, Some(99), now_ns() + 10_040)
+        .expect("proc 100");
+    producer
+        .on_reconstructed(ReconstructionReceipt {
+            slot: 100,
+            bank_id: 100,
+            parent_slot: 99,
+            sysvar_mask: 0x0f,
+            footer_required: false,
+            footer_present: false,
+            tx_count: 0,
+            entry_count: 0,
+            blockmeta_digest: hash_block_meta_fields(100, 100, 99, [100u8; 32], [99u8; 32], 0, 0),
+            footer_digest: [0u8; 32],
+        })
+        .expect("receipt 100");
+    let st = producer
+        .query_bank_status((100, 100))
+        .expect("query 100")
+        .expect("epoch");
+    assert!(st.target_completed);
+    let summary = st.summary.expect("summary 100");
+    let acc = summary
+        .delta_accounts
+        .iter()
+        .find(|a| a.record.key == [0x01; 32])
+        .expect("concurrently admitted account must be retained in epoch 1");
+    assert_eq!(acc.record.lamports, 777);
+
+    // Re-registration across epochs: invalidate epoch 1, observe slot 110, pause after sampling S2=110.
+    producer
+        .invalidate(Invalidation::CoverageChanged)
+        .expect("invalidate epoch 1");
+    producer.observe_callback(110);
+
+    let sampled_s2 = Arc::new(Barrier::new(2));
+    let release_reg2 = Arc::new(Barrier::new(2));
+    {
+        let s_bar = Arc::clone(&sampled_s2);
+        let r_bar = Arc::clone(&release_reg2);
+        producer
+            .registry()
+            .set_after_sample_s_hook_for_test(Some(Arc::new(move || {
+                s_bar.wait();
+                r_bar.wait();
+            })));
+    }
+    let prod_reg2 = Arc::clone(&producer);
+    let reg2_handle = std::thread::spawn(move || {
+        register_epoch(&prod_reg2, standard_manifest(), 1, Limits::hard_limits())
+    });
+    sampled_s2.wait();
+
+    let prod_cb2 = Arc::clone(&producer);
+    let cb2_handle = std::thread::spawn(move || {
+        let borrowed = BorrowedAccount {
+            slot: 111,
+            bank_id: 111,
+            key: [0x01; 32],
+            owner: [0x02; 32],
+            lamports: 888,
+            executable: false,
+            rent_epoch: 1,
+            data: &[0xca, 0xfe],
+            write_version: 1,
+            signature: None,
+            callback_mono_ns: now_ns() + 20_000,
+        };
+        let ingress = prod_cb2
+            .admit_account(borrowed)
+            .expect("slot 111 must see fresh epoch 2, never stale revoked epoch 1");
+        assert!(ingress.is_tracked());
+        let seq = ingress.ingress_seq().expect("seq 2");
+        let owned = OwnedAccount::from_borrowed(borrowed, seq).expect("owned 2");
+        ingress.commit(owned).expect("commit 111");
+    });
+
+    std::thread::sleep(Duration::from_millis(15));
+    release_reg2.wait();
+    let ack2 = reg2_handle.join().expect("reg2 join");
+    cb2_handle.join().expect("cb2 join");
+    producer.registry().set_after_sample_s_hook_for_test(None);
+    assert_eq!(ack2.coverage.coverage_epoch, 2);
+    assert_eq!(ack2.coverage.activation_slot_exclusive, 110);
+}
+
+#[test]
+fn p1_03_linearization_and_nonblocking_invalidation_with_single_first_rejection() {
+    let td = TestDir::new("p103-lin-inv");
+    let producer = start_producer(
+        &td,
+        75,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    // Part A: pause account callback right after the (seq, gate) linearization point while
+    // BlockMeta + Processed + Receipt arrive for the same bank. Bank MUST NOT seal early!
+    let seq_taken = Arc::new(Barrier::new(2));
+    let release_cb = Arc::new(Barrier::new(2));
+    {
+        let s_bar = Arc::clone(&seq_taken);
+        let r_bar = Arc::clone(&release_cb);
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        producer
+            .registry()
+            .set_after_admit_seq_hook_for_test(Some(Arc::new(move || {
+                if !fired.swap(true, Ordering::AcqRel) {
+                    s_bar.wait();
+                    r_bar.wait();
+                }
+            })));
+    }
+
+    let prod_acc = Arc::clone(&producer);
+    let acc_handle = std::thread::spawn(move || {
+        let borrowed = BorrowedAccount {
+            slot: 101,
+            bank_id: 101,
+            key: [0x01; 32],
+            owner: [0x02; 32],
+            lamports: 999,
+            executable: false,
+            rent_epoch: 9,
+            data: &[0x11, 0x22, 0x33],
+            write_version: 21,
+            signature: None,
+            callback_mono_ns: now_ns() + 30_000,
+        };
+        let ingress = prod_acc.admit_account(borrowed).expect("admit 101");
+        let seq = ingress.ingress_seq().expect("seq");
+        let owned = OwnedAccount::from_borrowed(borrowed, seq).expect("owned");
+        ingress.commit(owned).expect("commit 101");
+    });
+
+    // Wait until account callback has taken its seq + gate guard.
+    seq_taken.wait();
+
+    // Deliver all remaining bank 101 events including BlockMeta fence & ReconstructionReceipt.
+    producer
+        .on_created_bank(101, 101, Some(100), now_ns() + 30_010)
+        .expect("cb 101");
+    feed_four_sysvars(&producer, 101, 101, now_ns() + 30_020);
+    producer
+        .close_accounts(BankMeta {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            last_blockhash: [101u8; 32],
+            parent_last_blockhash: [100u8; 32],
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: now_ns() + 30_030,
+        })
+        .expect("close 101");
+    producer
+        .on_processed(101, 101, Some(100), now_ns() + 30_040)
+        .expect("proc 101");
+    producer
+        .on_reconstructed(ReconstructionReceipt {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            sysvar_mask: 0x0f,
+            footer_required: false,
+            footer_present: false,
+            tx_count: 0,
+            entry_count: 0,
+            blockmeta_digest: hash_block_meta_fields(101, 101, 100, [101u8; 32], [100u8; 32], 0, 0),
+            footer_digest: [0u8; 32],
+        })
+        .expect("receipt 101");
+    producer.flush().expect("flush while guard paused");
+
+    // Bank 101 MUST still be pending (not sealed without the paused admitted account)!
+    let mid_snap = producer.control_snapshot().expect("mid snap");
+    assert_eq!(mid_snap.state, Some(ControlState::Ready));
+    assert_eq!(
+        mid_snap.latest_generation, 1,
+        "BlockMeta fence must not close/seal while seq-assigned account guard is still active"
+    );
+
+    release_cb.wait();
+    acc_handle.join().expect("acc join");
+    producer.registry().set_after_admit_seq_hook_for_test(None);
+    producer.flush().expect("flush after commit");
+
+    let after_snap = producer.control_snapshot().expect("after snap");
+    assert_eq!(after_snap.state, Some(ControlState::Ready));
+    assert_eq!(after_snap.latest_generation, 2);
+    let page2 = read_generation_page(&producer, 1, 2);
+    let k1 = page2
+        .accounts()
+        .iter()
+        .find(|a| a.record.key == [0x01; 32])
+        .expect("k1 in gen 2");
+    assert_eq!(k1.record.lamports, 999);
+
+    // Part B: Hold the pin registry mutex while triggering an intake failure.
+    // ActiveEpoch::invalidate must publish Invalid to shared control WITHOUT blocking on pins.lock().
+    let active = producer.active_epoch().expect("active");
+    let lock_acquired = Arc::new(Barrier::new(2));
+    let release_pin_lock = Arc::new(Barrier::new(2));
+    let active_holder = Arc::clone(&active);
+    let la = Arc::clone(&lock_acquired);
+    let rpl = Arc::clone(&release_pin_lock);
+    let pin_lock_thread = std::thread::spawn(move || {
+        active_holder.with_pin_registry_lock_for_test(|| {
+            la.wait();
+            rpl.wait();
+        });
+    });
+
+    lock_acquired.wait();
+
+    // Trigger an oversized account intake failure while pins.lock() is held!
+    let huge = vec![0xab; 2048]; // exceeds manifest max_data_len=1024
+    let err = producer
+        .admit_account(BorrowedAccount {
+            slot: 102,
+            bank_id: 102,
+            key: [0x01; 32],
+            owner: [0x02; 32],
+            lamports: 10,
+            executable: false,
+            rent_epoch: 0,
+            data: &huge,
+            write_version: 1,
+            signature: None,
+            callback_mono_ns: now_ns() + 40_000,
+        })
+        .expect_err("oversized account must fail immediately without blocking on pins.lock()");
+    assert!(matches!(err, PublicationError::ResourceLimit { .. }));
+
+    // Shared control MUST already show Invalid + ResourceLimit BEFORE pins.lock() is released!
+    let ctrl_while_locked = active.control_snapshot();
+    assert_eq!(ctrl_while_locked.state, Some(ControlState::Invalid));
+    assert_eq!(
+        ctrl_while_locked.fatal_code,
+        Invalidation::ResourceLimit.code()
+    );
+    assert_eq!(active.fatal_reason(), Some(Invalidation::ResourceLimit));
+
+    // A second invalidation with a different reason must NOT overwrite the single first rejection.
+    active.invalidate(Invalidation::DeadFork);
+    assert_eq!(
+        active.control_snapshot().fatal_code,
+        Invalidation::ResourceLimit.code()
+    );
+    assert_eq!(active.fatal_reason(), Some(Invalidation::ResourceLimit));
+
+    release_pin_lock.wait();
+    pin_lock_thread.join().expect("pin lock holder join");
+}

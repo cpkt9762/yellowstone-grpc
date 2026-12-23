@@ -73,11 +73,11 @@ pub trait IpcBackend: Send + Sync + 'static {
         session_id: u64,
         request: RegisterManifest,
     ) -> Result<RegistrationAck, (IpcErrorCode, String)> {
-        let (ack, _) = self
+        let bundle = self
             .registry()
             .register_for_session(Some(session_id), request)
             .map_err(map_pub_err_to_ipc)?;
-        Ok(ack)
+        Ok(bundle.ack)
     }
 
     fn on_submit_baseline(

@@ -8,7 +8,6 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
 use crossbeam_channel::{Receiver, Sender};
 use solana_shm_accounts::publication::codec::{
     CompletionFacts, PublicationInputs, VerifiedCompletion, VerifiedPublication,
@@ -28,15 +27,16 @@ use crate::publication::bank::{
 use crate::publication::baseline::{BaselineStore, NormalizedBootstrap};
 use crate::publication::budget::{BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES};
 use crate::publication::ingress::{
-    AccountIngress, BankMeta, BorrowedAccount, ControlEvent, EpochIntake, EpochIntakeChannels,
-    IntakeEvent, ReconstructionReceipt,
+    AccountIngress, BankMeta, BorrowedAccount, ControlEvent, EpochIntake, IntakeEvent,
+    ReconstructionReceipt,
 };
 use crate::publication::protocol::{
     invalidation_for_pub_err, map_pub_err_to_ipc, BankAnchorAck, BaselineBatch, IpcBackend,
     PublicationIpcServer, ReadyAck,
 };
 use crate::publication::registry::{
-    ActiveEpoch, PublicationRegistry, PublicationRegistryConfig, RegisterManifest, RegistrationAck,
+    ActiveEpoch, PublicationRegistry, PublicationRegistryConfig, RegisterManifest,
+    RegisteredEpochBundle, RegistrationAck,
 };
 
 /// Timing knobs for the producer loop (spec §2.1.6 defaults; overridable in tests).
@@ -151,7 +151,6 @@ struct WorkerEpochState {
 /// Authoritative Yellowstone plugin LS-B processed frozen-bank publication producer (§2.2).
 pub struct PublicationProducer {
     registry: Arc<PublicationRegistry>,
-    current_intake: Arc<ArcSwapOption<EpochIntake>>,
     cmd_tx: Sender<WorkerCommand>,
     ipc_server: Mutex<Option<PublicationIpcServer>>,
     worker_thread: Mutex<Option<JoinHandle<()>>>,
@@ -175,7 +174,6 @@ impl PublicationProducer {
         timing: ProducerTimingConfig,
     ) -> Result<Arc<Self>, PublicationError> {
         let registry = Arc::new(PublicationRegistry::new(reg_config)?);
-        let current_intake = Arc::new(ArcSwapOption::from(None));
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<WorkerCommand>(256);
 
         let reg_for_worker = Arc::clone(&registry);
@@ -187,7 +185,6 @@ impl PublicationProducer {
 
         let producer = Arc::new(Self {
             registry,
-            current_intake,
             cmd_tx,
             ipc_server: Mutex::new(None),
             worker_thread: Mutex::new(Some(worker_handle)),
@@ -238,26 +235,15 @@ impl PublicationProducer {
         &self,
         input: BorrowedAccount<'_>,
     ) -> Result<AccountIngress, PublicationError> {
-        self.registry.observe_callback(input.slot);
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
-            return Ok(AccountIngress::noop());
-        };
-        intake.admit_account(&self.registry, input)
+        EpochIntake::admit_account_linearized(&self.registry, input)
     }
 
     pub fn close_accounts(&self, meta: BankMeta) -> Result<(), PublicationError> {
-        self.registry.observe_callback(meta.slot);
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
-            return Ok(());
-        };
-        intake.close_accounts(&self.registry, meta)
+        EpochIntake::close_accounts_linearized(&self.registry, meta)
     }
 
     pub fn on_reconstructed(&self, receipt: ReconstructionReceipt) -> Result<(), PublicationError> {
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
+        let Some(intake) = self.registry.active_intake() else {
             return Ok(());
         };
         intake.on_reconstructed(receipt)
@@ -373,12 +359,13 @@ impl PublicationProducer {
         parent_slot: Option<u64>,
         callback_mono_ns: u64,
     ) -> Result<(), PublicationError> {
-        self.registry.observe_callback(slot);
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
-            return Ok(());
-        };
-        intake.enqueue_created_bank(&self.registry, slot, bank_id, parent_slot, callback_mono_ns)
+        EpochIntake::enqueue_created_bank_linearized(
+            &self.registry,
+            slot,
+            bank_id,
+            parent_slot,
+            callback_mono_ns,
+        )
     }
 
     pub fn on_processed(
@@ -388,12 +375,13 @@ impl PublicationProducer {
         parent_slot: Option<u64>,
         callback_mono_ns: u64,
     ) -> Result<(), PublicationError> {
-        self.registry.observe_callback(slot);
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
-            return Ok(());
-        };
-        intake.enqueue_processed(&self.registry, slot, bank_id, parent_slot, callback_mono_ns)
+        EpochIntake::enqueue_processed_linearized(
+            &self.registry,
+            slot,
+            bank_id,
+            parent_slot,
+            callback_mono_ns,
+        )
     }
 
     pub fn on_confirmed(
@@ -403,12 +391,13 @@ impl PublicationProducer {
         parent_slot: Option<u64>,
         callback_mono_ns: u64,
     ) -> Result<(), PublicationError> {
-        self.registry.observe_callback(slot);
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
-            return Ok(());
-        };
-        intake.enqueue_confirmed(&self.registry, slot, bank_id, parent_slot, callback_mono_ns)
+        EpochIntake::enqueue_confirmed_linearized(
+            &self.registry,
+            slot,
+            bank_id,
+            parent_slot,
+            callback_mono_ns,
+        )
     }
 
     pub fn on_rooted(
@@ -418,12 +407,13 @@ impl PublicationProducer {
         parent_slot: Option<u64>,
         callback_mono_ns: u64,
     ) -> Result<(), PublicationError> {
-        self.registry.observe_callback(slot);
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
-            return Ok(());
-        };
-        intake.enqueue_rooted(&self.registry, slot, bank_id, parent_slot, callback_mono_ns)
+        EpochIntake::enqueue_rooted_linearized(
+            &self.registry,
+            slot,
+            bank_id,
+            parent_slot,
+            callback_mono_ns,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -437,12 +427,7 @@ impl PublicationProducer {
         failed: bool,
         callback_mono_ns: u64,
     ) -> Result<(), PublicationError> {
-        self.registry.observe_callback(slot);
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
-            return Ok(());
-        };
-        intake.enqueue_transaction(
+        EpochIntake::enqueue_transaction_linearized(
             &self.registry,
             slot,
             bank_id,
@@ -466,12 +451,7 @@ impl PublicationProducer {
         hash: [u8; 32],
         callback_mono_ns: u64,
     ) -> Result<(), PublicationError> {
-        self.registry.observe_callback(slot);
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
-            return Ok(());
-        };
-        intake.enqueue_entry(
+        EpochIntake::enqueue_entry_linearized(
             &self.registry,
             slot,
             bank_id,
@@ -491,12 +471,7 @@ impl PublicationProducer {
         footer_digest: [u8; 32],
         callback_mono_ns: u64,
     ) -> Result<(), PublicationError> {
-        self.registry.observe_callback(slot);
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
-            return Ok(());
-        };
-        intake.enqueue_block_footer(
+        EpochIntake::enqueue_block_footer_linearized(
             &self.registry,
             slot,
             bank_id,
@@ -506,26 +481,15 @@ impl PublicationProducer {
     }
 
     pub fn on_dead_slot(&self, slot: u64) -> Result<(), PublicationError> {
-        self.registry.observe_callback(slot);
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
-            return Ok(());
-        };
-        intake.enqueue_dead_slot(&self.registry, slot)
+        EpochIntake::enqueue_dead_slot_linearized(&self.registry, slot)
     }
 
     pub fn on_cleared_bank(&self, slot: u64, cleared_bank_id: u64) -> Result<(), PublicationError> {
-        self.registry.observe_callback(slot);
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
-            return Ok(());
-        };
-        intake.enqueue_cleared_bank(&self.registry, slot, cleared_bank_id)
+        EpochIntake::enqueue_cleared_bank_linearized(&self.registry, slot, cleared_bank_id)
     }
 
     pub fn on_reconstruction_gc(&self, cutoff_slot: u64) -> Result<(), PublicationError> {
-        let guard = self.current_intake.load();
-        let Some(ref intake) = *guard else {
+        let Some(intake) = self.registry.active_intake() else {
             return Ok(());
         };
         intake.enqueue_reconstruction_gc(cutoff_slot)
@@ -612,7 +576,6 @@ impl PublicationProducer {
             return;
         }
         self.registry.shutdown();
-        self.current_intake.store(None);
         if let Ok(mut srv_guard) = self.ipc_server.lock() {
             if let Some(mut srv) = srv_guard.take() {
                 srv.stop();
@@ -631,13 +594,14 @@ impl PublicationProducer {
         session_id: Option<u64>,
         request: RegisterManifest,
     ) -> Result<RegistrationAck, PublicationError> {
-        let (ack, epoch) = self.registry.register_for_session(session_id, request)?;
-        let EpochIntakeChannels {
+        // S, epoch, manifest, and prepared intake take effect atomically at one ordering point (P1-02).
+        let RegisteredEpochBundle {
+            ack,
+            epoch,
             intake,
             intake_rx,
             control_rx,
-        } = EpochIntake::create(Arc::clone(&epoch))?;
-        self.current_intake.store(Some(Arc::clone(&intake)));
+        } = self.registry.register_for_session(session_id, request)?;
 
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         self.cmd_tx
