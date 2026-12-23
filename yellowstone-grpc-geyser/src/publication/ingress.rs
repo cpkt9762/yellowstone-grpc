@@ -195,6 +195,22 @@ impl BankGate {
             .map_or(0, |c| c.load(Ordering::Acquire))
     }
 
+    /// Shifts one admitted count from `from_key_idx` to `to_key_idx` while keeping `admitted_total`
+    /// unchanged so `per_key_count_mismatch_invalidates_publication` exercises the aggregator's
+    /// per-key mismatch branch directly (review §3).
+    pub fn swap_per_key_admitted_for_test(&self, from_key_idx: usize, to_key_idx: usize) {
+        if let (Some(from), Some(to)) = (
+            self.per_key_admitted.get(from_key_idx),
+            self.per_key_admitted.get(to_key_idx),
+        ) {
+            let prev = from.load(Ordering::Acquire);
+            if prev > 0 {
+                from.fetch_sub(1, Ordering::AcqRel);
+                to.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
     #[must_use]
     pub fn sysvar_mask(&self) -> u8 {
         self.sysvar_mask.load(Ordering::Acquire)

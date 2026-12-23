@@ -1039,6 +1039,122 @@ fn per_key_count_mismatch_invalidates_publication() {
     );
     let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
 
+    // Case 0 (review §3): exercise the aggregator's per-key count mismatch branch in
+    // `BankManager::try_complete_bank` directly (total admitted == total retained, but per-key
+    // counts disagree between gate and retained map -> SourceGap, no publication).
+    {
+        let td0 = TestDir::new("per-key-agg");
+        let prod0 = start_producer(
+            &td0,
+            4,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack0, manifest0) = bootstrap_ready_at_slot_100(&prod0, Limits::hard_limits());
+        let idx_k1 = manifest0
+            .iter()
+            .position(|e| e.key == [0x01; 32])
+            .expect("k1 idx");
+        let idx_k4 = manifest0
+            .iter()
+            .position(|e| e.key == [0x04; 32])
+            .expect("k4 idx");
+
+        let t0 = now_ns() + 30_000;
+        prod0
+            .on_created_bank(101, 101, Some(100), t0)
+            .expect("cb 101");
+        feed_four_sysvars(&prod0, 101, 101, t0 + 10);
+        // Commit 1 update for k1 and 1 update for k4 (both pass AccountIngress::commit cleanly!).
+        commit_account(
+            &prod0,
+            101,
+            101,
+            [0x01; 32],
+            [0x02; 32],
+            50,
+            false,
+            0,
+            &[1],
+            10,
+            None,
+            t0 + 20,
+        )
+        .expect("commit k1");
+        commit_account(
+            &prod0,
+            101,
+            101,
+            [0x04; 32],
+            [0x02; 32],
+            60,
+            false,
+            0,
+            &[2],
+            11,
+            None,
+            t0 + 21,
+        )
+        .expect("commit k4");
+
+        // Shift one admitted count from k1 to k4 on the gate BEFORE BlockMeta/Processed/Receipt
+        // so `admitted_total == retained_total` still holds, forcing `try_complete_bank` into its
+        // per-key `adm != ret` mismatch branch!
+        let intake0 = prod0.registry().active_intake().expect("intake0");
+        let gate101 = intake0.get_gate(101, 101).expect("gate 101");
+        gate101.swap_per_key_admitted_for_test(idx_k1, idx_k4);
+
+        prod0
+            .close_accounts(BankMeta {
+                slot: 101,
+                bank_id: 101,
+                parent_slot: 100,
+                last_blockhash: [101u8; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 30,
+            })
+            .expect("close 101");
+        prod0
+            .on_processed(101, 101, Some(100), t0 + 40)
+            .expect("proc 101");
+        prod0
+            .on_reconstructed(ReconstructionReceipt {
+                slot: 101,
+                bank_id: 101,
+                parent_slot: 100,
+                sysvar_mask: 0x0f,
+                footer_required: false,
+                footer_present: false,
+                tx_count: 0,
+                entry_count: 0,
+                blockmeta_digest: hash_block_meta_fields(
+                    101,
+                    101,
+                    100,
+                    [101u8; 32],
+                    [100u8; 32],
+                    0,
+                    0,
+                ),
+                footer_digest: [0u8; 32],
+            })
+            .expect("receipt 101");
+        prod0.flush().expect("flush per-key mismatch");
+
+        let snap0 = prod0.control_snapshot().expect("ctrl0");
+        assert_eq!(snap0.state, Some(ControlState::Invalid));
+        assert_eq!(
+            snap0.fatal_code,
+            Invalidation::SourceGap.code(),
+            "aggregator per-key count mismatch must invalidate with SourceGap"
+        );
+        assert_eq!(snap0.latest_generation, 1);
+    }
+
     // Case 1: attempting to commit a mismatched key against an admitted guard (same total, wrong key).
     let borrowed = BorrowedAccount {
         slot: 101,
@@ -2777,15 +2893,103 @@ fn late_key_callback_revokes_before_next_seal() {
 #[test]
 fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
     #[derive(Debug, PartialEq)]
+    enum BProjectionFrame {
+        OrderCoverageAck {
+            protocol_version: Option<u32>,
+            request_version: Option<u64>,
+            request_sha256: Vec<u8>,
+            tracked_keys_sha256: Vec<u8>,
+            keys: Vec<OrderKeyCoverage>,
+            active_from_slot: Option<u64>,
+            previous_epoch: Option<Vec<u8>>,
+            previous_epoch_seal_sha256: Option<Vec<u8>>,
+            observed_callback_slot_high_watermark: Option<u64>,
+            owner_exemption_update_sha256: Vec<u8>,
+            capabilities: Option<OrderCapabilities>,
+            canonical_wire_bytes: Vec<u8>,
+        },
+        TrackedHistoryAck {
+            protocol_version: Option<u32>,
+            request_version: Option<u64>,
+            request_sha256: Vec<u8>,
+            tracked_keys_sha256: Vec<u8>,
+            keys: Vec<OrderKeyCoverage>,
+            observed_callback_slot_high_watermark: Option<u64>,
+            registration_generation: Option<u64>,
+            previous_epoch: Option<Vec<u8>>,
+            previous_history_epoch_seal_sha256: Option<Vec<u8>>,
+            capabilities: Option<HistoryCapabilities>,
+            switch_slot: Option<u64>,
+            source_limits: Option<TrackedHistoryLimits>,
+            canonical_wire_bytes: Vec<u8>,
+        },
+        OrderSlotSeal {
+            protocol_version: Option<u32>,
+            request_version: Option<u64>,
+            slot: Option<u64>,
+            bank_id: Option<u64>,
+            event_count: Option<u64>,
+            first_source_seq: Option<u64>,
+            last_source_seq: Option<u64>,
+            ordered_events_sha256: Vec<u8>,
+            confirmed_update_sha256: Vec<u8>,
+            block_meta_update_sha256: Vec<u8>,
+            observed_transaction_count: Option<u64>,
+            executed_transaction_count: Option<u64>,
+            complete_bank: Option<bool>,
+            canonical_wire_bytes: Vec<u8>,
+        },
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct GrpcReadyBlockFull {
+        slot: u64,
+        bank_id: u64,
+        parent_slot: Option<u64>,
+        commitment: String,
+        meta_blockhash: String,
+        meta_parent_blockhash: String,
+        meta_executed_txs: u64,
+        meta_entries: u64,
+        messages_full: Vec<String>,
+    }
+
+    #[derive(Debug, PartialEq)]
     struct ProjectionSnapshot {
-        shm_v1_account_region: Vec<u8>,
+        /// Every single byte of the SHM v1 file EXCEPT the 8-byte monotonic/wall
+        /// `ShmHeader.writer_heartbeat` field (offset 32..40), which is checked separately
+        /// for non-zero monotonic progression. All other header bytes (magic, format_version,
+        /// num_slots, _pad0, global_solana_slot, writer_pid, ready, _reserved), offset table,
+        /// and account slot bytes are compared byte-for-byte.
+        shm_v1_bytes_except_heartbeat: Vec<u8>,
         shm_v1_global_slot: u64,
-        grpc_ready_blocks: Vec<(u64, u64, usize, String)>,
-        b_wire_frames: Vec<Vec<u8>>,
+        grpc_ready_blocks: Vec<GrpcReadyBlockFull>,
+        b_frames: Vec<BProjectionFrame>,
+        b_budget_after_register: usize,
+        b_budget_after_bank_attach: usize,
+        b_budget_after_complete: usize,
+        b_budget_after_drop: usize,
         b_history_enabled_after_close: bool,
     }
 
-    fn run_projection_scenario(mode: &str) -> ProjectionSnapshot {
+    /// Probes the exact remaining byte capacity of `HistoryRegistry` via binary search
+    /// (zero production changes, 1-byte precision; review §3).
+    fn probe_history_remaining_budget(history: &HistoryRegistry) -> usize {
+        let mut lo: usize = 0;
+        let mut hi: usize = history.limits.retained_bytes;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if let Ok(lease) = history.reserve(mid) {
+                drop(lease);
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    }
+
+    fn run_projection_scenario(mode: &str) -> (ProjectionSnapshot, u64) {
         let td = TestDir::new(&format!("proj-{mode}"));
         let shm_path = td.root.join("v1.shm");
         let k1 = [0x01; 32];
@@ -2832,7 +3036,6 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
                     false,
                 );
                 let _ack = register_epoch(&p, standard_manifest(), 0, lim);
-                // Force LS failure before workload.
                 let _ = p.invalidate(Invalidation::ResourceLimit);
                 Some(p)
             }
@@ -2898,7 +3101,9 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
             fixed_ts,
         );
 
-        let mut b_frames: Vec<Vec<u8>> = Vec::new();
+        let mut b_frames: Vec<BProjectionFrame> = Vec::new();
+        let mut order_stream_id: Option<Vec<u8>> = None;
+        let mut order_epoch_id: Option<Vec<u8>> = None;
         let mut last_raw_order_ack_sha256: Option<Vec<u8>> = None;
         let mut order_session = OrderSession::default();
         let mut history_session = HistorySession::default();
@@ -2906,54 +3111,124 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
             use prost::Message as _;
             use sha2::Digest as _;
             let raw_bytes = u.encode_to_vec();
-            let mut upd = u.as_subscribe_update();
-            // Normalize random UUIDs & wall-clock created_at in control headers so deterministic
-            // structural ACK/seq/seal/version bytes compare identically across runs.
-            upd.created_at = Some(fixed_ts);
-            if let Some(ref mut oneof) = upd.update_oneof {
-                match oneof {
-                    subscribe_update::UpdateOneof::OrderCoverageAck(a) => {
-                        last_raw_order_ack_sha256 = Some(sha2::Sha256::digest(&raw_bytes).to_vec());
-                        if let Some(c) = a.context.as_mut() {
-                            c.source_stream_id = vec![0; 16];
-                            c.source_epoch = vec![0; 16];
+            let upd = u.as_subscribe_update();
+            assert!(
+                upd.created_at.is_some(),
+                "B control frame must carry wall-clock created_at"
+            );
+            // Build canonical wire bytes by zeroing ONLY the non-deterministic per-session
+            // wall-clock timestamp (`created_at`) and random 16-byte session UUIDs (which are
+            // explicitly validated above/below), preserving every other wire byte and tag.
+            let mut canonical_upd = upd.clone();
+            canonical_upd.created_at = None;
+            match upd.update_oneof.as_ref().expect("update_oneof") {
+                subscribe_update::UpdateOneof::OrderCoverageAck(a) => {
+                    let ctx = a.context.as_ref().expect("order ctx");
+                    assert_eq!(ctx.source_stream_id.len(), 16);
+                    assert_eq!(ctx.source_epoch.len(), 16);
+                    assert_ne!(ctx.source_stream_id, vec![0u8; 16]);
+                    assert_ne!(ctx.source_epoch, vec![0u8; 16]);
+                    if order_stream_id.is_none() {
+                        order_stream_id = Some(ctx.source_stream_id.clone());
+                        order_epoch_id = Some(ctx.source_epoch.clone());
+                    }
+                    last_raw_order_ack_sha256 = Some(sha2::Sha256::digest(&raw_bytes).to_vec());
+                    if let Some(subscribe_update::UpdateOneof::OrderCoverageAck(ca)) =
+                        canonical_upd.update_oneof.as_mut()
+                    {
+                        if let Some(c) = ca.context.as_mut() {
+                            c.source_stream_id.fill(0);
+                            c.source_epoch.fill(0);
                         }
                     }
-                    subscribe_update::UpdateOneof::TrackedHistoryAck(a) => {
-                        assert_eq!(
-                            Some(a.order_coverage_ack_sha256.clone()),
-                            last_raw_order_ack_sha256,
-                            "TrackedHistoryAck must bind to exact OrderCoverageAck digest"
-                        );
-                        // Digest covers random UUID + wall-clock created_at; zero after asserting exact binding.
-                        a.order_coverage_ack_sha256 = vec![0; 32];
-                        if let Some(c) = a.context.as_mut() {
-                            c.source_stream_id = vec![0; 16];
-                            c.source_epoch = vec![0; 16];
+                    b_frames.push(BProjectionFrame::OrderCoverageAck {
+                        protocol_version: ctx.protocol_version,
+                        request_version: ctx.request_version,
+                        request_sha256: a.request_sha256.clone(),
+                        tracked_keys_sha256: a.tracked_keys_sha256.clone(),
+                        keys: a.keys.clone(),
+                        active_from_slot: a.active_from_slot,
+                        previous_epoch: a.previous_epoch.clone(),
+                        previous_epoch_seal_sha256: a.previous_epoch_seal_sha256.clone(),
+                        observed_callback_slot_high_watermark: a
+                            .observed_callback_slot_high_watermark,
+                        owner_exemption_update_sha256: a.owner_exemption_update_sha256.clone(),
+                        capabilities: a.capabilities.clone(),
+                        canonical_wire_bytes: canonical_upd.encode_to_vec(),
+                    });
+                }
+                subscribe_update::UpdateOneof::TrackedHistoryAck(a) => {
+                    let ctx = a.context.as_ref().expect("history ctx");
+                    assert_eq!(ctx.source_stream_id.len(), 16);
+                    assert_eq!(ctx.source_epoch.len(), 16);
+                    assert_ne!(ctx.source_stream_id, vec![0u8; 16]);
+                    assert_ne!(ctx.source_epoch, vec![0u8; 16]);
+                    assert_eq!(
+                        Some(a.order_coverage_ack_sha256.clone()),
+                        last_raw_order_ack_sha256,
+                        "TrackedHistoryAck must bind to exact unmodified OrderCoverageAck wire digest"
+                    );
+                    if let Some(subscribe_update::UpdateOneof::TrackedHistoryAck(ca)) =
+                        canonical_upd.update_oneof.as_mut()
+                    {
+                        if let Some(c) = ca.context.as_mut() {
+                            c.source_stream_id.fill(0);
+                            c.source_epoch.fill(0);
+                        }
+                        ca.order_coverage_ack_sha256.fill(0);
+                    }
+                    b_frames.push(BProjectionFrame::TrackedHistoryAck {
+                        protocol_version: ctx.protocol_version,
+                        request_version: ctx.request_version,
+                        request_sha256: a.request_sha256.clone(),
+                        tracked_keys_sha256: a.tracked_keys_sha256.clone(),
+                        keys: a.keys.clone(),
+                        observed_callback_slot_high_watermark: a
+                            .observed_callback_slot_high_watermark,
+                        registration_generation: a.registration_generation,
+                        previous_epoch: a.previous_epoch.clone(),
+                        previous_history_epoch_seal_sha256: a
+                            .previous_history_epoch_seal_sha256
+                            .clone(),
+                        capabilities: a.capabilities.clone(),
+                        switch_slot: a.switch_slot,
+                        source_limits: a.source_limits.clone(),
+                        canonical_wire_bytes: canonical_upd.encode_to_vec(),
+                    });
+                }
+                subscribe_update::UpdateOneof::OrderSlotSeal(s) => {
+                    let ctx = s.context.as_ref().expect("seal ctx");
+                    assert_eq!(Some(ctx.source_stream_id.clone()), order_stream_id);
+                    assert_eq!(Some(ctx.source_epoch.clone()), order_epoch_id);
+                    if let Some(subscribe_update::UpdateOneof::OrderSlotSeal(cs)) =
+                        canonical_upd.update_oneof.as_mut()
+                    {
+                        if let Some(c) = cs.context.as_mut() {
+                            c.source_stream_id.fill(0);
+                            c.source_epoch.fill(0);
                         }
                     }
-                    subscribe_update::UpdateOneof::OrderSlotSeal(s) => {
-                        if let Some(c) = s.context.as_mut() {
-                            c.source_stream_id = vec![0; 16];
-                            c.source_epoch = vec![0; 16];
-                        }
-                    }
-                    subscribe_update::UpdateOneof::TrackedAccountVersion(v) => {
-                        if let Some(c) = v.context.as_mut() {
-                            c.source_stream_id = vec![0; 16];
-                            c.source_epoch = vec![0; 16];
-                        }
-                    }
-                    subscribe_update::UpdateOneof::TrackedHistoryEpochSeal(s) => {
-                        if let Some(c) = s.context.as_mut() {
-                            c.source_stream_id = vec![0; 16];
-                            c.source_epoch = vec![0; 16];
-                        }
-                    }
-                    _ => {}
+                    b_frames.push(BProjectionFrame::OrderSlotSeal {
+                        protocol_version: ctx.protocol_version,
+                        request_version: ctx.request_version,
+                        slot: s.slot,
+                        bank_id: s.bank_id,
+                        event_count: s.event_count,
+                        first_source_seq: s.first_source_seq,
+                        last_source_seq: s.last_source_seq,
+                        ordered_events_sha256: s.ordered_events_sha256.clone(),
+                        confirmed_update_sha256: s.confirmed_update_sha256.clone(),
+                        block_meta_update_sha256: s.block_meta_update_sha256.clone(),
+                        observed_transaction_count: s.observed_transaction_count,
+                        executed_transaction_count: s.executed_transaction_count,
+                        complete_bank: s.complete_bank,
+                        canonical_wire_bytes: canonical_upd.encode_to_vec(),
+                    });
+                }
+                other => {
+                    panic!("unexpected B frame variant in projection scenario: {other:?}");
                 }
             }
-            b_frames.push(upd.encode_to_vec());
             Ok(())
         };
 
@@ -2973,7 +3248,6 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
                 &mut push_b,
             )
             .expect("history request");
-        // Also attach an independent HistoryWatch to assert retained committed-store versions & counts.
         let (hist_watch, hist_plan) = history
             .register(
                 vec![OrderKeyCoverage {
@@ -2984,6 +3258,7 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
                 100,
             )
             .expect("register history watch");
+        let b_budget_after_register = probe_history_remaining_budget(&history);
 
         // Feed deterministic bank 101 through legacy SHM v1, B history ingress, BlockMachineStorage,
         // and (if enabled) LS-B producer.
@@ -2992,7 +3267,6 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
         let bh_101 = bs58::encode([101u8; 32]).into_string();
         let bh_100 = bs58::encode([100u8; 32]).into_string();
 
-        // CreatedBank
         if let Some(ref p) = producer {
             let _ = p.on_created_bank(slot, bank_id, Some(100), now_ns() + 40_000);
         }
@@ -3005,7 +3279,6 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
             bank_id: Some(bank_id),
         })));
 
-        // Four must-have sysvars
         let clk = clock_data(slot);
         for (i, &sysvar_pk) in MUST_HAVE_SYSVAR_ACCOUNTS.iter().enumerate() {
             let data = if sysvar_pk.to_bytes() == CLOCK_SYSVAR_KEY {
@@ -3049,7 +3322,6 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
             })));
         }
 
-        // Tracked account k1 update
         let k1_data = vec![0x11, 0x22, 0x33, 0x44];
         let mut hist_ing = history.enter(slot, Some(bank_id), Some(k1), false, false, true);
         if let Some(ref p) = producer {
@@ -3092,9 +3364,9 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
         });
         hist_ing.attach(&msg_acc);
         drop(hist_ing);
+        let b_budget_after_bank_attach = probe_history_remaining_budget(&history);
         block_machine.add(Message::Account(msg_acc));
 
-        // BlockMeta
         if let Some(ref p) = producer {
             let _ = p.close_accounts(BankMeta {
                 slot,
@@ -3125,7 +3397,6 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
             ),
         )));
 
-        // Processed + Confirmed
         shm_writer.update_global_slot(slot);
         if let Some(ref p) = producer {
             let _ = p.on_processed(slot, bank_id, Some(100), now_ns() + 40_040);
@@ -3151,12 +3422,62 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
         let mut grpc_ready_blocks = Vec::new();
         while let Some((upd, frozen)) = block_machine.pop_ready_block() {
             let meta = frozen.get_block_meta();
-            grpc_ready_blocks.push((
-                upd.slot,
-                upd.bank_id,
-                frozen.messages().len(),
-                format!("{:?}:{}", upd.commitment, meta.blockhash),
-            ));
+            // Serialize the FULL gRPC message sequence in exact emission order (no lossy summary).
+            let messages_full: Vec<String> = frozen
+                .messages()
+                .iter()
+                .map(|m| match m {
+                    Message::Account(a) => format!(
+                        "Account(slot={},bank={:?},pk={},owner={},lamports={},exec={},rent={},wv={},sig={:?},data={:02x?},exempt={},ts={}:{})",
+                        a.slot,
+                        a.bank_id,
+                        a.account.pubkey,
+                        a.account.owner,
+                        a.account.lamports,
+                        a.account.executable,
+                        a.account.rent_epoch,
+                        a.account.write_version,
+                        a.account.txn_signature,
+                        &a.account.data[..],
+                        a.owner_reject_exempt,
+                        a.created_at.seconds,
+                        a.created_at.nanos
+                    ),
+                    Message::BlockMeta(bm) => format!(
+                        "BlockMeta(slot={},bank={},parent={},bh={},pbh={},tx={},ent={},ts={}:{})",
+                        bm.slot,
+                        bm.bank_id,
+                        bm.parent_slot,
+                        bm.blockhash,
+                        bm.parent_blockhash,
+                        bm.executed_transaction_count,
+                        bm.entries_count,
+                        bm.created_at.seconds,
+                        bm.created_at.nanos
+                    ),
+                    Message::Slot(s) => format!(
+                        "Slot(slot={},parent={:?},bank={:?},status={:?},ts={}:{})",
+                        s.slot,
+                        s.parent,
+                        s.bank_id,
+                        s.status,
+                        s.created_at.seconds,
+                        s.created_at.nanos
+                    ),
+                    other => format!("Other({other:?})"),
+                })
+                .collect();
+            grpc_ready_blocks.push(GrpcReadyBlockFull {
+                slot: upd.slot,
+                bank_id: upd.bank_id,
+                parent_slot: upd.parent_slot,
+                commitment: format!("{:?}", upd.commitment),
+                meta_blockhash: meta.blockhash.clone(),
+                meta_parent_blockhash: meta.parent_blockhash.clone(),
+                meta_executed_txs: meta.executed_transaction_count,
+                meta_entries: meta.entries_count,
+                messages_full,
+            });
             if upd.commitment == solana_commitment_config::CommitmentLevel::Confirmed {
                 history.authoritative((upd.slot, upd.bank_id));
                 let group = BankGroup::from_block(&frozen.get_message_block());
@@ -3208,6 +3529,7 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
                 history_session.tick(&mut push_b).expect("history tick");
             }
         }
+        let b_budget_after_complete = probe_history_remaining_budget(&history);
 
         if let Some(ref p) = producer {
             p.flush().expect("flush ls");
@@ -3221,9 +3543,20 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
             }
         }
 
-        // Compare SHM v1 raw bytes starting past header (offset 64 = offset table + account region)
-        // plus global_solana_slot.
-        let v1_raw = fs::read(&shm_path).expect("read v1 shm bytes");
+        // Compare ALL SHM v1 bytes INCLUDING the first 64 header bytes (magic, format_version,
+        // num_slots, _pad0, global_solana_slot, writer_pid, ready, _reserved), excluding ONLY
+        // the exact 8-byte `ShmHeader.writer_heartbeat` wall-clock nanosecond field (which is
+        // validated separately for non-zero monotonic progression).
+        let mut v1_raw = fs::read(&shm_path).expect("read v1 shm bytes");
+        assert!(v1_raw.len() >= std::mem::size_of::<solana_shm_accounts::layout::ShmHeader>());
+        let hb_off = std::mem::offset_of!(solana_shm_accounts::layout::ShmHeader, writer_heartbeat);
+        assert_eq!(hb_off, 32);
+        let writer_hb_ns = u64::from_le_bytes(
+            v1_raw[hb_off..hb_off + 8]
+                .try_into()
+                .expect("8-byte writer_heartbeat"),
+        );
+        v1_raw[hb_off..hb_off + 8].fill(0);
         let v1_reader =
             solana_shm_accounts::reader::ShmReader::open(shm_path.to_str().expect("path"))
                 .expect("open v1 reader");
@@ -3231,30 +3564,43 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
         drop(order_session);
         drop(history_session);
         drop(hist_watch);
+        let b_budget_after_drop = probe_history_remaining_budget(&history);
 
-        ProjectionSnapshot {
-            shm_v1_account_region: v1_raw[64..].to_vec(),
-            shm_v1_global_slot: global_slot,
-            grpc_ready_blocks,
-            b_wire_frames: b_frames,
-            b_history_enabled_after_close: history.enabled(),
-        }
+        (
+            ProjectionSnapshot {
+                shm_v1_bytes_except_heartbeat: v1_raw,
+                shm_v1_global_slot: global_slot,
+                grpc_ready_blocks,
+                b_frames,
+                b_budget_after_register,
+                b_budget_after_bank_attach,
+                b_budget_after_complete,
+                b_budget_after_drop,
+                b_history_enabled_after_close: history.enabled(),
+            },
+            writer_hb_ns,
+        )
     }
 
-    let off = run_projection_scenario("off");
-    let on = run_projection_scenario("on");
-    let failed = run_projection_scenario("failed");
+    let (off, off_hb) = run_projection_scenario("off");
+    let (on, on_hb) = run_projection_scenario("on");
+    let (failed, failed_hb) = run_projection_scenario("failed");
 
+    assert!(off_hb > 0, "SHM v1 writer_heartbeat must be non-zero");
+    assert!(
+        on_hb >= off_hb && failed_hb >= on_hb,
+        "SHM v1 writer_heartbeat must progress monotonically: off={off_hb} on={on_hb} failed={failed_hb}"
+    );
     assert!(!off.grpc_ready_blocks.is_empty());
-    assert!(!off.b_wire_frames.is_empty());
+    assert!(!off.b_frames.is_empty());
     assert_eq!(off.shm_v1_global_slot, 101);
     assert_eq!(
         off, on,
-        "LS ON must preserve legacy SHM v1 bytes, gRPC sequence, and CONFIRMED B projections byte-for-byte"
+        "LS ON must preserve ALL SHM v1 bytes (incl. header fields/padding), FULL gRPC message sequence, and FULL B ACK/wire/budgets"
     );
     assert_eq!(
         off, failed,
-        "LS FAILED must preserve legacy SHM v1 bytes, gRPC sequence, and CONFIRMED B projections byte-for-byte"
+        "LS FAILED must preserve ALL SHM v1 bytes (incl. header fields/padding), FULL gRPC message sequence, and FULL B ACK/wire/budgets"
     );
 }
 
@@ -5189,4 +5535,239 @@ fn p1_15_finish_baseline_ack_and_first_generation_normalization_verifiable() {
     owner
         .release_pin(ack.coverage.coverage_epoch, pin1.pin_id)
         .expect("release pin 1");
+}
+
+#[test]
+fn p1_10_ipc_reader_quota_lifecycle_ack_eligibility_epoch_isolation_and_frame_cap() {
+    let td = TestDir::new("p110-ipc-sessions");
+    let producer = start_producer(
+        &td,
+        93,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        true,
+    );
+    producer.observe_callback(97);
+    let manifest = standard_manifest();
+    let src_digest = producer.registry().source_digest();
+
+    // 1. Register via IPC owner with a negotiated LOWER control_frame_bytes = 2048 (< 16 MiB server cap).
+    let mut negotiated = Limits::hard_limits();
+    negotiated.control_frame_bytes = 2048;
+    let mut owner =
+        IpcControlClient::connect(&td.sock_path, Duration::from_secs(5)).expect("owner conn");
+    let (_src, _lims) = owner.hello().expect("owner hello");
+    let ack = owner
+        .register_manifest(src_digest, 0, negotiated, &manifest)
+        .expect("owner register with lower frame cap");
+    let ep = ack.coverage.coverage_epoch;
+    assert_eq!(ack.limits.control_frame_bytes, 2048);
+
+    // 2. Pin before owner receives FinishBaseline Ready ACK MUST fail with NotReady (P1-10).
+    {
+        let mut early_reader =
+            IpcControlClient::connect(&td.sock_path, Duration::from_secs(5)).expect("early reader");
+        early_reader.hello().expect("early reader hello");
+        let (code, _) = early_reader
+            .pin(ep, src_digest, 1, [0u8; 32])
+            .expect_err("Pin before owner Ready ACK must be rejected");
+        assert_eq!(code, IpcErrorCode::NotReady);
+    }
+
+    // Complete 98 -> 99 -> 100 and submit baseline via owner.
+    let t0 = now_ns();
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
+    complete_bank_events(
+        &producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            42,
+            true,
+            9,
+            &[0x00, 0x01, 0xfe],
+            11,
+            None,
+        )],
+        0,
+        0,
+        true,
+        t0 + 10_000,
+    );
+    complete_bank_events(
+        &producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 20_000,
+    );
+
+    // 3. GetBankAnchor with wrong epoch MUST fail with CoverageChanged (P1-10).
+    {
+        let (code, _) = owner
+            .get_bank_anchor(ep + 99, 98)
+            .expect_err("GetBankAnchor with wrong epoch must fail");
+        assert_eq!(code, IpcErrorCode::CoverageChanged);
+        // Valid epoch succeeds.
+        let anchor = owner
+            .get_bank_anchor(ep, 98)
+            .expect("GetBankAnchor with matching epoch");
+        assert_eq!(anchor.bank.slot, 98);
+    }
+
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        98,
+        98,
+        98,
+        0,
+        &manifest[0..1],
+        &[Some(([0x02; 32], 41, true, 9, vec![0x00, 0x01, 0xfd]))],
+    );
+    let b1 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        1,
+        99,
+        99,
+        98,
+        1,
+        &manifest[1..2],
+        &[None],
+    );
+    let b2 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        2,
+        99,
+        99,
+        98,
+        2,
+        &manifest[2..3],
+        &[Some((SYSVAR_OWNER, 1, false, 0, clock_data(99)))],
+    );
+    let owned_batches = vec![
+        OwnedBaselineBatch {
+            record: b0.record,
+            raw_request: b0.raw_request.clone(),
+            raw_response: b0.raw_response.clone(),
+        },
+        OwnedBaselineBatch {
+            record: b1.record,
+            raw_request: b1.raw_request.clone(),
+            raw_response: b1.raw_response.clone(),
+        },
+        OwnedBaselineBatch {
+            record: b2.record,
+            raw_request: b2.raw_request.clone(),
+            raw_response: b2.raw_response.clone(),
+        },
+    ];
+    let baseline_digest = compute_baselines_digest(&owned_batches).expect("baseline digest");
+    owner.submit_baseline_batch(ep, &b0).expect("sub b0");
+    owner.submit_baseline_batch(ep, &b1).expect("sub b1");
+    owner.submit_baseline_batch(ep, &b2).expect("sub b2");
+    let ready = owner
+        .finish_baseline(ep, ack.coverage.ack_digest, 3, baseline_digest)
+        .expect("finish baseline");
+    assert_eq!(ready.first_generation, 1);
+
+    // 4. Five resident readers taking turns pinning & releasing: the 5th resident reader MUST be
+    // rejected with ResourceLimit because reader quota binds to connection lifetime (P1-10).
+    let mut readers: Vec<IpcControlClient> = (0..5)
+        .map(|_| {
+            let mut r =
+                IpcControlClient::connect(&td.sock_path, Duration::from_secs(5)).expect("reader");
+            r.hello().expect("reader hello");
+            r
+        })
+        .collect();
+    for (idx, r) in readers[..4].iter_mut().enumerate() {
+        let pin = r
+            .pin(ep, src_digest, 1, ready.publication_id)
+            .unwrap_or_else(|e| panic!("reader {idx} pin failed: {e:?}"));
+        // ReleasePin with WRONG epoch must fail with CoverageChanged while keeping the pin intact!
+        let (wrong_code, _) = r
+            .release_pin(ep + 7, pin.pin_id)
+            .expect_err("ReleasePin with wrong epoch must fail");
+        assert_eq!(wrong_code, IpcErrorCode::CoverageChanged);
+        // ReleasePin with matching epoch succeeds, yet reader stays counted for its connection lifetime.
+        r.release_pin(ep, pin.pin_id)
+            .expect("release pin with correct epoch");
+    }
+    let (fifth_code, _) = readers[4]
+        .pin(ep, src_digest, 1, ready.publication_id)
+        .expect_err("5th resident reader must be rejected even after readers 1..4 released pins");
+    assert_eq!(fifth_code, IpcErrorCode::ResourceLimit);
+
+    // Closing reader 0 frees its connection slot so reader 4 can now pin.
+    readers[0].close(ep).expect("close reader 0");
+    std::thread::sleep(Duration::from_millis(10));
+    let pin5 = readers[4]
+        .pin(ep, src_digest, 1, ready.publication_id)
+        .expect("5th reader succeeds after reader 0 closes");
+    readers[4]
+        .release_pin(ep, pin5.pin_id)
+        .expect("release pin5");
+
+    // 5. Unregistered connection triggering control budget overflow MUST NOT spend the existing
+    // owner's epoch budget or revoke the owner (P1-10).
+    {
+        let mut rogue =
+            IpcControlClient::connect(&td.sock_path, Duration::from_secs(5)).expect("rogue conn");
+        // Send a huge payload (> FIXED_CONTROL_QUEUE_BYTES = 1 MiB, within 16 MiB server frame limit)
+        // on an unassigned connection.
+        let oversized_ctrl =
+            (yellowstone_grpc_geyser::publication::budget::FIXED_CONTROL_QUEUE_BYTES + 1024) as u64;
+        let hdr = make_ipc_header(IpcOpcode::Hello.as_u16(), 1, oversized_ctrl, 0);
+        let (resp_hdr, resp_payload) = rogue.send_raw_frame(&hdr, &[]).expect("rogue error frame");
+        assert_eq!(resp_hdr.opcode, 0xffff);
+        let (code, _) =
+            solana_shm_accounts::publication::control::decode_ipc_error_payload(&resp_payload)
+                .expect("decode rogue err");
+        assert_eq!(code, IpcErrorCode::ResourceLimit);
+    }
+    // Existing owner epoch MUST still be Ready and untouched!
+    let snap_after_rogue = producer.control_snapshot().expect("ctrl");
+    assert_eq!(snap_after_rogue.state, Some(ControlState::Ready));
+    assert_eq!(snap_after_rogue.fatal_code, 0);
+
+    // 6. Negotiated lower frame limit (2048 bytes) MUST be enforced continuously on the owner
+    // connection after registration (input > 2048 - 48 = 2000 bytes rejected with InvalidRequest).
+    {
+        // Next request_id on `owner` is after: hello(1), register(2), get_anchor_err(3),
+        // get_anchor_ok(4), sub0(5), sub1(6), sub2(7), finish(8) -> next is 9.
+        let over_negotiated_hdr = make_ipc_header(IpcOpcode::PollReady.as_u16(), 9, 2048, ep);
+        let (resp_hdr, resp_payload) = owner
+            .send_raw_frame(&over_negotiated_hdr, &[])
+            .expect("over negotiated frame error");
+        assert_eq!(resp_hdr.opcode, 0xffff);
+        let (code, _) =
+            solana_shm_accounts::publication::control::decode_ipc_error_payload(&resp_payload)
+                .expect("decode negotiated limit error");
+        assert_eq!(code, IpcErrorCode::InvalidRequest);
+    }
 }

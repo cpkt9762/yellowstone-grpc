@@ -253,7 +253,7 @@ impl Drop for PublicationIpcServer {
 enum SessionRole {
     Unassigned,
     Owner(u64),
-    Reader,
+    Reader { epoch: u64, ack_digest: [u8; 32] },
 }
 
 fn handle_connection(
@@ -270,7 +270,8 @@ fn handle_connection(
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
 
     let registry = backend.registry();
-    let max_frame_bytes = registry.configured_limits().control_frame_bytes;
+    let configured_max_frame_bytes = registry.configured_limits().control_frame_bytes;
+    let mut effective_max_frame_bytes = configured_max_frame_bytes;
     let expected_uid = registry.consumer_uid();
 
     match peer_effective_uid(&stream) {
@@ -283,7 +284,7 @@ fn handle_connection(
                 0,
                 0,
                 &payload,
-                max_frame_bytes,
+                configured_max_frame_bytes,
             );
             return;
         }
@@ -295,28 +296,35 @@ fn handle_connection(
     let mut role = SessionRole::Unassigned;
 
     while !shutdown.load(Ordering::Acquire) {
-        let hdr = match read_header_idle_tolerant(&mut stream, max_frame_bytes) {
+        // P1-10: continuously enforce the negotiated lower frame limit once bound to an epoch.
+        let hdr = match read_header_idle_tolerant(&mut stream, effective_max_frame_bytes) {
             Ok(Some(h)) => h,
             Ok(None) => continue,
             Err(PublicationError::UnsupportedFormat { .. }) => {
+                if matches!(role, SessionRole::Owner(_)) {
+                    backend.on_owner_closed(session_id, Invalidation::SourceGap);
+                }
                 let _ = send_error(
                     &mut stream,
                     0,
                     0,
                     IpcErrorCode::UnsupportedFormat,
                     "invalid ipc header magic or version",
-                    max_frame_bytes,
+                    effective_max_frame_bytes,
                 );
                 break;
             }
             Err(PublicationError::InvalidLength { .. }) => {
+                if matches!(role, SessionRole::Owner(_)) {
+                    backend.on_owner_closed(session_id, Invalidation::SourceGap);
+                }
                 let _ = send_error(
                     &mut stream,
                     0,
                     0,
                     IpcErrorCode::InvalidRequest,
                     "ipc frame length exceeds control_frame_bytes",
-                    max_frame_bytes,
+                    effective_max_frame_bytes,
                 );
                 break;
             }
@@ -333,7 +341,7 @@ fn handle_connection(
                 hdr.coverage_epoch,
                 IpcErrorCode::InvalidRequest,
                 "request_id must increment strictly by 1 starting at 1",
-                max_frame_bytes,
+                effective_max_frame_bytes,
             );
             break;
         }
@@ -352,7 +360,7 @@ fn handle_connection(
                 hdr.coverage_epoch,
                 IpcErrorCode::InvalidRequest,
                 "unknown ipc opcode",
-                max_frame_bytes,
+                effective_max_frame_bytes,
             );
             break;
         };
@@ -364,13 +372,18 @@ fn handle_connection(
                 hdr.coverage_epoch,
                 IpcErrorCode::InvalidRequest,
                 "payload length overflow",
-                max_frame_bytes,
+                effective_max_frame_bytes,
             );
             break;
         };
 
-        // Pre-read budget charge: SubmitBaselineBatch charges baseline_raw_bytes BEFORE reading
-        // socket body (§2.1.6); other opcodes use the independent 1 MiB control queue reserve.
+        // Pre-read budget charge (P1-10):
+        // - Unassigned connections MUST NOT consume an existing epoch's control budget or revoke
+        //   an existing owner; they are bounded independently by `effective_max_frame_bytes` and
+        //   the per-connection single in-flight request limit.
+        // - SubmitBaselineBatch (owner-only) charges `baseline_raw_bytes` BEFORE reading body.
+        // - Other owner requests charge the active epoch's 1 MiB control queue reserve.
+        // - Reader requests are isolated from revoking the owner epoch.
         let mut baseline_raw_ticket: Option<BudgetTicket> = None;
         let mut control_tickets: Option<(BudgetTicket, BudgetTicket)> = None;
 
@@ -382,7 +395,7 @@ fn handle_connection(
                     hdr.coverage_epoch,
                     IpcErrorCode::CoverageChanged,
                     "no active epoch for SubmitBaselineBatch",
-                    max_frame_bytes,
+                    effective_max_frame_bytes,
                 );
                 break;
             };
@@ -395,7 +408,7 @@ fn handle_connection(
                     hdr.coverage_epoch,
                     IpcErrorCode::InvalidRequest,
                     "SubmitBaselineBatch requires active owner session and matching epoch",
-                    max_frame_bytes,
+                    effective_max_frame_bytes,
                 );
                 break;
             }
@@ -410,32 +423,54 @@ fn handle_connection(
                         hdr.coverage_epoch,
                         IpcErrorCode::ResourceLimit,
                         "baseline_raw_bytes budget exhausted before reading frame",
-                        max_frame_bytes,
+                        effective_max_frame_bytes,
                     );
                     break;
                 }
             }
-        } else if let Some(active) = registry.active_epoch() {
+        } else if let SessionRole::Owner(owner_ep) = role {
+            if let Some(active) = registry.active_epoch() {
+                if active.coverage_epoch == owner_ep {
+                    let ctrl_bytes = hdr
+                        .payload_len
+                        .saturating_add(IPC_HEADER_LEN as u64)
+                        .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES);
+                    let job_res = active.budgets.control_queue_jobs.reserve(1);
+                    let byte_res = active.budgets.control_queue_bytes.reserve(ctrl_bytes);
+                    match (job_res, byte_res) {
+                        (Ok(jt), Ok(bt)) => control_tickets = Some((jt, bt)),
+                        _ => {
+                            active.invalidate(Invalidation::ResourceLimit);
+                            let _ = send_error(
+                                &mut stream,
+                                hdr.request_id,
+                                hdr.coverage_epoch,
+                                IpcErrorCode::ResourceLimit,
+                                "control queue budget exhausted",
+                                effective_max_frame_bytes,
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Unassigned or Reader connection: enforce an isolated per-connection control cap
+            // without touching the owner epoch's budget or revoking the owner (P1-10).
             let ctrl_bytes = hdr
                 .payload_len
                 .saturating_add(IPC_HEADER_LEN as u64)
                 .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES);
-            let job_res = active.budgets.control_queue_jobs.reserve(1);
-            let byte_res = active.budgets.control_queue_bytes.reserve(ctrl_bytes);
-            match (job_res, byte_res) {
-                (Ok(jt), Ok(bt)) => control_tickets = Some((jt, bt)),
-                _ => {
-                    active.invalidate(Invalidation::ResourceLimit);
-                    let _ = send_error(
-                        &mut stream,
-                        hdr.request_id,
-                        hdr.coverage_epoch,
-                        IpcErrorCode::ResourceLimit,
-                        "control queue budget exhausted",
-                        max_frame_bytes,
-                    );
-                    break;
-                }
+            if ctrl_bytes > crate::publication::budget::FIXED_CONTROL_QUEUE_BYTES {
+                let _ = send_error(
+                    &mut stream,
+                    hdr.request_id,
+                    hdr.coverage_epoch,
+                    IpcErrorCode::ResourceLimit,
+                    "unregistered or reader control request exceeds control queue budget",
+                    effective_max_frame_bytes,
+                );
+                break;
             }
         }
 
@@ -451,10 +486,10 @@ fn handle_connection(
             &backend,
             &mut hello_done,
             &mut role,
+            &mut effective_max_frame_bytes,
             hdr,
             payload,
             baseline_raw_ticket,
-            max_frame_bytes,
         );
         drop(control_tickets);
         if !keep_open {
@@ -466,7 +501,7 @@ fn handle_connection(
         SessionRole::Owner(_) => {
             backend.on_owner_closed(session_id, Invalidation::SourceChanged);
         }
-        SessionRole::Reader => {
+        SessionRole::Reader { .. } => {
             backend.on_reader_disconnected(session_id);
         }
         SessionRole::Unassigned => {}
@@ -480,11 +515,12 @@ fn dispatch_request(
     backend: &Arc<dyn IpcBackend>,
     hello_done: &mut bool,
     role: &mut SessionRole,
+    effective_max_frame_bytes: &mut u64,
     hdr: IpcFrameHeader,
     payload: Vec<u8>,
     baseline_raw_ticket: Option<BudgetTicket>,
-    max_frame_bytes: u64,
 ) -> bool {
+    let max_frame_bytes = *effective_max_frame_bytes;
     let registry = backend.registry();
     let Ok(opcode) = IpcOpcode::from_u16(hdr.opcode) else {
         return false;
@@ -559,6 +595,8 @@ fn dispatch_request(
                 Ok(ack) => {
                     let epoch = ack.coverage.coverage_epoch;
                     *role = SessionRole::Owner(epoch);
+                    // P1-10: continuously enforce the negotiated lower frame limit for this session.
+                    *effective_max_frame_bytes = ack.limits.control_frame_bytes;
                     let resp = encode_register_ack_payload(&ack);
                     write_ipc_frame(
                         stream,
@@ -566,7 +604,7 @@ fn dispatch_request(
                         hdr.request_id,
                         epoch,
                         &resp,
-                        max_frame_bytes,
+                        *effective_max_frame_bytes,
                     )
                     .is_ok()
                 }
@@ -801,9 +839,6 @@ fn dispatch_request(
                 );
                 return false;
             }
-            if *role == SessionRole::Unassigned {
-                *role = SessionRole::Reader;
-            }
             let mut src_digest = [0u8; 32];
             src_digest.copy_from_slice(&payload[0..32]);
             let gen_num = u64::from_le_bytes([
@@ -841,8 +876,45 @@ fn dispatch_request(
                 );
                 return true;
             }
+            // P1-10: if this connection is already bound to a specific epoch/ACK, reject cross-epoch reuse.
+            match *role {
+                SessionRole::Owner(ep) if ep != active.coverage_epoch => {
+                    let _ = send_error(
+                        stream,
+                        hdr.request_id,
+                        hdr.coverage_epoch,
+                        IpcErrorCode::CoverageChanged,
+                        "owner session epoch mismatch on Pin",
+                        max_frame_bytes,
+                    );
+                    return true;
+                }
+                SessionRole::Reader { epoch, ack_digest }
+                    if epoch != active.coverage_epoch
+                        || ack_digest != active.coverage.ack_digest =>
+                {
+                    let _ = send_error(
+                        stream,
+                        hdr.request_id,
+                        hdr.coverage_epoch,
+                        IpcErrorCode::CoverageChanged,
+                        "reader session bound to a different owner-approved epoch",
+                        max_frame_bytes,
+                    );
+                    return true;
+                }
+                _ => {}
+            }
             match active.pin_generation(session_id, &src_digest, gen_num, &pub_id) {
                 Ok(ack) => {
+                    if *role == SessionRole::Unassigned {
+                        *role = SessionRole::Reader {
+                            epoch: active.coverage_epoch,
+                            ack_digest: active.coverage.ack_digest,
+                        };
+                    }
+                    // P1-10: enforce this epoch's negotiated frame limit on reader sessions too.
+                    *effective_max_frame_bytes = active.limits.control_frame_bytes;
                     let mut out = [0u8; 56];
                     out[0..8].copy_from_slice(&ack.pin_id.to_le_bytes());
                     out[8..16].copy_from_slice(&ack.generation.to_le_bytes());
@@ -854,7 +926,7 @@ fn dispatch_request(
                         hdr.request_id,
                         hdr.coverage_epoch,
                         &out,
-                        max_frame_bytes,
+                        *effective_max_frame_bytes,
                     )
                     .is_ok()
                 }
@@ -874,6 +946,17 @@ fn dispatch_request(
         }
 
         IpcOpcode::ReleasePin => {
+            if !*hello_done {
+                let _ = send_error(
+                    stream,
+                    hdr.request_id,
+                    hdr.coverage_epoch,
+                    IpcErrorCode::InvalidRequest,
+                    "Hello required before ReleasePin",
+                    max_frame_bytes,
+                );
+                return false;
+            }
             if payload.len() != 8 {
                 let _ = send_error(
                     stream,
@@ -894,12 +977,42 @@ fn dispatch_request(
                     stream,
                     hdr.request_id,
                     hdr.coverage_epoch,
-                    IpcErrorCode::UnknownPin,
+                    IpcErrorCode::CoverageChanged,
                     "no active coverage epoch",
                     max_frame_bytes,
                 );
                 return true;
             };
+            // P1-10: ReleasePin must validate coverage_epoch matches both active epoch and session role.
+            if hdr.coverage_epoch != active.coverage_epoch {
+                let _ = send_error(
+                    stream,
+                    hdr.request_id,
+                    hdr.coverage_epoch,
+                    IpcErrorCode::CoverageChanged,
+                    "ReleasePin coverage_epoch mismatch",
+                    max_frame_bytes,
+                );
+                return true;
+            }
+            let session_epoch_matches = match *role {
+                SessionRole::Owner(ep) => ep == hdr.coverage_epoch,
+                SessionRole::Reader { epoch, ack_digest } => {
+                    epoch == hdr.coverage_epoch && ack_digest == active.coverage.ack_digest
+                }
+                SessionRole::Unassigned => false,
+            };
+            if !session_epoch_matches {
+                let _ = send_error(
+                    stream,
+                    hdr.request_id,
+                    hdr.coverage_epoch,
+                    IpcErrorCode::CoverageChanged,
+                    "ReleasePin session not bound to requested epoch",
+                    max_frame_bytes,
+                );
+                return true;
+            }
             match active.release_pin(session_id, pin_id) {
                 Ok(()) => write_ipc_frame(
                     stream,
@@ -943,7 +1056,7 @@ fn dispatch_request(
                     backend.on_owner_closed(session_id, Invalidation::SourceChanged);
                     *role = SessionRole::Unassigned;
                 }
-                SessionRole::Reader => {
+                SessionRole::Reader { .. } => {
                     backend.on_reader_disconnected(session_id);
                     *role = SessionRole::Unassigned;
                 }
@@ -982,6 +1095,54 @@ fn dispatch_request(
                     max_frame_bytes,
                 );
                 return false;
+            }
+            // P1-10: GetBankAnchor must validate coverage_epoch against active epoch and session role.
+            let Some(active) = registry.active_epoch() else {
+                let _ = send_error(
+                    stream,
+                    hdr.request_id,
+                    hdr.coverage_epoch,
+                    IpcErrorCode::CoverageChanged,
+                    "no active coverage epoch for GetBankAnchor",
+                    max_frame_bytes,
+                );
+                return true;
+            };
+            if hdr.coverage_epoch == 0 || hdr.coverage_epoch != active.coverage_epoch {
+                let _ = send_error(
+                    stream,
+                    hdr.request_id,
+                    hdr.coverage_epoch,
+                    IpcErrorCode::CoverageChanged,
+                    "GetBankAnchor coverage_epoch mismatch",
+                    max_frame_bytes,
+                );
+                return true;
+            }
+            match *role {
+                SessionRole::Owner(ep) if ep != hdr.coverage_epoch => {
+                    let _ = send_error(
+                        stream,
+                        hdr.request_id,
+                        hdr.coverage_epoch,
+                        IpcErrorCode::CoverageChanged,
+                        "GetBankAnchor owner epoch mismatch",
+                        max_frame_bytes,
+                    );
+                    return true;
+                }
+                SessionRole::Reader { epoch, .. } if epoch != hdr.coverage_epoch => {
+                    let _ = send_error(
+                        stream,
+                        hdr.request_id,
+                        hdr.coverage_epoch,
+                        IpcErrorCode::CoverageChanged,
+                        "GetBankAnchor reader epoch mismatch",
+                        max_frame_bytes,
+                    );
+                    return true;
+                }
+                _ => {}
             }
             let slot = u64::from_le_bytes([
                 payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
@@ -1433,6 +1594,7 @@ impl IpcControlClient {
                     .map_err(map_pub_err_to_ipc)?,
             );
         }
+        self.max_frame_bytes = limits.control_frame_bytes;
         Ok(RegistrationAck {
             source,
             limits,

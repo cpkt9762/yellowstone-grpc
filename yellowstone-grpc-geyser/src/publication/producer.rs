@@ -1144,6 +1144,8 @@ fn finish_baseline_in_worker(
     st.baseline.release_decoded_accounts();
     st.bank_mgr.mark_normalization_chain(&full_chain);
     st.bank_mgr.mark_published_bank(f_key);
+    // P1-10: mark this epoch owner-approved Ready so authorized readers may now Pin.
+    st.epoch.mark_owner_ready_approved();
     let ready_ack = ReadyAck {
         coverage,
         first_generation: identity.generation,

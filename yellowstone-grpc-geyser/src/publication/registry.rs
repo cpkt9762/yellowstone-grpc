@@ -209,6 +209,7 @@ pub struct ActiveEpoch {
     pub(crate) pins: Mutex<PinRegistryState>,
     revoked: AtomicBool,
     ready: AtomicBool,
+    owner_ready_approved: AtomicBool,
 }
 
 impl ActiveEpoch {
@@ -221,6 +222,19 @@ impl ActiveEpoch {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire) && !self.is_revoked()
+    }
+
+    /// Returns whether the owner has completed registration and received an approved Ready ACK
+    /// (P1-10: reader Pin eligibility is tied to this owner-approved ACK).
+    #[must_use]
+    pub fn is_owner_ready_approved(&self) -> bool {
+        self.owner_ready_approved.load(Ordering::Acquire) && self.is_ready()
+    }
+
+    pub(crate) fn mark_owner_ready_approved(&self) {
+        if !self.is_revoked() {
+            self.owner_ready_approved.store(true, Ordering::Release);
+        }
     }
 
     /// Returns the single authoritative first-rejection reason recorded in shared `control.shm`.
@@ -273,6 +287,7 @@ impl ActiveEpoch {
         let rev = self.control.invalidate(reason);
         self.revoked.store(true, Ordering::Release);
         self.ready.store(false, Ordering::Release);
+        self.owner_ready_approved.store(false, Ordering::Release);
         if let Ok(mut guard) = self.pins.try_lock() {
             guard.revoked = true;
             if guard.fatal_reason.is_none() {
@@ -528,7 +543,14 @@ impl ActiveEpoch {
         if *req_source_digest != guard.source_digest {
             return Err(PublicationError::SourceMismatch);
         }
+        // P1-10: reader Pin eligibility requires the owner-approved Ready ACK for this epoch.
+        if !self.is_owner_ready_approved() {
+            return Err(PublicationError::NotReady {
+                state: snap.state_raw,
+            });
+        }
 
+        // P1-10: reader quota binds to the connection lifetime, NOT to the last ReleasePin.
         let is_new_reader = !guard.active_readers.contains_key(&session_id);
         if is_new_reader && (guard.active_readers.len() as u64) >= guard.limits.readers {
             return Err(PublicationError::ResourceLimit {
@@ -588,9 +610,9 @@ impl ActiveEpoch {
         }
         if let Some(count) = guard.active_readers.get_mut(&session_id) {
             *count = count.saturating_sub(1);
-            if *count == 0 {
-                guard.active_readers.remove(&session_id);
-            }
+            // P1-10: keep `session_id` registered in `active_readers` for the lifetime of the
+            // connection (removed only in `release_reader_session` on Close / disconnect) so
+            // resident readers cannot exceed `limits.readers` by taking turns pinning.
         }
         Ok(())
     }
@@ -674,6 +696,7 @@ impl ActiveEpoch {
         let _ = self.control.invalidate(Invalidation::ResourceLimit);
         self.revoked.store(true, Ordering::Release);
         self.ready.store(false, Ordering::Release);
+        self.owner_ready_approved.store(false, Ordering::Release);
         guard.revoked = true;
         if guard.fatal_reason.is_none() {
             guard.fatal_reason = self.fatal_reason().or(Some(Invalidation::ResourceLimit));
@@ -1151,6 +1174,7 @@ impl PublicationRegistry {
             pins: Mutex::new(PinRegistryState::new(self.source_digest, negotiated_limits)),
             revoked: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            owner_ready_approved: AtomicBool::new(false),
         });
         let intake =
             EpochIntake::from_prepared_channels(Arc::clone(&active), intake_tx, control_tx);
