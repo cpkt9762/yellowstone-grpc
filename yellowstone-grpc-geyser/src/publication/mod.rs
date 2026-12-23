@@ -17,6 +17,7 @@ pub use registry::{
     ActiveEpoch, PublicationRegistry, PublicationRegistryConfig, RegisterManifest, RegistrationAck,
 };
 
+#[cfg(not(target_os = "linux"))]
 use std::sync::LazyLock;
 
 use solana_shm_accounts::publication::control::monotonic_now_ns;
