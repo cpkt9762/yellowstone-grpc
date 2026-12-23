@@ -460,7 +460,11 @@ fn make_rpc_baseline_batch(
 }
 
 fn now_ns() -> u64 {
-    monotonic_now_ns().expect("read monotonic clock")
+    // Anchor synthetic callback timestamps 1ms in the past so small positive test offsets
+    // (+10_000..+60_000ns) never outpace the worker's real CLOCK_MONOTONIC seal timestamp.
+    monotonic_now_ns()
+        .expect("read monotonic clock")
+        .saturating_sub(1_000_000)
 }
 
 /// Helper: registers `standard_manifest`, completes rooted banks 98 -> 99 -> 100, submits
@@ -3363,4 +3367,129 @@ fn ipc_rejects_bad_peer_frame_path_and_request_order() {
     let (src, _lims) = clean.hello().expect("clean hello");
     assert_eq!(src.source_uuid, producer.registry().source().source_uuid);
     assert!(producer.active_epoch().is_none());
+}
+
+#[test]
+fn heartbeat_default_is_100ms_and_encoding_preserves_resource_limit_classification() {
+    // Review §4 / §2.1.6: default heartbeat interval must be exactly 100ms.
+    assert_eq!(
+        ProducerTimingConfig::default().heartbeat_interval_ns,
+        100_000_000
+    );
+
+    // Review §4 / P1-14: encoding / verification failure caused by publication_file_bytes limit
+    // must keep ResourceLimit classification instead of collapsing into SourceConflict.
+    let td = TestDir::new("enc-reslim");
+    let mut lim = Limits::hard_limits();
+    lim.publication_file_bytes = 4096; // too small for full BootstrapRoot (8192 bytes)
+    let producer = start_producer(
+        &td,
+        73,
+        lim,
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    producer.observe_callback(97);
+    let ack = register_epoch(&producer, standard_manifest(), 0, lim);
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        now_ns() + 10_000,
+    );
+    complete_bank_events(
+        &producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            42,
+            true,
+            9,
+            &[0x00, 0x01, 0xfe],
+            11,
+            None,
+        )],
+        0,
+        0,
+        true,
+        now_ns() + 20_000,
+    );
+    complete_bank_events(
+        &producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        now_ns() + 30_000,
+    );
+    let manifest = standard_manifest();
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        98,
+        98,
+        98,
+        0,
+        &manifest[0..1],
+        &[Some(([0x02; 32], 41, true, 9, vec![0x00, 0x01, 0xfd]))],
+    );
+    let b1 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        1,
+        99,
+        99,
+        98,
+        1,
+        &manifest[1..2],
+        &[None],
+    );
+    let b2 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        2,
+        99,
+        99,
+        98,
+        2,
+        &manifest[2..3],
+        &[Some((SYSVAR_OWNER, 1, false, 0, clock_data(99)))],
+    );
+    for batch in [b0, b1, b2] {
+        producer.submit_baseline(batch).expect("submit baseline");
+    }
+    let err = producer
+        .finish_baseline()
+        .expect_err("oversized page must fail with ResourceLimit, not SourceConflict");
+    assert!(
+        matches!(
+            err,
+            PublicationError::ResourceLimit { .. }
+                | PublicationError::Revoked {
+                    reason: Invalidation::ResourceLimit,
+                    ..
+                }
+        ),
+        "expected ResourceLimit classification, got: {err:?}"
+    );
+    let snap = producer.control_snapshot().expect("ctrl");
+    assert_eq!(snap.state, Some(ControlState::Invalid));
+    assert_eq!(snap.fatal_code, Invalidation::ResourceLimit.code());
+    assert_eq!(snap.latest_generation, 0);
 }

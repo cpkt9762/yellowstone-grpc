@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use crossbeam_channel::{Receiver, Sender};
-use solana_shm_accounts::publication::codec::{CompletionEvidence, PublicationEvidence};
+use solana_shm_accounts::publication::codec::{
+    CompletionFacts, PublicationInputs, VerifiedCompletion, VerifiedPublication,
+};
 use solana_shm_accounts::publication::control::{monotonic_now_ns, ControlSnapshot};
 use solana_shm_accounts::publication::identity::{
     CompletionRecord, KeyCountRecord, OwnedAccountRecord, OwnedBaselineBatch, PublicationIdentity,
@@ -18,9 +20,7 @@ use solana_shm_accounts::publication::identity::{
 use solana_shm_accounts::publication::layout::{
     CompletionKind, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
 };
-use solana_shm_accounts::publication::{
-    Invalidation, IpcErrorCode, PublicationError, PublicationWriter,
-};
+use solana_shm_accounts::publication::{Invalidation, IpcErrorCode, PublicationError};
 
 use crate::publication::bank::{
     BankKey, BankManager, DEFAULT_COMPLETION_DEADLINE_NS, DEFAULT_FENCE_DRAIN_DEADLINE_NS,
@@ -32,7 +32,8 @@ use crate::publication::ingress::{
     IntakeEvent, ReconstructionReceipt,
 };
 use crate::publication::protocol::{
-    map_pub_err_to_ipc, BankAnchorAck, BaselineBatch, IpcBackend, PublicationIpcServer, ReadyAck,
+    invalidation_for_pub_err, map_pub_err_to_ipc, BankAnchorAck, BaselineBatch, IpcBackend,
+    PublicationIpcServer, ReadyAck,
 };
 use crate::publication::registry::{
     ActiveEpoch, PublicationRegistry, PublicationRegistryConfig, RegisterManifest, RegistrationAck,
@@ -51,7 +52,7 @@ impl Default for ProducerTimingConfig {
         Self {
             completion_deadline_ns: DEFAULT_COMPLETION_DEADLINE_NS,
             fence_drain_deadline_ns: DEFAULT_FENCE_DRAIN_DEADLINE_NS,
-            heartbeat_interval_ns: 50_000_000, // 50ms (well within 100ms spec interval & 500ms timeout)
+            heartbeat_interval_ns: 100_000_000, // 100ms per spec §2.1.6 (500ms timeout)
         }
     }
 }
@@ -779,6 +780,16 @@ impl IpcBackend for PublicationProducer {
     }
 }
 
+fn read_monotonic_or_fail(epoch: &ActiveEpoch) -> Option<u64> {
+    match monotonic_now_ns() {
+        Ok(now) => Some(now),
+        Err(_) => {
+            epoch.invalidate(Invalidation::SourceUnhealthy);
+            None
+        }
+    }
+}
+
 fn run_producer_worker(
     registry: Arc<PublicationRegistry>,
     cmd_rx: Receiver<WorkerCommand>,
@@ -791,15 +802,16 @@ fn run_producer_worker(
             // Drain control & intake non-blockingly before waiting, so flush/commands observe latest state.
             drain_epoch_queues(&registry, st);
 
-            let now = monotonic_now_ns().unwrap_or(st.last_heartbeat_ns);
-            if now.saturating_sub(st.last_heartbeat_ns) >= timing.heartbeat_interval_ns {
-                if !st.epoch.is_revoked() {
-                    st.epoch.update_heartbeat(now);
+            if let Some(now) = read_monotonic_or_fail(&st.epoch) {
+                if now.saturating_sub(st.last_heartbeat_ns) >= timing.heartbeat_interval_ns {
+                    if !st.epoch.is_revoked() {
+                        st.epoch.update_heartbeat(now);
+                    }
+                    st.last_heartbeat_ns = now;
                 }
-                st.last_heartbeat_ns = now;
+                let _ = st.bank_mgr.poll_pending_and_deadlines(now);
+                try_publish_descendants(&registry, st);
             }
-            let _ = st.bank_mgr.poll_pending_and_deadlines(now);
-            try_publish_descendants(&registry, st);
 
             let mut sel = crossbeam_channel::Select::new();
             let idx_cmd = sel.recv(&cmd_rx);
@@ -816,16 +828,18 @@ fn run_producer_worker(
                 }
                 Ok(idx) if idx == idx_ctrl => {
                     if let Ok(ev) = st.control_rx.try_recv() {
-                        let now = monotonic_now_ns().unwrap_or(st.last_heartbeat_ns);
-                        let _ = st.bank_mgr.handle_control_event(ev, now);
-                        try_publish_descendants(&registry, st);
+                        if let Some(now) = read_monotonic_or_fail(&st.epoch) {
+                            let _ = st.bank_mgr.handle_control_event(ev, now);
+                            try_publish_descendants(&registry, st);
+                        }
                     }
                 }
                 Ok(idx) if idx == idx_intake => {
                     if let Ok(ev) = st.intake_rx.try_recv() {
-                        let now = monotonic_now_ns().unwrap_or(st.last_heartbeat_ns);
-                        let _ = st.bank_mgr.handle_intake_event(ev, now);
-                        try_publish_descendants(&registry, st);
+                        if let Some(now) = read_monotonic_or_fail(&st.epoch) {
+                            let _ = st.bank_mgr.handle_intake_event(ev, now);
+                            try_publish_descendants(&registry, st);
+                        }
                     }
                 }
                 Ok(_) | Err(_) => {}
@@ -844,13 +858,21 @@ fn run_producer_worker(
 }
 
 fn drain_epoch_queues(registry: &PublicationRegistry, st: &mut WorkerEpochState) {
-    let now = monotonic_now_ns().unwrap_or(st.last_heartbeat_ns);
     while let Ok(ev) = st.intake_rx.try_recv() {
+        let Some(now) = read_monotonic_or_fail(&st.epoch) else {
+            return;
+        };
         let _ = st.bank_mgr.handle_intake_event(ev, now);
     }
     while let Ok(ev) = st.control_rx.try_recv() {
+        let Some(now) = read_monotonic_or_fail(&st.epoch) else {
+            return;
+        };
         let _ = st.bank_mgr.handle_control_event(ev, now);
     }
+    let Some(now) = read_monotonic_or_fail(&st.epoch) else {
+        return;
+    };
     let _ = st.bank_mgr.poll_pending_and_deadlines(now);
     try_publish_descendants(registry, st);
 }
@@ -869,7 +891,13 @@ fn handle_worker_command(
             control_rx,
             reply,
         } => {
-            let now = monotonic_now_ns().unwrap_or(0);
+            let now = match monotonic_now_ns() {
+                Ok(ts) => ts,
+                Err(_) => {
+                    epoch.invalidate(Invalidation::SourceUnhealthy);
+                    epoch.control_snapshot().heartbeat_mono_ns
+                }
+            };
             let bank_mgr = BankManager::new(
                 Arc::clone(&epoch),
                 intake,
@@ -1081,7 +1109,13 @@ fn finish_baseline_in_worker(
         }
     };
 
-    let now_mono_ns = monotonic_now_ns().unwrap_or(st.last_heartbeat_ns);
+    let now_mono_ns = monotonic_now_ns().map_err(|_| {
+        st.epoch.invalidate(Invalidation::SourceUnhealthy);
+        (
+            IpcErrorCode::SourceUnhealthy,
+            "monotonic clock read failed".to_owned(),
+        )
+    })?;
     let publish_seq = registry.current_ingress_seq();
 
     // Charge scratch before assembling & encoding full BootstrapRoot page (§2.1.6).
@@ -1105,10 +1139,10 @@ fn finish_baseline_in_worker(
 
     let NormalizedBootstrap {
         anchor_key: f_key,
-        evidence,
+        verified,
         accounts: normalized_accounts,
         baselines: owned_batches,
-    } = st.baseline.build_bootstrap_evidence(
+    } = st.baseline.build_bootstrap_publication(
         &st.epoch,
         *registry.source(),
         &st.bank_mgr,
@@ -1118,14 +1152,10 @@ fn finish_baseline_in_worker(
         publish_seq,
     )?;
 
-    let prepared = PublicationWriter::verify_and_prepare(&evidence).map_err(|err| {
-        st.epoch.invalidate(Invalidation::SourceConflict);
-        map_pub_err_to_ipc(err)
-    })?;
-    let coverage = *prepared.validated().coverage();
+    let coverage = *verified.validated().coverage();
     let identity = st
         .epoch
-        .publish_prepared(prepared)
+        .publish_verified(verified)
         .map_err(map_pub_err_to_ipc)?;
 
     st.bank_mgr.mark_published_bank(f_key);
@@ -1217,8 +1247,44 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             return;
         }
         let comp = child_delta.completion;
-        let now_mono_ns = monotonic_now_ns().unwrap_or(st.last_heartbeat_ns);
-        let evidence = PublicationEvidence {
+        let Some(now_mono_ns) = read_monotonic_or_fail(&st.epoch) else {
+            return;
+        };
+        let facts = CompletionFacts {
+            kind: CompletionKind::Descendant,
+            account_fence_seq: comp.account_fence_seq,
+            signed_callbacks: comp.signed_callbacks,
+            null_callbacks: comp.null_callbacks,
+            expected_transactions: comp.expected_transactions,
+            observed_transactions: comp.observed_transactions,
+            expected_entries: comp.expected_entries,
+            observed_entries: comp.observed_entries,
+            first_account_seq: comp.first_account_seq,
+            last_account_seq: comp.last_account_seq,
+            duplicate_account_callbacks: comp.duplicate_account_callbacks,
+            parent_publication_id: head.publication_id,
+            account_events_digest: comp.account_events_digest,
+            transactions_digest: comp.transactions_digest,
+            entries_digest: comp.entries_digest,
+            first_account_mono_ns: comp.first_account_mono_ns,
+            last_account_mono_ns: comp.last_account_mono_ns,
+            seal_mono_ns: comp.seal_mono_ns,
+        };
+        let completion = match VerifiedCompletion::verify(
+            &facts,
+            &child_delta.bank,
+            &st.epoch.manifest,
+            &child_delta.key_counts,
+            &child_delta.delta_accounts,
+            &st.epoch.limits,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                st.epoch.invalidate(invalidation_for_pub_err(&err));
+                return;
+            }
+        };
+        let inputs = PublicationInputs {
             generation: next_gen,
             source: *registry.source(),
             coverage_epoch: st.epoch.coverage_epoch,
@@ -1231,27 +1297,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             anchor_last_blockhash: head.anchor_last_blockhash,
             limits: st.epoch.limits,
             bank: child_delta.bank,
-            completion: CompletionEvidence {
-                kind: CompletionKind::Descendant,
-                account_fence_seq: comp.account_fence_seq,
-                signed_callbacks: comp.signed_callbacks,
-                null_callbacks: comp.null_callbacks,
-                expected_transactions: comp.expected_transactions,
-                observed_transactions: comp.observed_transactions,
-                expected_entries: comp.expected_entries,
-                observed_entries: comp.observed_entries,
-                first_account_seq: comp.first_account_seq,
-                last_account_seq: comp.last_account_seq,
-                duplicate_account_callbacks: comp.duplicate_account_callbacks,
-                parent_publication_id: head.publication_id,
-                account_events_digest: comp.account_events_digest,
-                transactions_digest: comp.transactions_digest,
-                entries_digest: comp.entries_digest,
-                delta_digest: comp.delta_digest,
-                first_account_mono_ns: comp.first_account_mono_ns,
-                last_account_mono_ns: comp.last_account_mono_ns,
-                seal_mono_ns: comp.seal_mono_ns,
-            },
+            completion,
             manifest: st.epoch.manifest.clone(),
             accounts: next_accounts.clone(),
             key_counts: child_delta.key_counts.clone(),
@@ -1262,16 +1308,21 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             revocation_epoch: snap.revocation_epoch,
         };
 
-        let prepared = match PublicationWriter::verify_and_prepare(&evidence) {
-            Ok(p) => p,
-            Err(_) => {
-                st.epoch.invalidate(Invalidation::SourceConflict);
+        let verified = match VerifiedPublication::verify(inputs) {
+            Ok(v) => v,
+            Err(err) => {
+                st.epoch.invalidate(invalidation_for_pub_err(&err));
                 return;
             }
         };
-        let identity = match st.epoch.publish_prepared(prepared) {
+        let identity = match st.epoch.publish_verified(verified) {
             Ok(id) => id,
-            Err(_) => return,
+            Err(err) => {
+                if !st.epoch.is_revoked() {
+                    st.epoch.invalidate(invalidation_for_pub_err(&err));
+                }
+                return;
+            }
         };
 
         st.bank_mgr.mark_published_bank(child_key);

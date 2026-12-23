@@ -429,41 +429,45 @@ impl GeyserPlugin for Plugin {
                     <[u8; 32]>::try_from(account.pubkey),
                     <[u8; 32]>::try_from(account.owner),
                 ) {
-                    let callback_mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
-                    let borrowed = crate::publication::BorrowedAccount {
-                        slot,
-                        bank_id,
-                        key,
-                        owner,
-                        lamports: account.lamports,
-                        executable: account.executable,
-                        rent_epoch: account.rent_epoch,
-                        data: account.data,
-                        write_version: account.write_version,
-                        signature: account.txn.map(|tx| *tx.signature().as_array()),
-                        callback_mono_ns,
-                    };
-                    match publication.admit_account(borrowed) {
-                        Ok(ingress) => {
-                            if let Some(seq) = ingress.ingress_seq() {
-                                match crate::publication::OwnedAccount::from_borrowed(borrowed, seq)
-                                {
-                                    Ok(owned) => {
-                                        if let Err(err) = ingress.commit(owned) {
+                    if let Some(callback_mono_ns) = ls_callback_mono_ns(publication) {
+                        let borrowed = crate::publication::BorrowedAccount {
+                            slot,
+                            bank_id,
+                            key,
+                            owner,
+                            lamports: account.lamports,
+                            executable: account.executable,
+                            rent_epoch: account.rent_epoch,
+                            data: account.data,
+                            write_version: account.write_version,
+                            signature: account.txn.map(|tx| *tx.signature().as_array()),
+                            callback_mono_ns,
+                        };
+                        match publication.admit_account(borrowed) {
+                            Ok(ingress) => {
+                                if let Some(seq) = ingress.ingress_seq() {
+                                    match crate::publication::OwnedAccount::from_borrowed(
+                                        borrowed, seq,
+                                    ) {
+                                        Ok(owned) => {
+                                            if let Err(err) = ingress.commit(owned) {
+                                                log::warn!(
+                                                    "ls-b publication account commit failed: {err}"
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            drop(ingress);
                                             log::warn!(
-                                                "ls-b publication account commit failed: {err}"
+                                                "ls-b publication account copy failed: {err}"
                                             );
                                         }
                                     }
-                                    Err(err) => {
-                                        drop(ingress);
-                                        log::warn!("ls-b publication account copy failed: {err}");
-                                    }
                                 }
                             }
-                        }
-                        Err(err) => {
-                            log::warn!("ls-b publication account intake failed: {err}");
+                            Err(err) => {
+                                log::warn!("ls-b publication account intake failed: {err}");
+                            }
                         }
                     }
                 }
@@ -542,22 +546,23 @@ impl GeyserPlugin for Plugin {
                     .rooted(slot, parent, bank_id);
             }
             if let Some(ref publication) = inner.publication {
-                let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
-                let ls_res = match status {
-                    SlotStatus::CreatedBank => {
-                        publication.on_created_bank(slot, bank_id, parent, mono_ns)
+                if let Some(mono_ns) = ls_callback_mono_ns(publication) {
+                    let ls_res = match status {
+                        SlotStatus::CreatedBank => {
+                            publication.on_created_bank(slot, bank_id, parent, mono_ns)
+                        }
+                        SlotStatus::Processed => {
+                            publication.on_processed(slot, bank_id, parent, mono_ns)
+                        }
+                        SlotStatus::Confirmed => {
+                            publication.on_confirmed(slot, bank_id, parent, mono_ns)
+                        }
+                        SlotStatus::Rooted => publication.on_rooted(slot, bank_id, parent, mono_ns),
+                        _ => Ok(()),
+                    };
+                    if let Err(err) = ls_res {
+                        log::warn!("ls-b publication bank status intake failed: {err}");
                     }
-                    SlotStatus::Processed => {
-                        publication.on_processed(slot, bank_id, parent, mono_ns)
-                    }
-                    SlotStatus::Confirmed => {
-                        publication.on_confirmed(slot, bank_id, parent, mono_ns)
-                    }
-                    SlotStatus::Rooted => publication.on_rooted(slot, bank_id, parent, mono_ns),
-                    _ => Ok(()),
-                };
-                if let Err(err) = ls_res {
-                    log::warn!("ls-b publication bank status intake failed: {err}");
                 }
             }
             if matches!(status, SlotStatus::Processed) {
@@ -758,16 +763,17 @@ impl GeyserPlugin for Plugin {
                 ReplicaTransactionInfoVersions::V0_0_4(info) => info,
                 ReplicaTransactionInfoVersions::V0_0_5(info) => {
                     if let Some(ref publication) = inner.publication {
-                        let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
-                        let _ = publication.on_transaction(
-                            slot,
-                            bank_id,
-                            info.index as u64,
-                            *info.signature.as_array(),
-                            info.is_vote,
-                            info.transaction_status_meta.status.is_err(),
-                            mono_ns,
-                        );
+                        if let Some(mono_ns) = ls_callback_mono_ns(publication) {
+                            let _ = publication.on_transaction(
+                                slot,
+                                bank_id,
+                                info.index as u64,
+                                *info.signature.as_array(),
+                                info.is_vote,
+                                info.transaction_status_meta.status.is_err(),
+                                mono_ns,
+                            );
+                        }
                     }
                     let message = Message::Transaction(Arc::new(
                         MessageTransaction::from_geyser_v5(info, slot, bank_id),
@@ -778,16 +784,17 @@ impl GeyserPlugin for Plugin {
             };
 
             if let Some(ref publication) = inner.publication {
-                let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
-                let _ = publication.on_transaction(
-                    slot,
-                    bank_id,
-                    transaction.index as u64,
-                    *transaction.signature.as_array(),
-                    transaction.is_vote,
-                    transaction.transaction_status_meta.status.is_err(),
-                    mono_ns,
-                );
+                if let Some(mono_ns) = ls_callback_mono_ns(publication) {
+                    let _ = publication.on_transaction(
+                        slot,
+                        bank_id,
+                        transaction.index as u64,
+                        *transaction.signature.as_array(),
+                        transaction.is_vote,
+                        transaction.transaction_status_meta.status.is_err(),
+                        mono_ns,
+                    );
+                }
             }
 
             let message = Message::Transaction(Arc::new(MessageTransaction::from_geyser(
@@ -878,17 +885,18 @@ impl GeyserPlugin for Plugin {
             );
             if let Some(ref publication) = inner.publication {
                 if let Ok(hash_arr) = <[u8; 32]>::try_from(entry.hash) {
-                    let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
-                    let _ = publication.on_entry(
-                        entry.slot,
-                        bank_id,
-                        entry.index as u64,
-                        entry.starting_transaction_index as u64,
-                        entry.executed_transaction_count,
-                        entry.num_hashes,
-                        hash_arr,
-                        mono_ns,
-                    );
+                    if let Some(mono_ns) = ls_callback_mono_ns(publication) {
+                        let _ = publication.on_entry(
+                            entry.slot,
+                            bank_id,
+                            entry.index as u64,
+                            entry.starting_transaction_index as u64,
+                            entry.executed_transaction_count,
+                            entry.num_hashes,
+                            hash_arr,
+                            mono_ns,
+                        );
+                    }
                 }
             }
 
@@ -927,17 +935,18 @@ impl GeyserPlugin for Plugin {
                     crate::publication::decode_blockhash_bs58(blockinfo.blockhash),
                     crate::publication::decode_blockhash_bs58(blockinfo.parent_blockhash),
                 ) {
-                    let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
-                    let _ = publication.close_accounts(crate::publication::BankMeta {
-                        slot: blockinfo.slot,
-                        bank_id,
-                        parent_slot: blockinfo.parent_slot,
-                        last_blockhash: last_bh,
-                        parent_last_blockhash: parent_bh,
-                        executed_transaction_count: blockinfo.executed_transaction_count,
-                        entries_count: blockinfo.entry_count,
-                        callback_mono_ns: mono_ns,
-                    });
+                    if let Some(mono_ns) = ls_callback_mono_ns(publication) {
+                        let _ = publication.close_accounts(crate::publication::BankMeta {
+                            slot: blockinfo.slot,
+                            bank_id,
+                            parent_slot: blockinfo.parent_slot,
+                            last_blockhash: last_bh,
+                            parent_last_blockhash: parent_bh,
+                            executed_transaction_count: blockinfo.executed_transaction_count,
+                            entries_count: blockinfo.entry_count,
+                            callback_mono_ns: mono_ns,
+                        });
+                    }
                 }
             }
 
@@ -996,9 +1005,11 @@ impl GeyserPlugin for Plugin {
                 Message::BlockFooter(Arc::new(MessageBlockFooter::from_geyser(info, bank_id)));
             if let Some(ref publication) = inner.publication {
                 if let Message::BlockFooter(ref footer) = message {
-                    let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
-                    let digest = crate::publication::hash_block_footer_proto(&footer.block_footer);
-                    let _ = publication.on_block_footer(info.slot, bank_id, digest, mono_ns);
+                    if let Some(mono_ns) = ls_callback_mono_ns(publication) {
+                        let digest =
+                            crate::publication::hash_block_footer_proto(&footer.block_footer);
+                        let _ = publication.on_block_footer(info.slot, bank_id, digest, mono_ns);
+                    }
                 }
             }
             inner.send_message(message);
@@ -1064,6 +1075,18 @@ impl GeyserPlugin for Plugin {
 
     fn block_footer_notifications_enabled(&self) -> bool {
         true
+    }
+}
+
+fn ls_callback_mono_ns(publication: &crate::publication::PublicationProducer) -> Option<u64> {
+    match crate::publication::ingress::now_mono_ns() {
+        Ok(ts) => Some(ts),
+        Err(err) => {
+            let _ = publication
+                .invalidate(solana_shm_accounts::publication::Invalidation::SourceUnhealthy);
+            log::warn!("ls-b publication monotonic clock read failed; epoch invalidated: {err}");
+            None
+        }
     }
 }
 

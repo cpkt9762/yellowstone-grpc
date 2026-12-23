@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use base64::Engine as _;
 use solana_shm_accounts::publication::codec::{
-    compute_baselines_digest, CompletionEvidence, PublicationEvidence,
+    compute_baselines_digest, CompletionFacts, PublicationInputs, VerifiedCompletion,
+    VerifiedPublication,
 };
 use solana_shm_accounts::publication::identity::{
     raw_sha256, AccountRecord, OwnedAccountRecord, OwnedBaselineBatch, PathProof, SourceRecord,
@@ -19,7 +20,7 @@ use solana_shm_accounts::publication::{Invalidation, IpcErrorCode};
 
 use crate::publication::bank::{BankKey, BankManager};
 use crate::publication::budget::{BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES};
-use crate::publication::protocol::BaselineBatch;
+use crate::publication::protocol::{invalidation_for_pub_err, map_pub_err_to_ipc, BaselineBatch};
 use crate::publication::registry::ActiveEpoch;
 
 const MAX_JSON_NESTING_DEPTH: usize = 32;
@@ -43,10 +44,10 @@ pub struct BaselineStore {
     next_key_index: u32,
 }
 
-/// Normalized bootstrap output returned by [`BaselineStore::build_bootstrap_evidence`].
+/// Normalized bootstrap output returned by [`BaselineStore::build_bootstrap_publication`].
 pub struct NormalizedBootstrap {
     pub anchor_key: BankKey,
-    pub evidence: PublicationEvidence,
+    pub verified: VerifiedPublication,
     pub accounts: Vec<OwnedAccountRecord>,
     pub baselines: Vec<OwnedBaselineBatch>,
 }
@@ -232,7 +233,12 @@ impl BaselineStore {
             epoch.limits.account_data_bytes,
         )
         .map_err(|(code, msg)| {
-            epoch.invalidate(Invalidation::SourceConflict);
+            let reason = if code == IpcErrorCode::ResourceLimit {
+                Invalidation::ResourceLimit
+            } else {
+                Invalidation::SourceConflict
+            };
+            epoch.invalidate(reason);
             (code, msg)
         })?;
 
@@ -256,9 +262,9 @@ impl BaselineStore {
     }
 
     /// Normalizes all submitted baseline batches to the latest completely observed Rooted
-    /// common descendant `F` (`F.slot >= max(B_i)`) and builds `PublicationEvidence` (§2.3.1).
+    /// common descendant `F` (`F.slot >= max(B_i)`) and builds a U1 [`VerifiedPublication`] (§2.3.1).
     #[allow(clippy::too_many_arguments)]
-    pub fn build_bootstrap_evidence(
+    pub fn build_bootstrap_publication(
         &self,
         epoch: &ActiveEpoch,
         source: SourceRecord,
@@ -450,7 +456,7 @@ impl BaselineStore {
 
         let snap = epoch.control_snapshot();
         let comp = f_delta.completion;
-        let completion = CompletionEvidence {
+        let facts = CompletionFacts {
             kind: CompletionKind::BootstrapRoot,
             account_fence_seq: comp.account_fence_seq,
             signed_callbacks: comp.signed_callbacks,
@@ -466,7 +472,6 @@ impl BaselineStore {
             account_events_digest: comp.account_events_digest,
             transactions_digest: comp.transactions_digest,
             entries_digest: comp.entries_digest,
-            delta_digest: comp.delta_digest,
             first_account_mono_ns: comp.first_account_mono_ns,
             last_account_mono_ns: comp.last_account_mono_ns,
             seal_mono_ns: comp.seal_mono_ns,
@@ -481,7 +486,20 @@ impl BaselineStore {
             }
         }
 
-        let evidence = PublicationEvidence {
+        let completion = VerifiedCompletion::verify(
+            &facts,
+            &f_bank,
+            &epoch.manifest,
+            &f_delta.key_counts,
+            &f_delta.delta_accounts,
+            &epoch.limits,
+        )
+        .map_err(|err| {
+            epoch.invalidate(invalidation_for_pub_err(&err));
+            map_pub_err_to_ipc(err)
+        })?;
+
+        let inputs = PublicationInputs {
             generation: 1,
             source,
             coverage_epoch: epoch.coverage_epoch,
@@ -505,9 +523,14 @@ impl BaselineStore {
             revocation_epoch: snap.revocation_epoch,
         };
 
+        let verified = VerifiedPublication::verify(inputs).map_err(|err| {
+            epoch.invalidate(invalidation_for_pub_err(&err));
+            map_pub_err_to_ipc(err)
+        })?;
+
         Ok(NormalizedBootstrap {
             anchor_key: f_key,
-            evidence,
+            verified,
             accounts: normalized_accounts,
             baselines: owned_batches,
         })

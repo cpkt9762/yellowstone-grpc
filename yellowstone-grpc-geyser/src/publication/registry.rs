@@ -26,7 +26,9 @@ use solana_shm_accounts::publication::identity::{
 use solana_shm_accounts::publication::layout::{
     CompletionKind, ControlState, Limits, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP, MANIFEST_ROLES_MASK,
 };
-use solana_shm_accounts::publication::{Invalidation, PreparedGeneration, PublicationError};
+use solana_shm_accounts::publication::{
+    Invalidation, PublicationError, PublicationWriter, VerifiedPublication,
+};
 
 use crate::publication::budget::{ExtraBudgetCaps, LsBudgets};
 
@@ -212,11 +214,14 @@ impl ActiveEpoch {
         self.control.invalidate(reason)
     }
 
-    /// Publishes a U1-verified [`PreparedGeneration`] under the single publish/pin lock (§2.1.7).
-    pub fn publish_prepared(
+    /// Publishes a U1-verified [`VerifiedPublication`] under the single publish/pin lock
+    /// (§2.1.7, P1-14). Accepts only privately constructed `VerifiedPublication` values built
+    /// from producer-verified facts.
+    pub fn publish_verified(
         &self,
-        prepared: PreparedGeneration,
+        verified: VerifiedPublication,
     ) -> Result<PublicationIdentity, PublicationError> {
+        let prepared = PublicationWriter::verify_and_prepare(verified)?;
         let identity = *prepared.identity();
         let file_len = prepared.file_len();
         let gen_num = identity.generation;
@@ -480,7 +485,7 @@ impl ActiveEpoch {
     fn check_publish_preconditions(
         &self,
         guard: &PinRegistryState,
-        prepared: &PreparedGeneration,
+        prepared: &solana_shm_accounts::publication::PreparedGeneration,
         is_bootstrap: bool,
     ) -> Result<(), PublicationError> {
         let snap = self.control.read_snapshot();

@@ -1042,6 +1042,22 @@ fn send_error(
     )
 }
 
+pub(crate) const fn invalidation_for_pub_err(err: &PublicationError) -> Invalidation {
+    match err {
+        PublicationError::ResourceLimit { .. } | PublicationError::ArithmeticOverflow { .. } => {
+            Invalidation::ResourceLimit
+        }
+        PublicationError::Io(_) | PublicationError::UnsafePath { .. } => Invalidation::IoFailure,
+        PublicationError::Revoked { reason, .. } => *reason,
+        PublicationError::SourceMismatch => Invalidation::SourceChanged,
+        PublicationError::EpochMismatch { .. } | PublicationError::ManifestMismatch => {
+            Invalidation::CoverageChanged
+        }
+        PublicationError::SourceUnhealthy { .. } => Invalidation::SourceUnhealthy,
+        _ => Invalidation::SourceConflict,
+    }
+}
+
 pub(crate) fn map_pub_err_to_ipc(err: PublicationError) -> (IpcErrorCode, String) {
     let code = match &err {
         PublicationError::UnsupportedFormat { .. } | PublicationError::UnsupportedSchema { .. } => {

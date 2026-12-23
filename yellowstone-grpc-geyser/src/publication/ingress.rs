@@ -1165,7 +1165,7 @@ impl EpochIntake {
     }
 }
 
-/// Helper to read `CLOCK_MONOTONIC` ns with a saturating fallback only if OS clock fails.
+/// Reads `CLOCK_MONOTONIC` in nanoseconds; fails closed on OS clock error (no silent 0 fallback).
 pub fn now_mono_ns() -> Result<u64, PublicationError> {
     monotonic_now_ns()
 }
