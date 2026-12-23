@@ -1,0 +1,1073 @@
+//! Strict finalized JSON-RPC baseline verification and parent-chain normalization to
+//! `BootstrapRoot` (§2.1.4, §2.1.8, §2.2.2, §2.3.1).
+
+use std::collections::{BTreeMap, HashSet};
+
+use base64::Engine as _;
+use solana_shm_accounts::publication::codec::{
+    compute_baselines_digest, CompletionEvidence, PublicationEvidence,
+};
+use solana_shm_accounts::publication::identity::{
+    raw_sha256, AccountRecord, OwnedAccountRecord, OwnedBaselineBatch, PathProof, SourceRecord,
+    EMPTY_DATA_SHA256,
+};
+use solana_shm_accounts::publication::layout::{
+    AccountSourceKind, AccountState, CompletionKind, PresencePolicy, ACCOUNT_FLAG_BASELINE_PAIR,
+    BANK_FLAG_PARENT_ID_PRESENT, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
+};
+use solana_shm_accounts::publication::{Invalidation, IpcErrorCode};
+
+use crate::publication::bank::{BankKey, BankManager};
+use crate::publication::budget::{BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES};
+use crate::publication::protocol::BaselineBatch;
+use crate::publication::registry::ActiveEpoch;
+
+const MAX_JSON_NESTING_DEPTH: usize = 32;
+
+#[derive(Debug)]
+struct StoredBaselineBatch {
+    batch: OwnedBaselineBatch,
+    context_slot: u64,
+    resolved_bank_id: u64,
+    first_key_index: usize,
+    decoded_accounts: Vec<OwnedAccountRecord>,
+    // Ticket drops LAST, after payload vectors.
+    _raw_ticket: BudgetTicket,
+}
+
+/// Accumulates and verifies finalized RPC baseline batches for one coverage epoch, then
+/// normalizes per-key `(B_i, F]` along the verified parent chain into a `BootstrapRoot`.
+#[derive(Debug, Default)]
+pub struct BaselineStore {
+    batches: Vec<StoredBaselineBatch>,
+    next_key_index: u32,
+}
+
+/// Normalized bootstrap output returned by [`BaselineStore::build_bootstrap_evidence`].
+pub struct NormalizedBootstrap {
+    pub anchor_key: BankKey,
+    pub evidence: PublicationEvidence,
+    pub accounts: Vec<OwnedAccountRecord>,
+    pub baselines: Vec<OwnedBaselineBatch>,
+}
+
+impl BaselineStore {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            batches: Vec::new(),
+            next_key_index: 0,
+        }
+    }
+
+    /// Returns `(batch_count, baselines_digest)` for all currently submitted batches.
+    pub fn submitted_summary(&self) -> Result<(u32, [u8; 32]), (IpcErrorCode, String)> {
+        if self.batches.is_empty() {
+            return Err((
+                IpcErrorCode::NotReady,
+                "no baseline batches submitted yet".to_owned(),
+            ));
+        }
+        let owned: Vec<OwnedBaselineBatch> = self.batches.iter().map(|b| b.batch.clone()).collect();
+        let digest = compute_baselines_digest(&owned)
+            .map_err(|e| (IpcErrorCode::InvalidRequest, e.to_string()))?;
+        let count = u32::try_from(self.batches.len()).map_err(|_| {
+            (
+                IpcErrorCode::InvalidRequest,
+                "baseline batch count overflow".to_owned(),
+            )
+        })?;
+        Ok((count, digest))
+    }
+
+    /// Independently verifies a submitted baseline batch (strict JSON, duplicate keys, canonical
+    /// base64, lamports/owner/anchor checks) before ACKing (§2.2.2 / §2.3.1).
+    pub fn submit_batch(
+        &mut self,
+        epoch: &ActiveEpoch,
+        bank_mgr: &mut BankManager,
+        batch: BaselineBatch,
+        raw_ticket: BudgetTicket,
+    ) -> Result<(u64, [u8; 32]), (IpcErrorCode, String)> {
+        if epoch.is_revoked() {
+            let reason = epoch.fatal_reason().unwrap_or(Invalidation::SourceChanged);
+            return Err((
+                IpcErrorCode::from(reason),
+                "epoch already revoked".to_owned(),
+            ));
+        }
+        if batch.ack_digest != epoch.coverage.ack_digest {
+            epoch.invalidate(Invalidation::CoverageChanged);
+            return Err((
+                IpcErrorCode::CoverageChanged,
+                "baseline ack_digest does not match active coverage".to_owned(),
+            ));
+        }
+
+        let rec = batch.record;
+        let expected_batch_id = self.batches.len() as u64;
+        if rec.batch_id != expected_batch_id {
+            epoch.invalidate(Invalidation::SourceGap);
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                format!(
+                    "expected baseline batch_id {expected_batch_id}, got {}",
+                    rec.batch_id
+                ),
+            ));
+        }
+        if rec.request_offset != 0 || rec.response_offset != 0 {
+            epoch.invalidate(Invalidation::SourceGap);
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                "baseline offsets must be zero on submit".to_owned(),
+            ));
+        }
+        if rec.first_key_index != self.next_key_index || rec.key_count == 0 {
+            epoch.invalidate(Invalidation::SourceGap);
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                "baseline key slice must be contiguous and non-empty".to_owned(),
+            ));
+        }
+        let end_key_index = rec
+            .first_key_index
+            .checked_add(rec.key_count)
+            .ok_or_else(|| {
+                epoch.invalidate(Invalidation::ResourceLimit);
+                (
+                    IpcErrorCode::InvalidRequest,
+                    "baseline key range overflow".to_owned(),
+                )
+            })?;
+        if (end_key_index as usize) > epoch.manifest.len() {
+            epoch.invalidate(Invalidation::SourceGap);
+            return Err((
+                IpcErrorCode::OutsideManifest,
+                "baseline key range exceeds manifest length".to_owned(),
+            ));
+        }
+        if batch.raw_request.is_empty() || batch.raw_response.is_empty() {
+            epoch.invalidate(Invalidation::SourceGap);
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                "baseline raw request and response must be non-empty".to_owned(),
+            ));
+        }
+        if rec.request_len != batch.raw_request.len() as u64
+            || rec.response_len != batch.raw_response.len() as u64
+        {
+            epoch.invalidate(Invalidation::SourceGap);
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                "baseline raw byte length mismatch".to_owned(),
+            ));
+        }
+        let calc_req_sha = raw_sha256(&batch.raw_request);
+        let calc_resp_sha = raw_sha256(&batch.raw_response);
+        if rec.request_sha256 != calc_req_sha || rec.response_sha256 != calc_resp_sha {
+            epoch.invalidate(Invalidation::SourceGap);
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                "baseline raw sha256 mismatch".to_owned(),
+            ));
+        }
+        if rec.context_slot <= epoch.activation_slot_exclusive {
+            epoch.invalidate(Invalidation::CoverageChanged);
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                "baseline context_slot must be > activation_slot_exclusive".to_owned(),
+            ));
+        }
+
+        // Verify unique Rooted+BlockMeta anchor at context_slot in the same source.
+        let Some(root) = bank_mgr.root_for_slot(rec.context_slot) else {
+            epoch.invalidate(Invalidation::ForkUnproven);
+            return Err((
+                IpcErrorCode::ForkUnproven,
+                format!(
+                    "baseline context_slot {} has no rooted anchor in this source",
+                    rec.context_slot
+                ),
+            ));
+        };
+        if root.bank_id != rec.resolved_bank_id
+            || bank_mgr
+                .completed((rec.context_slot, rec.resolved_bank_id))
+                .is_none()
+        {
+            epoch.invalidate(Invalidation::ForkUnproven);
+            return Err((
+                IpcErrorCode::ForkUnproven,
+                "baseline resolved_bank_id does not match unique completed rooted anchor"
+                    .to_owned(),
+            ));
+        }
+
+        // Charge decode scratch BEFORE parsing JSON payloads (§2.1.6 / sol-review #1).
+        let scratch_need = (batch.raw_request.len() as u64)
+            .saturating_add(batch.raw_response.len() as u64)
+            .saturating_mul(2)
+            .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES * 8);
+        let _scratch_ticket = epoch
+            .budgets
+            .publisher_scratch_bytes
+            .reserve(scratch_need)
+            .map_err(|_| {
+                epoch.invalidate(Invalidation::ResourceLimit);
+                (
+                    IpcErrorCode::ResourceLimit,
+                    "publisher scratch budget exhausted during baseline JSON decode".to_owned(),
+                )
+            })?;
+
+        let manifest_slice = &epoch.manifest[rec.first_key_index as usize..end_key_index as usize];
+        let decoded_accounts = parse_and_validate_rpc_batch(
+            &batch.raw_request,
+            &batch.raw_response,
+            manifest_slice,
+            rec.context_slot,
+            rec.resolved_bank_id,
+            epoch.activation_slot_exclusive,
+            epoch.limits.account_data_bytes,
+        )
+        .map_err(|(code, msg)| {
+            epoch.invalidate(Invalidation::SourceConflict);
+            (code, msg)
+        })?;
+
+        bank_mgr.mark_baseline_anchor((rec.context_slot, rec.resolved_bank_id));
+
+        self.batches.push(StoredBaselineBatch {
+            batch: OwnedBaselineBatch {
+                record: rec,
+                raw_request: batch.raw_request,
+                raw_response: batch.raw_response,
+            },
+            context_slot: rec.context_slot,
+            resolved_bank_id: rec.resolved_bank_id,
+            first_key_index: rec.first_key_index as usize,
+            decoded_accounts,
+            _raw_ticket: raw_ticket,
+        });
+        self.next_key_index = end_key_index;
+
+        Ok((rec.batch_id, calc_resp_sha))
+    }
+
+    /// Normalizes all submitted baseline batches to the latest completely observed Rooted
+    /// common descendant `F` (`F.slot >= max(B_i)`) and builds `PublicationEvidence` (§2.3.1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_bootstrap_evidence(
+        &self,
+        epoch: &ActiveEpoch,
+        source: SourceRecord,
+        bank_mgr: &BankManager,
+        expected_batch_count: u32,
+        expected_baseline_digest: [u8; 32],
+        now_mono_ns: u64,
+        publish_ingress_high_seq: u64,
+    ) -> Result<NormalizedBootstrap, (IpcErrorCode, String)> {
+        if epoch.is_revoked() {
+            let reason = epoch.fatal_reason().unwrap_or(Invalidation::SourceChanged);
+            return Err((
+                IpcErrorCode::from(reason),
+                "epoch already revoked".to_owned(),
+            ));
+        }
+        if self.batches.is_empty()
+            || (self.batches.len() as u32) != expected_batch_count
+            || (self.next_key_index as usize) != epoch.manifest.len()
+        {
+            epoch.invalidate(Invalidation::SourceGap);
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                "submitted baseline batches do not cover full manifest".to_owned(),
+            ));
+        }
+
+        let owned_batches: Vec<OwnedBaselineBatch> =
+            self.batches.iter().map(|b| b.batch.clone()).collect();
+        let calc_digest = compute_baselines_digest(&owned_batches).map_err(|e| {
+            epoch.invalidate(Invalidation::SourceGap);
+            (IpcErrorCode::InvalidRequest, e.to_string())
+        })?;
+        if calc_digest != expected_baseline_digest {
+            epoch.invalidate(Invalidation::SourceConflict);
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                "baseline_digest mismatch on FinishBaseline".to_owned(),
+            ));
+        }
+
+        let Some(earliest_b) = self.batches.iter().map(|b| b.context_slot).min() else {
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                "no baseline batches".to_owned(),
+            ));
+        };
+        let Some(max_b) = self.batches.iter().map(|b| b.context_slot).max() else {
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                "no baseline batches".to_owned(),
+            ));
+        };
+
+        let required_anchors: BTreeMap<u64, u64> = self
+            .batches
+            .iter()
+            .map(|b| (b.context_slot, b.resolved_bank_id))
+            .collect();
+
+        // Find the latest Rooted + completed bank F with F.slot >= max(B_i) whose actual
+        // parent chain passes through every baseline anchor (B_i, resolved_bank_id).
+        let mut chosen: Option<(BankKey, Vec<BankKey>, Vec<BankKey>)> = None;
+        for (&root_slot, root) in bank_mgr.roots().iter().rev() {
+            if root_slot < max_b {
+                break;
+            }
+            let f_key = (root_slot, root.bank_id);
+            if bank_mgr.completed(f_key).is_none() {
+                continue;
+            }
+            if let Some((full_chain, path_chain)) =
+                resolve_ancestor_chains(bank_mgr, f_key, earliest_b, &required_anchors)
+            {
+                chosen = Some((f_key, full_chain, path_chain));
+                break;
+            }
+        }
+
+        let Some((f_key, full_chain, path_chain)) = chosen else {
+            // NotReady does NOT invalidate the active epoch (§2.2.2).
+            return Err((
+                IpcErrorCode::NotReady,
+                "common rooted completed descendant F not yet available".to_owned(),
+            ));
+        };
+
+        let Some(f_delta) = bank_mgr.completed(f_key) else {
+            return Err((
+                IpcErrorCode::NotReady,
+                "anchor delta disappeared before normalization".to_owned(),
+            ));
+        };
+
+        let n = epoch.manifest.len();
+        let mut accounts: Vec<Option<(u64, OwnedAccountRecord)>> = vec![None; n];
+        for batch in &self.batches {
+            for (offset, acc) in batch.decoded_accounts.iter().enumerate() {
+                accounts[batch.first_key_index + offset] = Some((batch.context_slot, acc.clone()));
+            }
+        }
+
+        // Derive prefix covered_observed_seq for each key from verified root-chain completed banks
+        // in `(S, B_i]` (§2.3.1 item 9 — NEVER sampled from live control watermark!).
+        let mut normalized_accounts = Vec::with_capacity(n);
+        for (key_idx, entry) in epoch.manifest.iter().enumerate() {
+            let Some((b_slot, mut acc)) = accounts[key_idx].take() else {
+                epoch.invalidate(Invalidation::SourceGap);
+                return Err((
+                    IpcErrorCode::InvalidRequest,
+                    "missing decoded baseline account".to_owned(),
+                ));
+            };
+
+            let mut prefix_seq: u64 = 0;
+            for &anc_key in &full_chain {
+                if anc_key.0 > b_slot {
+                    break;
+                }
+                if let Some(delta) = bank_mgr.completed(anc_key) {
+                    let kc = delta.key_counts[key_idx];
+                    if kc.last_ingress_seq > prefix_seq {
+                        prefix_seq = kc.last_ingress_seq;
+                    }
+                }
+            }
+            acc.record.covered_observed_seq = prefix_seq;
+
+            // Fold completed deltas strictly in `(B_i, F]` along the verified parent chain.
+            for &node_key in &path_chain {
+                if node_key.0 <= b_slot {
+                    continue;
+                }
+                let Some(delta) = bank_mgr.completed(node_key) else {
+                    epoch.invalidate(Invalidation::ForkUnproven);
+                    return Err((
+                        IpcErrorCode::ForkUnproven,
+                        "missing node delta along normalization chain".to_owned(),
+                    ));
+                };
+                let kc = delta.key_counts[key_idx];
+                if kc.admitted > 0 {
+                    let Ok(pos) = delta
+                        .delta_accounts
+                        .binary_search_by_key(&entry.key, |a| a.record.key)
+                    else {
+                        epoch.invalidate(Invalidation::SourceGap);
+                        return Err((
+                            IpcErrorCode::SourceGap,
+                            "delta missing key declared in KeyCount64".to_owned(),
+                        ));
+                    };
+                    let mut updated = delta.delta_accounts[pos].clone();
+                    updated.record.covered_observed_seq = kc.last_ingress_seq;
+                    acc = updated;
+                } else if kc.retained != 0 {
+                    epoch.invalidate(Invalidation::SourceGap);
+                    return Err((
+                        IpcErrorCode::SourceGap,
+                        "non-zero retained count with zero admitted count".to_owned(),
+                    ));
+                }
+            }
+
+            if entry.presence_policy == PresencePolicy::MustPresent
+                && acc.record.state != AccountState::Present
+            {
+                epoch.invalidate(Invalidation::SourceConflict);
+                return Err((
+                    IpcErrorCode::InvalidPublication,
+                    "MustPresent manifest key is Absent after baseline normalization".to_owned(),
+                ));
+            }
+            normalized_accounts.push(acc);
+        }
+
+        // Build PathProof nodes strictly in `(earliest_b, F]` in ancestor order.
+        let mut path_nodes = Vec::with_capacity(path_chain.len());
+        for &node_key in &path_chain {
+            let Some(delta) = bank_mgr.completed(node_key) else {
+                epoch.invalidate(Invalidation::ForkUnproven);
+                return Err((
+                    IpcErrorCode::ForkUnproven,
+                    "missing path node during PathProof assembly".to_owned(),
+                ));
+            };
+            path_nodes.push(delta.to_path_proof_node());
+        }
+
+        let snap = epoch.control_snapshot();
+        let comp = f_delta.completion;
+        let completion = CompletionEvidence {
+            kind: CompletionKind::BootstrapRoot,
+            account_fence_seq: comp.account_fence_seq,
+            signed_callbacks: comp.signed_callbacks,
+            null_callbacks: comp.null_callbacks,
+            expected_transactions: comp.expected_transactions,
+            observed_transactions: comp.observed_transactions,
+            expected_entries: comp.expected_entries,
+            observed_entries: comp.observed_entries,
+            first_account_seq: comp.first_account_seq,
+            last_account_seq: comp.last_account_seq,
+            duplicate_account_callbacks: comp.duplicate_account_callbacks,
+            parent_publication_id: [0u8; 32],
+            account_events_digest: comp.account_events_digest,
+            transactions_digest: comp.transactions_digest,
+            entries_digest: comp.entries_digest,
+            delta_digest: comp.delta_digest,
+            first_account_mono_ns: comp.first_account_mono_ns,
+            last_account_mono_ns: comp.last_account_mono_ns,
+            seal_mono_ns: comp.seal_mono_ns,
+        };
+
+        let mut f_bank = f_delta.bank;
+        // BootstrapRoot bank record must have parent_id_present = 1 in production publications (§2.1.4).
+        if (f_bank.flags & BANK_FLAG_PARENT_ID_PRESENT) == 0 {
+            if let Some(root_parent) = bank_mgr.root_for_slot(f_bank.parent_slot) {
+                f_bank.parent_bank_id = root_parent.bank_id;
+                f_bank.flags |= BANK_FLAG_PARENT_ID_PRESENT;
+            }
+        }
+
+        let evidence = PublicationEvidence {
+            generation: 1,
+            source,
+            coverage_epoch: epoch.coverage_epoch,
+            activation_slot_exclusive: epoch.activation_slot_exclusive,
+            activation_seq: epoch.activation_seq,
+            registration_request_id: epoch.coverage.registration_request_id,
+            coverage_flags: COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
+            anchor_slot: f_bank.slot,
+            anchor_bank_id: f_bank.bank_id,
+            anchor_last_blockhash: f_bank.last_blockhash,
+            limits: epoch.limits,
+            bank: f_bank,
+            completion,
+            manifest: epoch.manifest.clone(),
+            accounts: normalized_accounts.clone(),
+            key_counts: f_delta.key_counts.clone(),
+            baselines: owned_batches.clone(),
+            path_proof: Some(PathProof { nodes: path_nodes }),
+            published_mono_ns: now_mono_ns,
+            publish_ingress_high_seq,
+            revocation_epoch: snap.revocation_epoch,
+        };
+
+        Ok(NormalizedBootstrap {
+            anchor_key: f_key,
+            evidence,
+            accounts: normalized_accounts,
+            baselines: owned_batches,
+        })
+    }
+}
+
+/// Walks actual parent links backwards from `f_key` down past `earliest_b`, verifying every
+/// required `(B_i, resolved_bank_id)` anchor is on the unique ancestor chain.
+///
+/// Returns `(full_chain_in_ancestor_order, path_nodes_strictly_after_earliest_b)`.
+fn resolve_ancestor_chains(
+    bank_mgr: &BankManager,
+    f_key: BankKey,
+    earliest_b: u64,
+    required_anchors: &BTreeMap<u64, u64>,
+) -> Option<(Vec<BankKey>, Vec<BankKey>)> {
+    let mut rev_full = Vec::new();
+    let mut rev_path = Vec::new();
+    let mut seen_anchors = BTreeMap::new();
+    let mut cur = f_key;
+
+    loop {
+        let delta = bank_mgr.completed(cur)?;
+        rev_full.push(cur);
+        if cur.0 > earliest_b {
+            rev_path.push(cur);
+        }
+        if let Some(&expected_bid) = required_anchors.get(&cur.0) {
+            if cur.1 != expected_bid {
+                return None;
+            }
+            seen_anchors.insert(cur.0, cur.1);
+        }
+
+        if (delta.bank.flags & BANK_FLAG_PARENT_ID_PRESENT) == 0 {
+            break;
+        }
+        let parent_key = (delta.bank.parent_slot, delta.bank.parent_bank_id);
+        if parent_key.0 >= cur.0 {
+            return None;
+        }
+        let Some(parent_delta) = bank_mgr.completed(parent_key) else {
+            break;
+        };
+        if parent_delta.bank.last_blockhash != delta.bank.parent_last_blockhash {
+            return None;
+        }
+        cur = parent_key;
+    }
+
+    if seen_anchors.len() != required_anchors.len() {
+        return None;
+    }
+    rev_full.reverse();
+    rev_path.reverse();
+    Some((rev_full, rev_path))
+}
+
+/// Strictly validates JSON syntax (no duplicate keys, bounded nesting), JSON-RPC request/response
+/// binding, canonical padded base64, and account fields for a finalized `getMultipleAccounts` batch.
+fn parse_and_validate_rpc_batch(
+    raw_request: &[u8],
+    raw_response: &[u8],
+    manifest_slice: &[solana_shm_accounts::publication::identity::ManifestEntry],
+    expected_context_slot: u64,
+    resolved_bank_id: u64,
+    activation_slot_exclusive: u64,
+    max_account_data_bytes: u64,
+) -> Result<Vec<OwnedAccountRecord>, (IpcErrorCode, String)> {
+    let req_str = std::str::from_utf8(raw_request).map_err(|_| {
+        (
+            IpcErrorCode::InvalidRequest,
+            "baseline raw_request is not valid UTF-8".to_owned(),
+        )
+    })?;
+    let resp_str = std::str::from_utf8(raw_response).map_err(|_| {
+        (
+            IpcErrorCode::InvalidRequest,
+            "baseline raw_response is not valid UTF-8".to_owned(),
+        )
+    })?;
+
+    // Strict JSON duplicate-key and nesting-depth admission check (sol-review #5).
+    let req_val = parse_strict_json(req_str)?;
+    let resp_val = parse_strict_json(resp_str)?;
+
+    let req_obj = req_val.as_object().ok_or_else(|| {
+        (
+            IpcErrorCode::InvalidRequest,
+            "baseline request must be a JSON object".to_owned(),
+        )
+    })?;
+    if req_obj.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline request jsonrpc must be \"2.0\"".to_owned(),
+        ));
+    }
+    if req_obj.get("method").and_then(serde_json::Value::as_str) != Some("getMultipleAccounts") {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline request method must be getMultipleAccounts".to_owned(),
+        ));
+    }
+    let req_id = req_obj.get("id").ok_or_else(|| {
+        (
+            IpcErrorCode::InvalidRequest,
+            "baseline request missing id".to_owned(),
+        )
+    })?;
+    let params = req_obj
+        .get("params")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            (
+                IpcErrorCode::InvalidRequest,
+                "baseline request params must be an array".to_owned(),
+            )
+        })?;
+    if params.len() != 2 {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline request params must have 2 elements".to_owned(),
+        ));
+    }
+    let req_keys = params[0].as_array().ok_or_else(|| {
+        (
+            IpcErrorCode::InvalidRequest,
+            "baseline request params[0] must be a key array".to_owned(),
+        )
+    })?;
+    if req_keys.len() != manifest_slice.len() {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline request key count mismatch".to_owned(),
+        ));
+    }
+    for (entry, k_val) in manifest_slice.iter().zip(req_keys.iter()) {
+        let k_str = k_val.as_str().ok_or_else(|| {
+            (
+                IpcErrorCode::InvalidRequest,
+                "baseline request key must be a base58 string".to_owned(),
+            )
+        })?;
+        let decoded = bs58::decode(k_str).into_vec().map_err(|_| {
+            (
+                IpcErrorCode::InvalidRequest,
+                "baseline request key invalid base58".to_owned(),
+            )
+        })?;
+        if decoded.as_slice() != entry.key {
+            return Err((
+                IpcErrorCode::InvalidRequest,
+                "baseline request key does not match manifest slice order".to_owned(),
+            ));
+        }
+    }
+    let req_cfg = params[1].as_object().ok_or_else(|| {
+        (
+            IpcErrorCode::InvalidRequest,
+            "baseline request params[1] must be an object".to_owned(),
+        )
+    })?;
+    if req_cfg
+        .get("commitment")
+        .and_then(serde_json::Value::as_str)
+        != Some("finalized")
+    {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline request commitment must be finalized".to_owned(),
+        ));
+    }
+    if req_cfg.get("encoding").and_then(serde_json::Value::as_str) != Some("base64") {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline request encoding must be base64".to_owned(),
+        ));
+    }
+    if req_cfg.contains_key("dataSlice") {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline request must not specify dataSlice".to_owned(),
+        ));
+    }
+    let min_ctx = req_cfg
+        .get("minContextSlot")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            (
+                IpcErrorCode::InvalidRequest,
+                "baseline request missing integer minContextSlot".to_owned(),
+            )
+        })?;
+    if min_ctx <= activation_slot_exclusive {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline request minContextSlot must be > activation_slot_exclusive".to_owned(),
+        ));
+    }
+
+    // Validate response JSON-RPC envelope & values.
+    let resp_obj = resp_val.as_object().ok_or_else(|| {
+        (
+            IpcErrorCode::InvalidRequest,
+            "baseline response must be a JSON object".to_owned(),
+        )
+    })?;
+    if resp_obj.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline response jsonrpc must be \"2.0\"".to_owned(),
+        ));
+    }
+    if resp_obj.get("id") != Some(req_id) {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline response id does not match request id".to_owned(),
+        ));
+    }
+    if resp_obj.contains_key("error") {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline response contains RPC error".to_owned(),
+        ));
+    }
+    let result = resp_obj
+        .get("result")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            (
+                IpcErrorCode::InvalidRequest,
+                "baseline response missing result object".to_owned(),
+            )
+        })?;
+    let ctx_slot = result
+        .get("context")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|c| c.get("slot"))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            (
+                IpcErrorCode::InvalidRequest,
+                "baseline response missing result.context.slot".to_owned(),
+            )
+        })?;
+    if ctx_slot != expected_context_slot || ctx_slot < min_ctx {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline response context.slot mismatch or below minContextSlot".to_owned(),
+        ));
+    }
+    let values = result
+        .get("value")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            (
+                IpcErrorCode::InvalidRequest,
+                "baseline response missing result.value array".to_owned(),
+            )
+        })?;
+    if values.len() != manifest_slice.len() {
+        return Err((
+            IpcErrorCode::InvalidRequest,
+            "baseline response value count mismatch".to_owned(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(manifest_slice.len());
+    for (entry, val) in manifest_slice.iter().zip(values.iter()) {
+        if val.is_null() {
+            let record = AccountRecord {
+                key: entry.key,
+                owner: [0u8; 32],
+                lamports: 0,
+                rent_epoch: 0,
+                data_offset: 0,
+                data_len: 0,
+                last_write_slot: 0,
+                last_write_bank_id: 0,
+                write_version: 0,
+                baseline_observed_slot: ctx_slot,
+                baseline_observed_bank_id: resolved_bank_id,
+                covered_observed_seq: 0,
+                signature: [0u8; 64],
+                data_sha256: EMPTY_DATA_SHA256,
+                state: AccountState::Absent,
+                source_kind: AccountSourceKind::FinalizedRpc,
+                executable: false,
+                flags: ACCOUNT_FLAG_BASELINE_PAIR,
+            };
+            out.push(OwnedAccountRecord {
+                record,
+                data: Vec::new(),
+            });
+            continue;
+        }
+
+        let acc_obj = val.as_object().ok_or_else(|| {
+            (
+                IpcErrorCode::InconsistentRpcAccount,
+                "baseline account value must be null or object".to_owned(),
+            )
+        })?;
+        let lamports = acc_obj
+            .get("lamports")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                (
+                    IpcErrorCode::InconsistentRpcAccount,
+                    "baseline account missing u64 lamports".to_owned(),
+                )
+            })?;
+        if lamports == 0 {
+            // Non-null zero-lamport RPC account is explicitly rejected (§2.3.1 item 6).
+            return Err((
+                IpcErrorCode::InconsistentRpcAccount,
+                "non-null finalized RPC account has zero lamports".to_owned(),
+            ));
+        }
+        let owner_str = acc_obj
+            .get("owner")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                (
+                    IpcErrorCode::InconsistentRpcAccount,
+                    "baseline account missing owner".to_owned(),
+                )
+            })?;
+        let owner_vec = bs58::decode(owner_str).into_vec().map_err(|_| {
+            (
+                IpcErrorCode::InconsistentRpcAccount,
+                "baseline account owner invalid base58".to_owned(),
+            )
+        })?;
+        let owner = <[u8; 32]>::try_from(owner_vec.as_slice()).map_err(|_| {
+            (
+                IpcErrorCode::InconsistentRpcAccount,
+                "baseline account owner must be 32 bytes".to_owned(),
+            )
+        })?;
+        let executable = acc_obj
+            .get("executable")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| {
+                (
+                    IpcErrorCode::InconsistentRpcAccount,
+                    "baseline account missing boolean executable".to_owned(),
+                )
+            })?;
+        let rent_epoch = acc_obj
+            .get("rentEpoch")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                (
+                    IpcErrorCode::InconsistentRpcAccount,
+                    "baseline account missing u64 rentEpoch".to_owned(),
+                )
+            })?;
+
+        let data_arr = acc_obj
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                (
+                    IpcErrorCode::InconsistentRpcAccount,
+                    "baseline account data must be [base64, \"base64\"]".to_owned(),
+                )
+            })?;
+        if data_arr.len() != 2 || data_arr[1].as_str() != Some("base64") {
+            return Err((
+                IpcErrorCode::InconsistentRpcAccount,
+                "baseline account data encoding must be \"base64\"".to_owned(),
+            ));
+        }
+        let b64_str = data_arr[0].as_str().ok_or_else(|| {
+            (
+                IpcErrorCode::InconsistentRpcAccount,
+                "baseline account data[0] must be a string".to_owned(),
+            )
+        })?;
+        let data = decode_canonical_base64(b64_str)?;
+
+        if let Some(space_val) = acc_obj.get("space") {
+            let space = space_val.as_u64().ok_or_else(|| {
+                (
+                    IpcErrorCode::InconsistentRpcAccount,
+                    "baseline account space must be u64".to_owned(),
+                )
+            })?;
+            if space != data.len() as u64 {
+                return Err((
+                    IpcErrorCode::InconsistentRpcAccount,
+                    "baseline account space does not match decoded data length".to_owned(),
+                ));
+            }
+        }
+        let data_len = data.len() as u64;
+        if data_len > entry.max_data_len || data_len > max_account_data_bytes {
+            return Err((
+                IpcErrorCode::ResourceLimit,
+                "baseline account data exceeds manifest max_data_len or account_data_bytes"
+                    .to_owned(),
+            ));
+        }
+
+        let record = AccountRecord {
+            key: entry.key,
+            owner,
+            lamports,
+            rent_epoch,
+            data_offset: 0,
+            data_len,
+            last_write_slot: 0,
+            last_write_bank_id: 0,
+            write_version: 0,
+            baseline_observed_slot: ctx_slot,
+            baseline_observed_bank_id: resolved_bank_id,
+            covered_observed_seq: 0,
+            signature: [0u8; 64],
+            data_sha256: raw_sha256(&data),
+            state: AccountState::Present,
+            source_kind: AccountSourceKind::FinalizedRpc,
+            executable,
+            flags: ACCOUNT_FLAG_BASELINE_PAIR,
+        };
+        out.push(OwnedAccountRecord { record, data });
+    }
+
+    Ok(out)
+}
+
+/// Strictly decodes standard padded base64 (padding allowed ONLY at the end, canonical bits).
+fn decode_canonical_base64(input: &str) -> Result<Vec<u8>, (IpcErrorCode, String)> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err((
+            IpcErrorCode::InconsistentRpcAccount,
+            "non-canonical base64 length".to_owned(),
+        ));
+    }
+    if let Some(first_pad) = bytes.iter().position(|&b| b == b'=') {
+        if first_pad + 2 < bytes.len() || !bytes[first_pad..].iter().all(|&b| b == b'=') {
+            return Err((
+                IpcErrorCode::InconsistentRpcAccount,
+                "base64 padding may only appear at the end".to_owned(),
+            ));
+        }
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(bytes)
+        .map_err(|_| {
+            (
+                IpcErrorCode::InconsistentRpcAccount,
+                "invalid canonical base64".to_owned(),
+            )
+        })?;
+    if base64::engine::general_purpose::STANDARD.encode(&decoded) != input {
+        return Err((
+            IpcErrorCode::InconsistentRpcAccount,
+            "non-canonical base64 encoding".to_owned(),
+        ));
+    }
+    Ok(decoded)
+}
+
+/// Parses JSON with strict rejection of duplicate object keys and excessive nesting depth
+/// (sol-review checklist item 5).
+fn parse_strict_json(input: &str) -> Result<serde_json::Value, (IpcErrorCode, String)> {
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct StrictSeed(usize);
+
+    impl<'de> DeserializeSeed<'de> for StrictSeed {
+        type Value = serde_json::Value;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            if self.0 > MAX_JSON_NESTING_DEPTH {
+                return Err(serde::de::Error::custom("json nesting depth exceeded"));
+            }
+            deserializer.deserialize_any(StrictVisitor(self.0))
+        }
+    }
+
+    struct StrictVisitor(usize);
+
+    impl<'de> Visitor<'de> for StrictVisitor {
+        type Value = serde_json::Value;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("valid JSON value")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Bool(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            serde_json::Number::from_f64(v)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| E::custom("non-finite float in JSON"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v))
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut vec = Vec::new();
+            while let Some(elem) = seq.next_element_seed(StrictSeed(self.0 + 1))? {
+                vec.push(elem);
+            }
+            Ok(serde_json::Value::Array(vec))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut obj = serde_json::Map::new();
+            let mut seen = HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if !seen.insert(key.clone()) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate JSON object key: {key}"
+                    )));
+                }
+                let val = map.next_value_seed(StrictSeed(self.0 + 1))?;
+                obj.insert(key, val);
+            }
+            Ok(serde_json::Value::Object(obj))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(input);
+    let value = StrictSeed(0)
+        .deserialize(&mut de)
+        .map_err(|e| (IpcErrorCode::InvalidRequest, format!("invalid JSON: {e}")))?;
+    de.end()
+        .map_err(|e| (IpcErrorCode::InvalidRequest, format!("trailing JSON: {e}")))?;
+    Ok(value)
+}

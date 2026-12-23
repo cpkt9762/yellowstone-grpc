@@ -1,0 +1,3366 @@
+//! LS-B U2 V2 integration test suite (§4.3).
+//!
+//! Covers all 25 frozen V2 test cases against the real Yellowstone plugin producer, U1 codec/reader,
+//! local Unix IPC, block reconstruction, legacy SHM v1, and CONFIRMED B projections.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Barrier,
+};
+use std::time::Duration;
+
+use agave_geyser_plugin_interface::geyser_plugin_interface::{
+    GeyserPlugin, ReplicaAccountInfoV3, ReplicaAccountInfoVersions,
+};
+use arc_swap::ArcSwap;
+use base64::Engine as _;
+use prost_types::Timestamp;
+use solana_pubkey::Pubkey;
+use solana_shm_accounts::layout::ShmConfig;
+use solana_shm_accounts::publication::codec::{
+    compute_baselines_digest, compute_manifest_digest, encode_source, PublicationCodec,
+};
+use solana_shm_accounts::publication::control::{
+    current_euid, format_coverage_dir_name, format_generation_file_name, format_source_dir_name,
+    monotonic_now_ns, ControlRegionReader,
+};
+use solana_shm_accounts::publication::identity::{
+    domain_hash, raw_sha256, BaselineBatchRecord, ManifestEntry, OwnedBaselineBatch, SourceRecord,
+};
+use solana_shm_accounts::publication::layout::{
+    AccountSourceKind, AccountState, ControlState, IpcOpcode, Limits, PresencePolicy, SourceClass,
+    ACCOUNT_FLAG_RAW_TOMBSTONE, BANK_FLAG_FOOTER_PRESENT, BANK_FLAG_FOOTER_REQUIRED,
+    CLOCK_SYSVAR_KEY, FORMAT_MAJOR, FORMAT_MINOR, SYSVAR_OWNER,
+};
+use solana_shm_accounts::publication::{
+    FrozenAccountRef, Invalidation, IpcErrorCode, LsManifest, PublicationClient,
+    PublicationClientConfig, PublicationError, SnapshotError,
+};
+use solana_shm_accounts::writer::ShmWriter;
+use yellowstone_grpc_geyser::block_reconstruction_v2::{
+    BlockMachineStorage, MUST_HAVE_SYSVAR_ACCOUNTS,
+};
+use yellowstone_grpc_geyser::grpc::GrpcService;
+use yellowstone_grpc_geyser::history_session::HistorySession;
+use yellowstone_grpc_geyser::order_stream::{BankGroup, OrderSession};
+use yellowstone_grpc_geyser::plugin::entry::Plugin;
+use yellowstone_grpc_geyser::plugin::message::{
+    Message, MessageAccount, MessageAccountInfo, MessageBlockMeta, MessageSlot, SlotStatus,
+};
+use yellowstone_grpc_geyser::plugin::shm::ShmSubscriptionState;
+use yellowstone_grpc_geyser::publication::budget::ExtraBudgetCaps;
+use yellowstone_grpc_geyser::publication::protocol::make_ipc_header;
+use yellowstone_grpc_geyser::publication::{
+    hash_block_footer_proto, hash_block_meta_fields, BankMeta, BaselineBatch, BorrowedAccount,
+    IpcControlClient, OwnedAccount, ProducerTimingConfig, PublicationProducer,
+    PublicationRegistryConfig, ReconstructionReceipt, RegisterManifest, RegistrationAck,
+};
+use yellowstone_grpc_geyser::tracked_history::HistoryRegistry;
+use yellowstone_grpc_proto::prelude::*;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TestDir {
+    root: PathBuf,
+    sock_path: PathBuf,
+}
+
+impl TestDir {
+    fn new(tag: &str) -> Self {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        // Relative base under <Y-LS>/target/test-data/publication-v2 keeps Unix socket paths
+        // strictly under macOS's 104-byte sun_path limit while never using /tmp.
+        let rel_base = PathBuf::from("../target/test-data/publication-v2");
+        fs::create_dir_all(&rel_base).expect("create test-data base dir");
+        let dir_name = format!("u2-{tag}-{pid}-{id}");
+        let root = rel_base.join(&dir_name);
+        if root.exists() {
+            let _ = fs::remove_dir_all(&root);
+        }
+        fs::create_dir_all(&root).expect("create per-test dir");
+        let sock_path = rel_base.join(format!("s-{pid}-{id}.sock"));
+        let _ = fs::remove_file(&sock_path);
+        Self { root, sock_path }
+    }
+
+    fn data_root(&self) -> PathBuf {
+        self.root.join("shm")
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.sock_path);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn alpenglow_clock_key() -> [u8; 32] {
+    Pubkey::find_program_address(&[b"alpenclock"], &agave_feature_set::alpenglow::id())
+        .0
+        .to_bytes()
+}
+
+const fn make_source(seed: u8) -> SourceRecord {
+    SourceRecord {
+        major: FORMAT_MAJOR,
+        minor: FORMAT_MINOR,
+        flags: 0,
+        source_uuid: [seed; 16],
+        os_boot_id: [0x08; 16],
+        genesis_hash: [0x09; 32],
+        validator_identity: [0x0a; 32],
+        validator_git: [0x0b; 20],
+        plugin_git: [0x0c; 20],
+        build_manifest_hash: [0x0d; 32],
+        runtime_profile_hash: [0u8; 32],
+        deployment_binding_hash: [0x0f; 32],
+        source_start_mono_ns: 1,
+    }
+}
+
+fn clock_data(slot: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40);
+    out.extend_from_slice(&slot.to_le_bytes());
+    out.extend_from_slice(&0i64.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&(slot as i64).to_le_bytes());
+    out
+}
+
+fn sorted_manifest(entries: &mut [ManifestEntry]) {
+    entries.sort_by_key(|e| e.key);
+}
+
+fn standard_manifest() -> Vec<ManifestEntry> {
+    let mut entries = vec![
+        ManifestEntry {
+            key: [0x01; 32],
+            roles: 1,
+            max_data_len: 1024,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::AmmState,
+        },
+        ManifestEntry {
+            key: [0x04; 32],
+            roles: 32,
+            max_data_len: 1024,
+            presence_policy: PresencePolicy::AllowProvenAbsent,
+            source_class: SourceClass::ExternalDependency,
+        },
+        ManifestEntry {
+            key: CLOCK_SYSVAR_KEY,
+            roles: 1 << 13,
+            max_data_len: 40,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::ProgramAndRuntime,
+        },
+    ];
+    sorted_manifest(&mut entries);
+    entries
+}
+
+fn start_producer(
+    td: &TestDir,
+    seed: u8,
+    limits: Limits,
+    extra_caps: ExtraBudgetCaps,
+    timing: ProducerTimingConfig,
+    with_socket: bool,
+) -> Arc<PublicationProducer> {
+    let cfg = PublicationRegistryConfig {
+        data_root: td.data_root(),
+        consumer_uid: current_euid(),
+        source: make_source(seed),
+        configured_limits: limits,
+        extra_caps,
+    };
+    PublicationProducer::start(cfg, with_socket.then(|| td.sock_path.clone()), timing)
+        .expect("start publication producer")
+}
+
+fn register_epoch(
+    producer: &PublicationProducer,
+    manifest: Vec<ManifestEntry>,
+    previous_epoch: u64,
+    limits: Limits,
+) -> RegistrationAck {
+    producer
+        .register(RegisterManifest {
+            request_id: previous_epoch + 1,
+            expected_source_digest: producer.registry().source_digest(),
+            previous_epoch,
+            requested_limits: limits,
+            manifest,
+        })
+        .expect("register manifest")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_account(
+    producer: &PublicationProducer,
+    slot: u64,
+    bank_id: u64,
+    key: [u8; 32],
+    owner: [u8; 32],
+    lamports: u64,
+    executable: bool,
+    rent_epoch: u64,
+    data: &[u8],
+    write_version: u64,
+    signature: Option<[u8; 64]>,
+    mono_ns: u64,
+) -> Result<(), PublicationError> {
+    let borrowed = BorrowedAccount {
+        slot,
+        bank_id,
+        key,
+        owner,
+        lamports,
+        executable,
+        rent_epoch,
+        data,
+        write_version,
+        signature,
+        callback_mono_ns: mono_ns,
+    };
+    let ingress = producer.admit_account(borrowed)?;
+    if let Some(seq) = ingress.ingress_seq() {
+        let owned = OwnedAccount::from_borrowed(borrowed, seq)?;
+        ingress.commit(owned)?;
+    }
+    Ok(())
+}
+
+fn feed_four_sysvars(producer: &PublicationProducer, slot: u64, bank_id: u64, mono_ns: u64) {
+    let clk = clock_data(slot);
+    for (i, pk) in MUST_HAVE_SYSVAR_ACCOUNTS.iter().enumerate() {
+        let key = pk.to_bytes();
+        let data: &[u8] = if key == CLOCK_SYSVAR_KEY {
+            &clk
+        } else {
+            &[1u8; 8]
+        };
+        commit_account(
+            producer,
+            slot,
+            bank_id,
+            key,
+            SYSVAR_OWNER,
+            1,
+            false,
+            0,
+            data,
+            slot * 10 + i as u64,
+            None,
+            mono_ns + i as u64,
+        )
+        .expect("commit sysvar");
+    }
+}
+
+type ExtraAccountSpec<'a> = (
+    [u8; 32],
+    [u8; 32],
+    u64,
+    bool,
+    u64,
+    &'a [u8],
+    u64,
+    Option<[u8; 64]>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn complete_bank_events(
+    producer: &PublicationProducer,
+    slot: u64,
+    bank_id: u64,
+    parent_slot: u64,
+    last_bh: [u8; 32],
+    parent_bh: [u8; 32],
+    extra_accounts: &[ExtraAccountSpec<'_>],
+    tx_count: u64,
+    entries_count: u64,
+    rooted: bool,
+    mono_ns: u64,
+) {
+    producer
+        .on_created_bank(slot, bank_id, Some(parent_slot), mono_ns)
+        .expect("created bank");
+    feed_four_sysvars(producer, slot, bank_id, mono_ns + 10);
+    for (idx, &(k, owner, lamports, exec, rent, data, wv, sig)) in extra_accounts.iter().enumerate()
+    {
+        commit_account(
+            producer,
+            slot,
+            bank_id,
+            k,
+            owner,
+            lamports,
+            exec,
+            rent,
+            data,
+            wv,
+            sig,
+            mono_ns + 20 + idx as u64,
+        )
+        .expect("commit extra account");
+    }
+    for t in 0..tx_count {
+        let mut sig = [0u8; 64];
+        sig[0..8].copy_from_slice(&slot.to_le_bytes());
+        sig[8..16].copy_from_slice(&t.to_le_bytes());
+        producer
+            .on_transaction(slot, bank_id, t, sig, false, false, mono_ns + 100 + t)
+            .expect("tx");
+    }
+    if entries_count > 0 {
+        for e in 0..entries_count {
+            let (start_tx, exec_tx) = if e == 0 { (0, tx_count) } else { (tx_count, 0) };
+            producer
+                .on_entry(
+                    slot,
+                    bank_id,
+                    e,
+                    start_tx,
+                    exec_tx,
+                    1,
+                    [e as u8; 32],
+                    mono_ns + 200 + e,
+                )
+                .expect("entry");
+        }
+    }
+    let meta = BankMeta {
+        slot,
+        bank_id,
+        parent_slot,
+        last_blockhash: last_bh,
+        parent_last_blockhash: parent_bh,
+        executed_transaction_count: tx_count,
+        entries_count,
+        callback_mono_ns: mono_ns + 300,
+    };
+    producer.close_accounts(meta).expect("close_accounts");
+    producer
+        .on_processed(slot, bank_id, Some(parent_slot), mono_ns + 310)
+        .expect("processed");
+    let receipt = ReconstructionReceipt {
+        slot,
+        bank_id,
+        parent_slot,
+        sysvar_mask: 0x0f,
+        footer_required: false,
+        footer_present: false,
+        tx_count,
+        entry_count: entries_count,
+        blockmeta_digest: hash_block_meta_fields(
+            slot,
+            bank_id,
+            parent_slot,
+            last_bh,
+            parent_bh,
+            tx_count,
+            entries_count,
+        ),
+        footer_digest: [0u8; 32],
+    };
+    producer.on_reconstructed(receipt).expect("reconstructed");
+    if rooted {
+        producer
+            .on_rooted(slot, bank_id, Some(parent_slot), mono_ns + 320)
+            .expect("rooted");
+    }
+    producer.flush().expect("flush");
+}
+
+type RpcAccountSpec = ([u8; 32], u64, bool, u64, Vec<u8>);
+
+#[allow(clippy::too_many_arguments)]
+fn make_rpc_baseline_batch(
+    ack_digest: [u8; 32],
+    batch_id: u64,
+    context_slot: u64,
+    resolved_bank_id: u64,
+    min_context_slot: u64,
+    first_key_index: u32,
+    entries: &[ManifestEntry],
+    values: &[Option<RpcAccountSpec>],
+) -> BaselineBatch {
+    let key_strs: Vec<String> = entries
+        .iter()
+        .map(|e| bs58::encode(e.key).into_string())
+        .collect();
+    let req_json = serde_json::json!({
+        "id": batch_id + 1,
+        "jsonrpc": "2.0",
+        "method": "getMultipleAccounts",
+        "params": [
+            key_strs,
+            {
+                "commitment": "finalized",
+                "encoding": "base64",
+                "minContextSlot": min_context_slot
+            }
+        ]
+    });
+    let val_json: Vec<serde_json::Value> = values
+        .iter()
+        .map(|v| match v {
+            None => serde_json::Value::Null,
+            Some((owner, lamports, executable, rent_epoch, data)) => {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+                serde_json::json!({
+                    "data": [b64, "base64"],
+                    "executable": executable,
+                    "lamports": lamports,
+                    "owner": bs58::encode(owner).into_string(),
+                    "rentEpoch": rent_epoch,
+                    "space": data.len()
+                })
+            }
+        })
+        .collect();
+    let resp_json = serde_json::json!({
+        "id": batch_id + 1,
+        "jsonrpc": "2.0",
+        "result": {
+            "context": { "slot": context_slot },
+            "value": val_json
+        }
+    });
+    let raw_request = serde_json::to_vec(&req_json).expect("serialize req");
+    let raw_response = serde_json::to_vec(&resp_json).expect("serialize resp");
+    let record = BaselineBatchRecord {
+        batch_id,
+        context_slot,
+        resolved_bank_id,
+        first_key_index,
+        key_count: entries.len() as u32,
+        request_offset: 0,
+        request_len: raw_request.len() as u64,
+        response_offset: 0,
+        response_len: raw_response.len() as u64,
+        request_sha256: raw_sha256(&raw_request),
+        response_sha256: raw_sha256(&raw_response),
+    };
+    BaselineBatch {
+        ack_digest,
+        record,
+        raw_request,
+        raw_response,
+    }
+}
+
+fn now_ns() -> u64 {
+    monotonic_now_ns().expect("read monotonic clock")
+}
+
+/// Helper: registers `standard_manifest`, completes rooted banks 98 -> 99 -> 100, submits
+/// baseline batches at 98/99, and finishes baseline to produce Ready generation 1 at slot 100.
+fn bootstrap_ready_at_slot_100(
+    producer: &PublicationProducer,
+    limits: Limits,
+) -> (RegistrationAck, Vec<ManifestEntry>) {
+    producer.observe_callback(97);
+    let manifest = standard_manifest();
+    let ack = register_epoch(producer, manifest.clone(), 0, limits);
+    assert_eq!(ack.coverage.activation_slot_exclusive, 97);
+    let t0 = now_ns();
+
+    // Bank 98 (parent 97 <= S)
+    complete_bank_events(
+        producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
+    // Bank 99 updates [0x01; 32]
+    complete_bank_events(
+        producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            42,
+            true,
+            9,
+            &[0x00, 0x01, 0xfe],
+            11,
+            None,
+        )],
+        0,
+        0,
+        true,
+        t0 + 10_000,
+    );
+    // Bank 100 updates only Clock (via feed_four_sysvars)
+    complete_bank_events(
+        producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 20_000,
+    );
+
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        98,
+        98,
+        98,
+        0,
+        &manifest[0..1],
+        &[Some(([0x02; 32], 41, true, 9, vec![0x00, 0x01, 0xfd]))],
+    );
+    let b1 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        1,
+        99,
+        99,
+        98,
+        1,
+        &manifest[1..2],
+        &[None],
+    );
+    let b2 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        2,
+        99,
+        99,
+        98,
+        2,
+        &manifest[2..3],
+        &[Some((SYSVAR_OWNER, 1, false, 0, clock_data(99)))],
+    );
+
+    let owned_batches = vec![
+        OwnedBaselineBatch {
+            record: b0.record,
+            raw_request: b0.raw_request.clone(),
+            raw_response: b0.raw_response.clone(),
+        },
+        OwnedBaselineBatch {
+            record: b1.record,
+            raw_request: b1.raw_request.clone(),
+            raw_response: b1.raw_response.clone(),
+        },
+        OwnedBaselineBatch {
+            record: b2.record,
+            raw_request: b2.raw_request.clone(),
+            raw_response: b2.raw_response.clone(),
+        },
+    ];
+    let baseline_digest = compute_baselines_digest(&owned_batches).expect("baseline digest");
+
+    producer.submit_baseline(b0).expect("submit b0");
+    producer.submit_baseline(b1).expect("submit b1");
+    producer.submit_baseline(b2).expect("submit b2");
+
+    let ready = producer
+        .finish_baseline_checked(ack.coverage.ack_digest, 3, baseline_digest)
+        .expect("finish baseline");
+    assert_eq!(ready.first_generation, 1);
+    assert_eq!(ready.coverage.anchor_slot, 100);
+    (ack, manifest)
+}
+
+fn read_generation_page(
+    producer: &PublicationProducer,
+    epoch: u64,
+    generation: u64,
+) -> solana_shm_accounts::publication::ValidatedPage {
+    let dir = producer
+        .registry()
+        .data_root()
+        .join(format_source_dir_name(
+            &producer.registry().source().source_uuid,
+        ))
+        .join(format_coverage_dir_name(epoch));
+    let raw =
+        fs::read(dir.join(format_generation_file_name(generation))).expect("read generation file");
+    PublicationCodec::decode(&raw).expect("decode valid generation page")
+}
+
+// ===========================================================================
+// 25 Frozen V2 Tests (§4.3)
+// ===========================================================================
+
+#[test]
+fn manifest_registration_linearizes_with_inflight_callbacks() {
+    let td = TestDir::new("lin");
+    let producer = start_producer(
+        &td,
+        1,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    producer.observe_callback(99);
+
+    let entered = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    let prod_cb = Arc::clone(&producer);
+    let e_cb = Arc::clone(&entered);
+    let r_cb = Arc::clone(&resume);
+
+    let handle = std::thread::spawn(move || {
+        // Callback enters slot 100 before registration, pauses before returning.
+        prod_cb.observe_callback(100);
+        e_cb.wait();
+        r_cb.wait();
+        commit_account(
+            &prod_cb,
+            100,
+            100,
+            [0x01; 32],
+            [0x02; 32],
+            50,
+            false,
+            0,
+            &[9, 9],
+            1,
+            None,
+            1000,
+        )
+        .expect("pre-activation callback must be ignored cleanly");
+    });
+
+    entered.wait();
+    let ack = register_epoch(&producer, standard_manifest(), 0, Limits::hard_limits());
+    assert!(
+        ack.coverage.activation_slot_exclusive >= 100,
+        "in-flight callback at slot 100 must be excluded by activation watermark S"
+    );
+    resume.wait();
+    handle.join().expect("callback thread");
+    producer.flush().expect("flush");
+
+    // Slot 100 must NOT be tracked as pending/completed; slot 101 must be captured cleanly.
+    let st100 = producer
+        .query_bank_status((100, 100))
+        .expect("query 100")
+        .expect("active epoch");
+    assert!(!st100.target_completed);
+    assert_eq!(st100.pending_count, 0);
+
+    complete_bank_events(
+        &producer,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        now_ns(),
+    );
+    let st101 = producer
+        .query_bank_status((101, 101))
+        .expect("query 101")
+        .expect("active epoch");
+    assert!(st101.target_completed);
+}
+
+#[test]
+fn ordinary_grpc_subscription_cannot_replace_ls_manifest() {
+    let td = TestDir::new("grpc-iso");
+    let producer = start_producer(
+        &td,
+        2,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let manifest = standard_manifest();
+    let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+    let expected_digest = compute_manifest_digest(&manifest).expect("manifest digest");
+
+    // Trigger real legacy gRPC SHM subscription replacement with completely different accounts.
+    let other_key = [0xee; 32];
+    let other_pk = Pubkey::new_from_array(other_key);
+    let shm_v1_path = td.root.join("legacy-iso-v1.shm");
+    let writer = ShmWriter::create(&ShmConfig {
+        shm_path: shm_v1_path.to_string_lossy().into_owned(),
+        accounts: vec![other_key],
+        capacities: vec![64],
+    })
+    .expect("create v1 shm");
+    writer.set_ready();
+    drop(writer);
+
+    let legacy_shm = ArcSwap::from_pointee(ShmSubscriptionState::empty());
+    let req = SubscribeRequest {
+        accounts: HashMap::from([(
+            "other".to_owned(),
+            SubscribeRequestFilterAccounts {
+                account: vec![other_pk.to_string()],
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    GrpcService::maybe_update_shm_subscription(
+        &req,
+        &legacy_shm,
+        Some(shm_v1_path.to_str().expect("utf8 shm path")),
+    );
+    assert!(legacy_shm.load().accounts.contains(&other_key));
+
+    // LS manifest, epoch, and digest must remain completely untouched.
+    let active = producer.active_epoch().expect("active epoch");
+    assert_eq!(active.coverage_epoch, ack.coverage.coverage_epoch);
+    assert_eq!(active.coverage.manifest_digest, expected_digest);
+    assert_eq!(active.manifest, manifest);
+    assert!(active.lookup_key(&[0xee; 32]).is_none());
+}
+
+#[test]
+fn owner_rejected_ls_account_is_captured_without_changing_legacy() {
+    let td = TestDir::new("owner-rej");
+    let rejected_owner = Pubkey::new_from_array([0xaa; 32]);
+    let target_key = [0x01; 32];
+    let shm_v1_path = td.root.join("legacy-v1.shm");
+
+    // Create a legacy SHM v1 file containing target_key so we can prove owner-rejected
+    // accounts are STILL dropped by legacy SHM while captured by LS.
+    let writer = ShmWriter::create(&ShmConfig {
+        shm_path: shm_v1_path.to_string_lossy().into_owned(),
+        accounts: vec![target_key],
+        capacities: vec![64],
+    })
+    .expect("create legacy shm v1");
+    writer.set_ready();
+    drop(writer);
+
+    let grpc_sock = td.root.join("grpc-or.sock");
+    let cfg_path = td.root.join("plugin.json");
+    let cfg_json = serde_json::json!({
+        "libpath": "/unused.so",
+        "grpc": {
+            "address": format!("unix://{}", grpc_sock.display()),
+            "channel_capacity": "128",
+            "filters": {
+                "accounts": {
+                    "owner_reject": [rejected_owner.to_string()]
+                }
+            }
+        },
+        "shm": {
+            "shm_path": shm_v1_path.to_string_lossy()
+        },
+        "publication": {
+            "enabled": true,
+            "control_socket": td.sock_path.to_string_lossy(),
+            "data_root": td.data_root().to_string_lossy(),
+            "consumer_uid": current_euid(),
+            "node_binding": {
+                "genesis_hash": bs58::encode([0x09; 32]).into_string(),
+                "validator_identity": bs58::encode([0x0a; 32]).into_string(),
+                "validator_git": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+                "build_manifest_hash": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+                "deployment_binding_hash": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+            }
+        }
+    });
+    fs::write(
+        &cfg_path,
+        serde_json::to_vec(&cfg_json).expect("serialize plugin config"),
+    )
+    .expect("write plugin config");
+
+    let mut plugin = Plugin::default();
+    plugin
+        .on_load(cfg_path.to_str().expect("utf8 cfg path"), false)
+        .expect("load plugin");
+
+    // Subscribe legacy SHM to target_key.
+    let legacy_shm_state = plugin.shm_state().expect("shm_state");
+    let shm_writer = ShmWriter::open(shm_v1_path.to_str().expect("shm path")).expect("open v1");
+    legacy_shm_state.store(Arc::new(ShmSubscriptionState {
+        accounts: HashSet::from([target_key]),
+        writer: Some(shm_writer),
+    }));
+
+    let producer = plugin.publication().expect("publication enabled");
+    let manifest = standard_manifest();
+    let _ack = register_epoch(&producer, manifest, 0, Limits::hard_limits());
+
+    // Deliver account owned by `rejected_owner` via real GeyserPlugin callback.
+    let payload = [0xde, 0xad, 0xbe, 0xef];
+    let info = ReplicaAccountInfoV3 {
+        pubkey: &target_key,
+        lamports: 777,
+        owner: rejected_owner.as_ref(),
+        executable: false,
+        rent_epoch: 5,
+        data: &payload,
+        write_version: 42,
+        txn: None,
+    };
+    plugin
+        .update_account_for_bank(ReplicaAccountInfoVersions::V0_0_3(&info), 10, 10)
+        .expect("update_account_for_bank");
+    producer.flush().expect("flush");
+
+    // Legacy SHM v1 MUST NOT have received the owner-rejected account.
+    let v1_reader =
+        solana_shm_accounts::reader::ShmReader::open(shm_v1_path.to_str().expect("shm path"))
+            .expect("open v1 reader");
+    let v1_snap = v1_reader.read_account(&target_key).expect("read v1 slot");
+    assert_eq!(
+        v1_snap.lamports, 0,
+        "legacy SHM v1 must still drop owner_reject account"
+    );
+
+    // LS MUST have captured the owner-rejected account in full.
+    let active = producer.active_epoch().expect("active epoch");
+    let ctrl_reader = ControlRegionReader::open(active.control.path()).expect("open control.shm");
+    assert!(
+        ctrl_reader
+            .read_key_observed_seq(&target_key)
+            .expect("key watermark")
+            > 0,
+        "LS must capture owner-rejected account before legacy drop"
+    );
+
+    plugin.on_unload();
+}
+
+#[test]
+fn account_before_created_bank_is_retained() {
+    let td = TestDir::new("pre-cb");
+    let producer = start_producer(
+        &td,
+        3,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    // Slot 101: deliver account write & Clock BEFORE CreatedBank!
+    commit_account(
+        &producer,
+        101,
+        101,
+        [0x01; 32],
+        [0x02; 32],
+        999,
+        false,
+        12,
+        &[1, 2, 3, 4],
+        200,
+        None,
+        now_ns() + 40_000,
+    )
+    .expect("pre-CreatedBank account");
+    feed_four_sysvars(&producer, 101, 101, now_ns() + 40_010);
+
+    // Now CreatedBank arrives and must NOT clear earlier account writes.
+    producer
+        .on_created_bank(101, 101, Some(100), now_ns() + 40_020)
+        .expect("created bank after account");
+    let meta = BankMeta {
+        slot: 101,
+        bank_id: 101,
+        parent_slot: 100,
+        last_blockhash: [101u8; 32],
+        parent_last_blockhash: [100u8; 32],
+        executed_transaction_count: 0,
+        entries_count: 0,
+        callback_mono_ns: now_ns() + 40_030,
+    };
+    producer.close_accounts(meta).expect("close_accounts");
+    producer
+        .on_processed(101, 101, Some(100), now_ns() + 40_040)
+        .expect("processed");
+    producer
+        .on_reconstructed(ReconstructionReceipt {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            sysvar_mask: 0x0f,
+            footer_required: false,
+            footer_present: false,
+            tx_count: 0,
+            entry_count: 0,
+            blockmeta_digest: hash_block_meta_fields(101, 101, 100, [101u8; 32], [100u8; 32], 0, 0),
+            footer_digest: [0u8; 32],
+        })
+        .expect("receipt");
+    producer.flush().expect("flush");
+
+    let snap = producer.control_snapshot().expect("ctrl");
+    assert_eq!(snap.latest_generation, 2);
+    let page = read_generation_page(&producer, ack.coverage.coverage_epoch, 2);
+    let acc = page
+        .accounts()
+        .iter()
+        .find(|a| a.record.key == [0x01; 32])
+        .expect("account present");
+    assert_eq!(acc.record.lamports, 999);
+    assert_eq!(acc.data, vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn blockmeta_waits_for_admitted_account_guard_drain() {
+    let td = TestDir::new("guard-drain");
+    let producer = start_producer(
+        &td,
+        4,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    producer
+        .on_created_bank(101, 101, Some(100), now_ns() + 40_000)
+        .expect("cb");
+    feed_four_sysvars(&producer, 101, 101, now_ns() + 40_010);
+
+    // Admit account guard and HOLD it before BlockMeta closes the gate.
+    let borrowed = BorrowedAccount {
+        slot: 101,
+        bank_id: 101,
+        key: [0x01; 32],
+        owner: [0x02; 32],
+        lamports: 1234,
+        executable: false,
+        rent_epoch: 1,
+        data: &[7, 8, 9],
+        write_version: 500,
+        signature: None,
+        callback_mono_ns: now_ns() + 40_020,
+    };
+    let held_guard = producer.admit_account(borrowed).expect("admit held guard");
+    let seq = held_guard.ingress_seq().expect("tracked seq");
+
+    let meta = BankMeta {
+        slot: 101,
+        bank_id: 101,
+        parent_slot: 100,
+        last_blockhash: [101u8; 32],
+        parent_last_blockhash: [100u8; 32],
+        executed_transaction_count: 0,
+        entries_count: 0,
+        callback_mono_ns: now_ns() + 40_030,
+    };
+    producer.close_accounts(meta).expect("close_accounts");
+    producer
+        .on_processed(101, 101, Some(100), now_ns() + 40_040)
+        .expect("processed");
+    producer
+        .on_reconstructed(ReconstructionReceipt {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            sysvar_mask: 0x0f,
+            footer_required: false,
+            footer_present: false,
+            tx_count: 0,
+            entry_count: 0,
+            blockmeta_digest: hash_block_meta_fields(101, 101, 100, [101u8; 32], [100u8; 32], 0, 0),
+            footer_digest: [0u8; 32],
+        })
+        .expect("receipt");
+    producer.flush().expect("flush");
+
+    // Must NOT seal while admitted guard has not drained!
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        1
+    );
+
+    // Now finish copy & commit the held guard -> bank seals immediately.
+    let owned = OwnedAccount::from_borrowed(borrowed, seq).expect("owned");
+    held_guard.commit(owned).expect("commit held guard");
+    producer.flush().expect("flush after commit");
+
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        2
+    );
+    let page = read_generation_page(&producer, ack.coverage.coverage_epoch, 2);
+    let acc = page
+        .accounts()
+        .iter()
+        .find(|a| a.record.key == [0x01; 32])
+        .expect("account");
+    assert_eq!(acc.record.lamports, 1234);
+    assert_eq!(acc.data, vec![7, 8, 9]);
+}
+
+#[test]
+fn per_key_count_mismatch_invalidates_publication() {
+    let td = TestDir::new("per-key-mm");
+    let producer = start_producer(
+        &td,
+        5,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    // Case 1: attempting to commit a mismatched key against an admitted guard (same total, wrong key).
+    let borrowed = BorrowedAccount {
+        slot: 101,
+        bank_id: 101,
+        key: [0x01; 32],
+        owner: [0x02; 32],
+        lamports: 10,
+        executable: false,
+        rent_epoch: 0,
+        data: &[1],
+        write_version: 1,
+        signature: None,
+        callback_mono_ns: now_ns() + 40_000,
+    };
+    let guard = producer.admit_account(borrowed).expect("admit");
+    let seq = guard.ingress_seq().expect("seq");
+    let mut wrong_owned = OwnedAccount::from_borrowed(borrowed, seq).expect("owned");
+    wrong_owned.key = [0x04; 32]; // swaps key while keeping total count = 1
+    let err = guard
+        .commit(wrong_owned)
+        .expect_err("key mismatch must fail");
+    assert!(matches!(err, PublicationError::InvalidAccountRecord { .. }));
+    let snap = producer.control_snapshot().expect("ctrl");
+    assert_eq!(snap.state, Some(ControlState::Invalid));
+    assert_eq!(snap.fatal_code, Invalidation::SourceConflict.code());
+    assert_eq!(snap.latest_generation, 1);
+
+    // Case 2: dropping an admitted guard without committing invalidates with SourceGap.
+    let _ack2 = register_epoch(&producer, standard_manifest(), 1, Limits::hard_limits());
+    let guard2 = producer
+        .admit_account(BorrowedAccount {
+            slot: 110,
+            bank_id: 110,
+            key: [0x01; 32],
+            owner: [0x02; 32],
+            lamports: 10,
+            executable: false,
+            rent_epoch: 0,
+            data: &[1],
+            write_version: 1,
+            signature: None,
+            callback_mono_ns: now_ns() + 50_000,
+        })
+        .expect("admit epoch 2");
+    drop(guard2);
+    let snap2 = producer.control_snapshot().expect("ctrl2");
+    assert_eq!(snap2.state, Some(ControlState::Invalid));
+    assert_eq!(snap2.fatal_code, Invalidation::SourceGap.code());
+    assert_eq!(snap2.latest_generation, 0);
+}
+
+#[test]
+fn write_version_order_is_independent_of_transaction_index() {
+    let td = TestDir::new("wv-order");
+    let producer = start_producer(
+        &td,
+        6,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    // Deliver write_versions out of order and with gaps (50, then 20, then 100) while tx indices are 0, 1.
+    let sig0 = [0x11; 64];
+    let sig1 = [0x22; 64];
+    complete_bank_events(
+        &producer,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[
+            ([0x01; 32], [0x02; 32], 500, false, 1, &[5], 50, Some(sig1)),
+            ([0x01; 32], [0x02; 32], 200, false, 1, &[2], 20, Some(sig0)),
+            (
+                [0x01; 32],
+                [0x02; 32],
+                1000,
+                false,
+                1,
+                &[9],
+                100,
+                Some(sig1),
+            ),
+        ],
+        2,
+        1,
+        false,
+        now_ns() + 40_000,
+    );
+
+    let snap = producer.control_snapshot().expect("ctrl");
+    assert_eq!(snap.latest_generation, 2);
+    let page = read_generation_page(&producer, ack.coverage.coverage_epoch, 2);
+    let acc = page
+        .accounts()
+        .iter()
+        .find(|a| a.record.key == [0x01; 32])
+        .expect("key");
+    assert_eq!(acc.record.write_version, 100);
+    assert_eq!(acc.record.lamports, 1000);
+    assert_eq!(acc.data, vec![9]);
+    let kc = page
+        .key_counts()
+        .iter()
+        .find(|k| k.key == [0x01; 32])
+        .expect("kc");
+    assert_eq!(kc.admitted, 3);
+    assert_eq!(kc.retained, 3);
+    assert_eq!(kc.selected_write_version, 100);
+}
+
+#[test]
+fn identical_account_duplicate_is_counted_and_conflict_rejected() {
+    let td = TestDir::new("dup-conflict");
+    let producer = start_producer(
+        &td,
+        7,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    // Part A: identical duplicate (same bank, key, write_version, all fields equal) -> counted & valid.
+    complete_bank_events(
+        &producer,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[
+            (
+                [0x01; 32],
+                [0x02; 32],
+                300,
+                false,
+                7,
+                &[3, 3],
+                77,
+                Some([0xaa; 64]),
+            ),
+            (
+                [0x01; 32],
+                [0x02; 32],
+                300,
+                false,
+                7,
+                &[3, 3],
+                77,
+                Some([0xaa; 64]),
+            ),
+        ],
+        0,
+        0,
+        false,
+        now_ns() + 40_000,
+    );
+    let page2 = read_generation_page(&producer, ack.coverage.coverage_epoch, 2);
+    assert_eq!(page2.completion().duplicate_account_callbacks, 1);
+    let kc = page2
+        .key_counts()
+        .iter()
+        .find(|k| k.key == [0x01; 32])
+        .expect("kc");
+    assert_eq!(kc.admitted, 2);
+    assert_eq!(kc.retained, 2);
+
+    // Part B: same (bank, key, write_version) with DIFFERING content -> immediate SourceConflict!
+    producer
+        .on_created_bank(102, 102, Some(101), now_ns() + 50_000)
+        .expect("cb 102");
+    commit_account(
+        &producer,
+        102,
+        102,
+        [0x01; 32],
+        [0x02; 32],
+        400,
+        false,
+        7,
+        &[4, 4],
+        88,
+        Some([0xbb; 64]),
+        now_ns() + 50_010,
+    )
+    .expect("first write");
+    commit_account(
+        &producer,
+        102,
+        102,
+        [0x01; 32],
+        [0x02; 32],
+        401, // differs!
+        false,
+        7,
+        &[4, 4],
+        88,
+        Some([0xbb; 64]),
+        now_ns() + 50_020,
+    )
+    .expect("conflicting write enqueued");
+    producer.flush().expect("flush conflict");
+
+    let snap = producer.control_snapshot().expect("ctrl");
+    assert_eq!(snap.state, Some(ControlState::Invalid));
+    assert_eq!(snap.fatal_code, Invalidation::SourceConflict.code());
+    assert_eq!(snap.latest_generation, 2);
+}
+
+#[test]
+fn signed_rollback_and_null_store_are_preserved() {
+    let td = TestDir::new("rollback-null");
+    let producer = start_producer(
+        &td,
+        8,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    // Signed failed-tx rollback on [0x01; 32], plus null-writer raw tombstone (lamports=0) on [0x04; 32].
+    let fail_sig = [0xfe; 64];
+    producer
+        .on_created_bank(101, 101, Some(100), now_ns() + 40_000)
+        .expect("cb");
+    feed_four_sysvars(&producer, 101, 101, now_ns() + 40_010);
+    commit_account(
+        &producer,
+        101,
+        101,
+        [0x01; 32],
+        [0x02; 32],
+        555,
+        false,
+        3,
+        &[1, 2],
+        10,
+        Some(fail_sig),
+        now_ns() + 40_020,
+    )
+    .expect("signed rollback");
+    commit_account(
+        &producer,
+        101,
+        101,
+        [0x04; 32],
+        [0x05; 32],
+        0, // tombstone!
+        true,
+        9,
+        &[0xaa, 0xbb],
+        11,
+        None, // null writer!
+        now_ns() + 40_030,
+    )
+    .expect("null tombstone");
+    producer
+        .on_transaction(101, 101, 0, fail_sig, false, true, now_ns() + 40_040)
+        .expect("failed tx");
+    producer
+        .on_entry(101, 101, 0, 0, 1, 1, [1u8; 32], now_ns() + 40_050)
+        .expect("entry");
+    producer
+        .close_accounts(BankMeta {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            last_blockhash: [101u8; 32],
+            parent_last_blockhash: [100u8; 32],
+            executed_transaction_count: 1,
+            entries_count: 1,
+            callback_mono_ns: now_ns() + 40_060,
+        })
+        .expect("close");
+    producer
+        .on_processed(101, 101, Some(100), now_ns() + 40_070)
+        .expect("processed");
+    producer
+        .on_reconstructed(ReconstructionReceipt {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            sysvar_mask: 0x0f,
+            footer_required: false,
+            footer_present: false,
+            tx_count: 1,
+            entry_count: 1,
+            blockmeta_digest: hash_block_meta_fields(101, 101, 100, [101u8; 32], [100u8; 32], 1, 1),
+            footer_digest: [0u8; 32],
+        })
+        .expect("receipt");
+    producer.flush().expect("flush");
+
+    let page = read_generation_page(&producer, ack.coverage.coverage_epoch, 2);
+    assert_eq!(page.completion().signed_callbacks, 1);
+    assert_eq!(page.completion().null_callbacks, 2); // Clock + [0x04; 32] tombstone
+    let k1 = page
+        .accounts()
+        .iter()
+        .find(|a| a.record.key == [0x01; 32])
+        .expect("k1");
+    assert_eq!(k1.record.signature, fail_sig);
+    assert_eq!(k1.record.lamports, 555);
+    let k4 = page
+        .accounts()
+        .iter()
+        .find(|a| a.record.key == [0x04; 32])
+        .expect("k4");
+    assert_eq!(k4.record.state, AccountState::Absent);
+    assert_eq!(k4.record.source_kind, AccountSourceKind::CommittedStore);
+    assert_ne!(k4.record.flags & ACCOUNT_FLAG_RAW_TOMBSTONE, 0);
+    assert_eq!(k4.record.owner, [0x05; 32]);
+    assert!(k4.record.executable);
+    assert_eq!(k4.data, vec![0xaa, 0xbb]);
+}
+
+#[test]
+fn processed_requires_exact_transaction_indices_and_signatures() {
+    for case in 0..4u8 {
+        let td = TestDir::new(&format!("tx-exact-{case}"));
+        let producer = start_producer(
+            &td,
+            10 + case,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+        producer
+            .on_created_bank(101, 101, Some(100), now_ns() + 40_000)
+            .expect("cb");
+        feed_four_sysvars(&producer, 101, 101, now_ns() + 40_010);
+
+        match case {
+            0 => {
+                // Duplicate tx index 0
+                let _ = producer.on_transaction(
+                    101,
+                    101,
+                    0,
+                    [1u8; 64],
+                    false,
+                    false,
+                    now_ns() + 40_020,
+                );
+                let _ = producer.on_transaction(
+                    101,
+                    101,
+                    0,
+                    [2u8; 64],
+                    false,
+                    false,
+                    now_ns() + 40_021,
+                );
+            }
+            1 => {
+                // Duplicate signature across distinct indices 0 and 1
+                let _ = producer.on_transaction(
+                    101,
+                    101,
+                    0,
+                    [9u8; 64],
+                    false,
+                    false,
+                    now_ns() + 40_020,
+                );
+                let _ = producer.on_transaction(
+                    101,
+                    101,
+                    1,
+                    [9u8; 64],
+                    false,
+                    false,
+                    now_ns() + 40_021,
+                );
+            }
+            2 => {
+                // Missing index 1 (hole: 0 and 2 when expected_transactions = 2)
+                let _ = producer.on_transaction(
+                    101,
+                    101,
+                    0,
+                    [1u8; 64],
+                    false,
+                    false,
+                    now_ns() + 40_020,
+                );
+                let _ = producer.on_transaction(
+                    101,
+                    101,
+                    2,
+                    [2u8; 64],
+                    false,
+                    false,
+                    now_ns() + 40_021,
+                );
+                let _ = producer.on_entry(101, 101, 0, 0, 2, 1, [1u8; 32], now_ns() + 40_025);
+                let _ = producer.close_accounts(BankMeta {
+                    slot: 101,
+                    bank_id: 101,
+                    parent_slot: 100,
+                    last_blockhash: [101u8; 32],
+                    parent_last_blockhash: [100u8; 32],
+                    executed_transaction_count: 2,
+                    entries_count: 1,
+                    callback_mono_ns: now_ns() + 40_030,
+                });
+                let _ = producer.on_processed(101, 101, Some(100), now_ns() + 40_040);
+                let _ = producer.on_reconstructed(ReconstructionReceipt {
+                    slot: 101,
+                    bank_id: 101,
+                    parent_slot: 100,
+                    sysvar_mask: 0x0f,
+                    footer_required: false,
+                    footer_present: false,
+                    tx_count: 2,
+                    entry_count: 1,
+                    blockmeta_digest: hash_block_meta_fields(
+                        101,
+                        101,
+                        100,
+                        [101u8; 32],
+                        [100u8; 32],
+                        2,
+                        1,
+                    ),
+                    footer_digest: [0u8; 32],
+                });
+            }
+            _ => {
+                // Excess transaction count (2 txs when BlockMeta says 1)
+                let _ = producer.on_transaction(
+                    101,
+                    101,
+                    0,
+                    [1u8; 64],
+                    false,
+                    false,
+                    now_ns() + 40_020,
+                );
+                let _ = producer.on_transaction(
+                    101,
+                    101,
+                    1,
+                    [2u8; 64],
+                    false,
+                    false,
+                    now_ns() + 40_021,
+                );
+                let _ = producer.close_accounts(BankMeta {
+                    slot: 101,
+                    bank_id: 101,
+                    parent_slot: 100,
+                    last_blockhash: [101u8; 32],
+                    parent_last_blockhash: [100u8; 32],
+                    executed_transaction_count: 1,
+                    entries_count: 1,
+                    callback_mono_ns: now_ns() + 40_030,
+                });
+            }
+        }
+        producer.flush().expect("flush");
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(
+            snap.state,
+            Some(ControlState::Invalid),
+            "tx case {case} must invalidate"
+        );
+        assert_eq!(snap.fatal_code, Invalidation::SourceConflict.code());
+        assert_eq!(snap.latest_generation, 1);
+    }
+}
+
+#[test]
+fn processed_requires_exact_entry_intervals() {
+    // Positive case: empty middle entry between two non-empty entries covering 0..2 succeeds.
+    {
+        let td = TestDir::new("ent-ok");
+        let producer = start_producer(
+            &td,
+            20,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        producer
+            .on_created_bank(101, 101, Some(100), now_ns() + 40_000)
+            .expect("cb");
+        feed_four_sysvars(&producer, 101, 101, now_ns() + 40_010);
+        producer
+            .on_transaction(101, 101, 0, [1u8; 64], false, false, now_ns() + 40_020)
+            .expect("tx0");
+        producer
+            .on_transaction(101, 101, 1, [2u8; 64], false, false, now_ns() + 40_021)
+            .expect("tx1");
+        producer
+            .on_entry(101, 101, 0, 0, 1, 1, [1u8; 32], now_ns() + 40_022)
+            .expect("e0");
+        producer
+            .on_entry(101, 101, 1, 1, 0, 1, [2u8; 32], now_ns() + 40_023)
+            .expect("e1 empty");
+        producer
+            .on_entry(101, 101, 2, 1, 1, 1, [3u8; 32], now_ns() + 40_024)
+            .expect("e2");
+        producer
+            .close_accounts(BankMeta {
+                slot: 101,
+                bank_id: 101,
+                parent_slot: 100,
+                last_blockhash: [101u8; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 2,
+                entries_count: 3,
+                callback_mono_ns: now_ns() + 40_030,
+            })
+            .expect("close");
+        producer
+            .on_processed(101, 101, Some(100), now_ns() + 40_040)
+            .expect("processed");
+        producer
+            .on_reconstructed(ReconstructionReceipt {
+                slot: 101,
+                bank_id: 101,
+                parent_slot: 100,
+                sysvar_mask: 0x0f,
+                footer_required: false,
+                footer_present: false,
+                tx_count: 2,
+                entry_count: 3,
+                blockmeta_digest: hash_block_meta_fields(
+                    101,
+                    101,
+                    100,
+                    [101u8; 32],
+                    [100u8; 32],
+                    2,
+                    3,
+                ),
+                footer_digest: [0u8; 32],
+            })
+            .expect("receipt");
+        producer.flush().expect("flush");
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").latest_generation,
+            2
+        );
+    }
+
+    // Negative cases: 0 = duplicate entry index, 1 = interval gap, 2 = interval overrun.
+    for case in 0..3u8 {
+        let td = TestDir::new(&format!("ent-bad-{case}"));
+        let producer = start_producer(
+            &td,
+            21 + case,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        producer
+            .on_created_bank(101, 101, Some(100), now_ns() + 40_000)
+            .expect("cb");
+        feed_four_sysvars(&producer, 101, 101, now_ns() + 40_010);
+        let _ = producer.on_transaction(101, 101, 0, [1u8; 64], false, false, now_ns() + 40_020);
+        let _ = producer.on_transaction(101, 101, 1, [2u8; 64], false, false, now_ns() + 40_021);
+        match case {
+            0 => {
+                // Duplicate index 0
+                let _ = producer.on_entry(101, 101, 0, 0, 1, 1, [1u8; 32], now_ns() + 40_022);
+                let _ = producer.on_entry(101, 101, 0, 1, 1, 1, [2u8; 32], now_ns() + 40_023);
+            }
+            1 => {
+                // Hole: entry 0 covers [0..1), entry 1 starts at 2 instead of 1
+                let _ = producer.on_entry(101, 101, 0, 0, 1, 1, [1u8; 32], now_ns() + 40_022);
+                let _ = producer.on_entry(101, 101, 1, 2, 1, 1, [2u8; 32], now_ns() + 40_023);
+            }
+            _ => {
+                // Overrun: entry 0 covers [0..3) when executed_transaction_count == 2
+                let _ = producer.on_entry(101, 101, 0, 0, 3, 1, [1u8; 32], now_ns() + 40_022);
+                let _ = producer.on_entry(101, 101, 1, 3, 0, 1, [2u8; 32], now_ns() + 40_023);
+            }
+        }
+        let _ = producer.close_accounts(BankMeta {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            last_blockhash: [101u8; 32],
+            parent_last_blockhash: [100u8; 32],
+            executed_transaction_count: 2,
+            entries_count: 2,
+            callback_mono_ns: now_ns() + 40_030,
+        });
+        let _ = producer.on_processed(101, 101, Some(100), now_ns() + 40_040);
+        let _ = producer.on_reconstructed(ReconstructionReceipt {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            sysvar_mask: 0x0f,
+            footer_required: false,
+            footer_present: false,
+            tx_count: 2,
+            entry_count: 2,
+            blockmeta_digest: hash_block_meta_fields(101, 101, 100, [101u8; 32], [100u8; 32], 2, 2),
+            footer_digest: [0u8; 32],
+        });
+        producer.flush().expect("flush");
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(
+            snap.state,
+            Some(ControlState::Invalid),
+            "entry bad case {case} must invalidate"
+        );
+        assert_eq!(snap.fatal_code, Invalidation::SourceConflict.code());
+        assert_eq!(snap.latest_generation, 1);
+    }
+}
+
+#[test]
+fn synthesized_processed_cannot_replace_own_callback() {
+    let td = TestDir::new("own-proc");
+    let producer = start_producer(
+        &td,
+        30,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    // Deliver everything for bank 101 EXCEPT its own Processed callback.
+    producer
+        .on_created_bank(101, 101, Some(100), now_ns() + 40_000)
+        .expect("cb");
+    feed_four_sysvars(&producer, 101, 101, now_ns() + 40_010);
+    producer
+        .close_accounts(BankMeta {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            last_blockhash: [101u8; 32],
+            parent_last_blockhash: [100u8; 32],
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: now_ns() + 40_030,
+        })
+        .expect("close");
+    producer
+        .on_reconstructed(ReconstructionReceipt {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            sysvar_mask: 0x0f,
+            footer_required: false,
+            footer_present: false,
+            tx_count: 0,
+            entry_count: 0,
+            blockmeta_digest: hash_block_meta_fields(101, 101, 100, [101u8; 32], [100u8; 32], 0, 0),
+            footer_digest: [0u8; 32],
+        })
+        .expect("receipt");
+    // Even Confirmed & Rooted for 101 cannot substitute for bank 101's own Processed callback.
+    producer
+        .on_confirmed(101, 101, Some(100), now_ns() + 40_040)
+        .expect("confirmed");
+    producer
+        .on_rooted(101, 101, Some(100), now_ns() + 40_050)
+        .expect("rooted");
+    producer.flush().expect("flush");
+
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        1,
+        "must not publish without bank's own Processed callback"
+    );
+
+    // Once own Processed arrives, generation 2 publishes immediately.
+    producer
+        .on_processed(101, 101, Some(100), now_ns() + 40_060)
+        .expect("own processed");
+    producer.flush().expect("flush after own processed");
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        2
+    );
+}
+
+#[test]
+fn footer_and_freeze_tail_clock_are_required() {
+    let td = TestDir::new("footer-clk");
+    let producer = start_producer(
+        &td,
+        31,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    producer
+        .on_created_bank(101, 101, Some(100), now_ns() + 40_000)
+        .expect("cb");
+    // Write Alpenglow marker (triggers footer_required even though not in manifest!)
+    commit_account(
+        &producer,
+        101,
+        101,
+        alpenglow_clock_key(),
+        SYSVAR_OWNER,
+        1,
+        false,
+        0,
+        &[1; 8],
+        999,
+        None,
+        now_ns() + 40_005,
+    )
+    .expect("alpenclock marker");
+    feed_four_sysvars(&producer, 101, 101, now_ns() + 40_010);
+    producer
+        .close_accounts(BankMeta {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            last_blockhash: [101u8; 32],
+            parent_last_blockhash: [100u8; 32],
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: now_ns() + 40_030,
+        })
+        .expect("close");
+    producer
+        .on_processed(101, 101, Some(100), now_ns() + 40_040)
+        .expect("processed");
+    producer.flush().expect("flush before footer");
+
+    // Must NOT seal without footer & reconstruction receipt.
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        1
+    );
+
+    let footer_proto = SubscribeUpdateBlockFooter {
+        slot: 101,
+        bank_id: 101,
+        bank_hash: vec![0x77; 32],
+        block_producer_time_nanos: 123_456,
+        block_user_agent: b"agave".to_vec(),
+        block_final_cert: None,
+        skip_reward_cert: None,
+        notar_reward_cert: None,
+    };
+    let footer_digest = hash_block_footer_proto(&footer_proto);
+    producer
+        .on_block_footer(101, 101, footer_digest, now_ns() + 40_050)
+        .expect("footer");
+    producer
+        .on_reconstructed(ReconstructionReceipt {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            sysvar_mask: 0x0f,
+            footer_required: true,
+            footer_present: true,
+            tx_count: 0,
+            entry_count: 0,
+            blockmeta_digest: hash_block_meta_fields(101, 101, 100, [101u8; 32], [100u8; 32], 0, 0),
+            footer_digest,
+        })
+        .expect("receipt with footer");
+    producer.flush().expect("flush after footer");
+
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        2
+    );
+    let page = read_generation_page(&producer, ack.coverage.coverage_epoch, 2);
+    assert_ne!(
+        page.bank().flags & (BANK_FLAG_FOOTER_REQUIRED | BANK_FLAG_FOOTER_PRESENT),
+        0
+    );
+    assert_eq!(page.bank().footer_digest, footer_digest);
+    assert_eq!(page.completion().footer_digest, footer_digest);
+}
+
+#[test]
+fn zero_write_bank_has_complete_zero_key_counts() {
+    // Part A: Descendant publication with zero writes to non-Clock keys inherits parent records.
+    let td = TestDir::new("zero-write-pub");
+    let producer = start_producer(
+        &td,
+        32,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+    complete_bank_events(
+        &producer,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        now_ns() + 40_000,
+    );
+    let page1 = read_generation_page(&producer, ack.coverage.coverage_epoch, 1);
+    let page2 = read_generation_page(&producer, ack.coverage.coverage_epoch, 2);
+    for key in [[0x01; 32], [0x04; 32]] {
+        let kc = page2
+            .key_counts()
+            .iter()
+            .find(|k| k.key == key)
+            .expect("zero key count row");
+        assert_eq!(kc.admitted, 0);
+        assert_eq!(kc.retained, 0);
+        assert_eq!(kc.last_ingress_seq, 0);
+        assert_eq!(kc.selected_write_version, 0);
+        let a1 = page1
+            .accounts()
+            .iter()
+            .find(|a| a.record.key == key)
+            .expect("p1");
+        let a2 = page2
+            .accounts()
+            .iter()
+            .find(|a| a.record.key == key)
+            .expect("p2");
+        assert_eq!(a1.record.lamports, a2.record.lamports);
+        assert_eq!(a1.record.last_write_slot, a2.record.last_write_slot);
+        assert_eq!(a1.record.source_kind, a2.record.source_kind);
+        assert_eq!(a1.data, a2.data);
+    }
+
+    // Part B: Full zero-write bank on a synthetic small manifest (0 total manifest callbacks).
+    let td2 = TestDir::new("zero-write-full");
+    let producer2 = start_producer(
+        &td2,
+        33,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let mut small_manifest = vec![
+        ManifestEntry {
+            key: [0x01; 32],
+            roles: 1,
+            max_data_len: 64,
+            presence_policy: PresencePolicy::AllowProvenAbsent,
+            source_class: SourceClass::AmmState,
+        },
+        ManifestEntry {
+            key: [0x04; 32],
+            roles: 32,
+            max_data_len: 64,
+            presence_policy: PresencePolicy::AllowProvenAbsent,
+            source_class: SourceClass::ExternalDependency,
+        },
+    ];
+    sorted_manifest(&mut small_manifest);
+    producer2.observe_callback(9);
+    let _ack2 = register_epoch(&producer2, small_manifest, 0, Limits::hard_limits());
+    complete_bank_events(
+        &producer2,
+        10,
+        10,
+        9,
+        [10u8; 32],
+        [9u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        now_ns() + 10_000,
+    );
+    let status = producer2
+        .query_bank_status((10, 10))
+        .expect("query")
+        .expect("epoch");
+    assert!(status.target_completed);
+    let summary = status.summary.expect("completed delta");
+    assert_eq!(summary.completion.admitted_account_callbacks, 0);
+    assert_eq!(summary.completion.retained_account_callbacks, 0);
+    assert_eq!(summary.completion.distinct_changed_keys, 0);
+    assert_eq!(
+        summary.completion.account_events_digest,
+        domain_hash("account-events", &0u64.to_le_bytes())
+    );
+    assert_eq!(summary.key_counts.len(), 2);
+    for kc in &summary.key_counts {
+        assert_eq!(kc.admitted, 0);
+        assert_eq!(kc.retained, 0);
+        assert_eq!(kc.last_ingress_seq, 0);
+        assert_eq!(kc.selected_write_version, 0);
+    }
+}
+
+#[test]
+fn account_after_fence_and_data_after_seal_invalidate() {
+    // Case 1: identical account callback arriving after BlockMeta account fence -> LateData.
+    {
+        let td = TestDir::new("late-fence");
+        let producer = start_producer(
+            &td,
+            34,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        producer
+            .on_created_bank(101, 101, Some(100), now_ns() + 40_000)
+            .expect("cb");
+        commit_account(
+            &producer,
+            101,
+            101,
+            [0x01; 32],
+            [0x02; 32],
+            42,
+            true,
+            9,
+            &[0x00, 0x01, 0xfe],
+            11,
+            None,
+            now_ns() + 40_010,
+        )
+        .expect("before fence");
+        producer
+            .close_accounts(BankMeta {
+                slot: 101,
+                bank_id: 101,
+                parent_slot: 100,
+                last_blockhash: [101u8; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: now_ns() + 40_020,
+            })
+            .expect("close fence");
+        let err = commit_account(
+            &producer,
+            101,
+            101,
+            [0x01; 32],
+            [0x02; 32],
+            42,
+            true,
+            9,
+            &[0x00, 0x01, 0xfe], // identical value still LateData!
+            11,
+            None,
+            now_ns() + 40_030,
+        )
+        .expect_err("account after fence must fail");
+        assert!(matches!(
+            err,
+            PublicationError::Revoked {
+                reason: Invalidation::LateData,
+                ..
+            }
+        ));
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::LateData.code());
+        assert_eq!(snap.latest_generation, 1);
+    }
+
+    // Case 2: transaction arriving after bank already sealed -> LateData.
+    {
+        let td = TestDir::new("late-seal");
+        let producer = start_producer(
+            &td,
+            35,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let _ = producer.on_transaction(100, 100, 0, [5u8; 64], false, false, now_ns() + 50_000);
+        producer.flush().expect("flush");
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::LateData.code());
+        assert_eq!(snap.latest_generation, 1);
+    }
+
+    // Case 3: data below reconstruction GC floor -> LateData.
+    {
+        let td = TestDir::new("late-gc");
+        let producer = start_producer(
+            &td,
+            36,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        producer.on_reconstruction_gc(150).expect("gc");
+        producer.flush().expect("flush gc");
+        let _ = producer.on_created_bank(120, 120, Some(119), now_ns() + 60_000);
+        producer.flush().expect("flush below gc");
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::LateData.code());
+        assert_eq!(snap.latest_generation, 1);
+    }
+}
+
+#[test]
+fn dead_slot_revokes_all_affected_banks_and_descendants() {
+    let td = TestDir::new("dead-slot");
+    let producer = start_producer(
+        &td,
+        37,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+    complete_bank_events(
+        &producer,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        now_ns() + 40_000,
+    );
+    let before = producer.control_snapshot().expect("ctrl");
+    assert_eq!(before.latest_generation, 2);
+
+    // Dead(101) has no bank_id and touches published slot 101 -> immediate DeadFork revocation.
+    producer.on_dead_slot(101).expect("dead");
+    producer.flush().expect("flush dead");
+
+    let after = producer.control_snapshot().expect("ctrl");
+    assert_eq!(after.state, Some(ControlState::Invalid));
+    assert_eq!(after.fatal_code, Invalidation::DeadFork.code());
+    assert!(after.revocation_epoch > before.revocation_epoch);
+
+    // Child 102 cannot publish after Dead(101).
+    let _ = producer.on_created_bank(102, 102, Some(101), now_ns() + 50_000);
+    producer.flush().expect("flush");
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        2
+    );
+}
+
+#[test]
+fn entry_update_parent_revokes_cleared_bank() {
+    let td = TestDir::new("cleared-bank");
+    let producer = start_producer(
+        &td,
+        38,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    // Unpublished bank (101, 1010) gets a write, then is cleared by EntryUpdateParent.
+    producer
+        .on_created_bank(101, 1010, Some(100), now_ns() + 40_000)
+        .expect("cb 1010");
+    commit_account(
+        &producer,
+        101,
+        1010,
+        [0x01; 32],
+        [0x02; 32],
+        9999,
+        false,
+        0,
+        &[0xff],
+        50,
+        None,
+        now_ns() + 40_010,
+    )
+    .expect("write on cleared bank");
+    producer.on_cleared_bank(101, 1010).expect("clear 1010");
+    producer.flush().expect("flush clear");
+
+    // Replacement bank (101, 1011) succeeds cleanly WITHOUT inheriting cleared bank's delta!
+    complete_bank_events(
+        &producer,
+        101,
+        1011,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        now_ns() + 41_000,
+    );
+    let page2 = read_generation_page(&producer, ack.coverage.coverage_epoch, 2);
+    let k1 = page2
+        .accounts()
+        .iter()
+        .find(|a| a.record.key == [0x01; 32])
+        .expect("k1");
+    assert_eq!(
+        k1.record.lamports, 42,
+        "cleared bank delta must never reparent onto replacement bank"
+    );
+
+    // Clearing the already-published bank (101, 1011) revokes the epoch with ClearedBank!
+    producer
+        .on_cleared_bank(101, 1011)
+        .expect("clear published");
+    producer.flush().expect("flush");
+    let snap = producer.control_snapshot().expect("ctrl");
+    assert_eq!(snap.state, Some(ControlState::Invalid));
+    assert_eq!(snap.fatal_code, Invalidation::ClearedBank.code());
+}
+
+#[test]
+fn competing_bank_requires_unique_parent_and_winner() {
+    let td = TestDir::new("competing");
+    let producer = start_producer(
+        &td,
+        39,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    // Complete TWO competing banks at slot 101 (both extending published slot 100) before flush.
+    for (bid, bh) in [(1010u64, [0xa1u8; 32]), (1011u64, [0xa2u8; 32])] {
+        producer
+            .on_created_bank(101, bid, Some(100), now_ns() + 40_000)
+            .expect("cb");
+        feed_four_sysvars(&producer, 101, bid, now_ns() + 40_010);
+        producer
+            .close_accounts(BankMeta {
+                slot: 101,
+                bank_id: bid,
+                parent_slot: 100,
+                last_blockhash: bh,
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: now_ns() + 40_020,
+            })
+            .expect("close");
+        producer
+            .on_processed(101, bid, Some(100), now_ns() + 40_030)
+            .expect("processed");
+        producer
+            .on_reconstructed(ReconstructionReceipt {
+                slot: 101,
+                bank_id: bid,
+                parent_slot: 100,
+                sysvar_mask: 0x0f,
+                footer_required: false,
+                footer_present: false,
+                tx_count: 0,
+                entry_count: 0,
+                blockmeta_digest: hash_block_meta_fields(101, bid, 100, bh, [100u8; 32], 0, 0),
+                footer_digest: [0u8; 32],
+            })
+            .expect("receipt");
+    }
+    producer.flush().expect("flush");
+
+    // If bank 1010 published before 1011 arrived, confirming 1011 supersedes it with ForkSuperseded;
+    // if both arrived together, ForkUnproven triggers. Either way, competing bank cannot silently win!
+    let snap = producer.control_snapshot().expect("ctrl");
+    if snap.state != Some(ControlState::Invalid) {
+        // 1010 won the race as gen 2, now 1011 is confirmed as winner -> ForkSuperseded!
+        producer
+            .on_confirmed(101, 1011, Some(100), now_ns() + 41_000)
+            .expect("confirm 1011");
+        producer.flush().expect("flush confirm");
+    }
+    let snap2 = producer.control_snapshot().expect("ctrl2");
+    assert_eq!(snap2.state, Some(ControlState::Invalid));
+    assert!(
+        snap2.fatal_code == Invalidation::ForkUnproven.code()
+            || snap2.fatal_code == Invalidation::ForkSuperseded.code()
+    );
+
+    // Ambiguous parent hash: two completed banks at slot 200 with IDENTICAL blockhash -> child 201 fails ForkUnproven.
+    let td2 = TestDir::new("ambig-parent");
+    let prod2 = start_producer(
+        &td2,
+        40,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    prod2.observe_callback(199);
+    let _ack2 = register_epoch(&prod2, standard_manifest(), 0, Limits::hard_limits());
+    complete_bank_events(
+        &prod2,
+        200,
+        2001,
+        199,
+        [0x55u8; 32],
+        [199u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        now_ns() + 10_000,
+    );
+    complete_bank_events(
+        &prod2,
+        200,
+        2002,
+        199,
+        [0x55u8; 32], // identical last_blockhash!
+        [199u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        now_ns() + 11_000,
+    );
+    complete_bank_events(
+        &prod2,
+        201,
+        2010,
+        200,
+        [0x66u8; 32],
+        [0x55u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        now_ns() + 12_000,
+    );
+    let snap3 = prod2.control_snapshot().expect("ctrl3");
+    assert_eq!(snap3.state, Some(ControlState::Invalid));
+    assert_eq!(snap3.fatal_code, Invalidation::ForkUnproven.code());
+    assert_eq!(snap3.latest_generation, 0);
+}
+
+#[test]
+fn rooted_skip_retires_only_proven_abandoned_pending() {
+    let td = TestDir::new("rooted-skip");
+    let producer = start_producer(
+        &td,
+        41,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    // Abandoned pending bank at slot 101 that never freezes/seals (12-10 failure scenario).
+    producer
+        .on_created_bank(101, 1010, Some(100), now_ns() + 40_000)
+        .expect("cb 1010");
+    // Unrelated future pending bank at slot 103 (must NOT be retired or marked complete!).
+    producer
+        .on_created_bank(103, 1030, Some(102), now_ns() + 40_050)
+        .expect("cb 1030");
+    producer.flush().expect("flush");
+
+    // Bank 102 skips slot 101 (parent_slot = 100) and becomes Rooted.
+    complete_bank_events(
+        &producer,
+        102,
+        1020,
+        100,
+        [102u8; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        now_ns() + 41_000,
+    );
+
+    let st101 = producer
+        .query_bank_status((101, 1010))
+        .expect("query 101")
+        .expect("epoch");
+    assert!(st101.target_retired, "skipped slot 101 must be retired");
+    assert!(
+        !st101.target_completed,
+        "retired bank must never be complete"
+    );
+
+    let st103 = producer
+        .query_bank_status((103, 1030))
+        .expect("query 103")
+        .expect("epoch");
+    assert!(
+        !st103.target_retired && !st103.target_completed,
+        "future bank 103 must remain pending and not prematurely retired or completed"
+    );
+    assert_eq!(st103.pending_count, 1);
+
+    let snap = producer.control_snapshot().expect("ctrl");
+    assert_eq!(snap.state, Some(ControlState::Ready));
+    assert_eq!(snap.latest_generation, 2);
+}
+
+#[test]
+fn reconnect_reload_schema_and_manifest_require_new_baseline() {
+    let td = TestDir::new("reconnect");
+    let producer = start_producer(
+        &td,
+        42,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        true,
+    );
+
+    // Connect owner via IPC, register epoch 1, verify CatchingUp, then disconnect -> Invalid!
+    {
+        let mut owner =
+            IpcControlClient::connect(&td.sock_path, Duration::from_secs(2)).expect("connect");
+        let (src, lims) = owner.hello().expect("hello");
+        let src_digest = domain_hash("source", &encode_source(&src));
+        let ack1 = owner
+            .register_manifest(src_digest, 0, lims, &standard_manifest())
+            .expect("register epoch 1");
+        assert_eq!(ack1.coverage.coverage_epoch, 1);
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").state,
+            Some(ControlState::CatchingUp)
+        );
+        // Dropping `owner` simulates socket disconnect -> revokes epoch 1!
+    }
+    // Give IPC handler thread a brief moment to detect EOF and invalidate epoch 1.
+    for _ in 0..50 {
+        if producer
+            .control_snapshot()
+            .is_some_and(|s| s.state == Some(ControlState::Invalid))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let snap1 = producer.control_snapshot().expect("ctrl1");
+    assert_eq!(snap1.state, Some(ControlState::Invalid));
+    assert_eq!(snap1.fatal_code, Invalidation::SourceChanged.code());
+
+    // Reconnect and re-register with previous_epoch=1 -> new epoch 2 starts CatchingUp (NOT Ready).
+    let mut owner2 =
+        IpcControlClient::connect(&td.sock_path, Duration::from_secs(2)).expect("connect2");
+    let (src2, lims2) = owner2.hello().expect("hello2");
+    let src2_digest = domain_hash("source", &encode_source(&src2));
+    // Wrong source_digest (simulating schema/source mismatch) is rejected.
+    let err = owner2
+        .register_manifest([0xff; 32], 1, lims2, &standard_manifest())
+        .expect_err("wrong source_digest rejected");
+    assert_eq!(err.0, IpcErrorCode::SourceChanged);
+
+    let mut owner3 =
+        IpcControlClient::connect(&td.sock_path, Duration::from_secs(2)).expect("connect3");
+    let _ = owner3.hello().expect("hello3");
+    let ack2 = owner3
+        .register_manifest(src2_digest, 1, lims2, &standard_manifest())
+        .expect("register epoch 2");
+    assert_eq!(ack2.coverage.coverage_epoch, 2);
+    let snap2 = producer.control_snapshot().expect("ctrl2");
+    assert_eq!(snap2.state, Some(ControlState::CatchingUp));
+    assert_eq!(snap2.latest_generation, 0);
+
+    // Reload: a new PublicationProducer has a distinct source_uuid and requires fresh registration.
+    let td_reload = TestDir::new("reload");
+    let producer_reloaded = start_producer(
+        &td_reload,
+        43,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    assert_ne!(
+        producer.registry().source().source_uuid,
+        producer_reloaded.registry().source().source_uuid
+    );
+    assert!(producer_reloaded.active_epoch().is_none());
+}
+
+#[test]
+fn intake_retention_scratch_and_control_limits_fail_closed() {
+    // 1. intake_bytes overflow
+    {
+        let td = TestDir::new("lim-intake");
+        let mut lim = Limits::hard_limits();
+        lim.intake_bytes = 300;
+        let producer = start_producer(
+            &td,
+            50,
+            lim,
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let _ack = register_epoch(&producer, standard_manifest(), 0, lim);
+        let err = commit_account(
+            &producer,
+            10,
+            10,
+            [0x01; 32],
+            [0x02; 32],
+            10,
+            false,
+            0,
+            &[0xab; 512],
+            1,
+            None,
+            1000,
+        )
+        .expect_err("intake_bytes overflow");
+        assert!(matches!(
+            err,
+            PublicationError::ResourceLimit {
+                resource: "intake_bytes",
+                ..
+            }
+        ));
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::ResourceLimit.code());
+        assert_eq!(snap.latest_generation, 0);
+    }
+
+    // 2. retained_delta_bytes overflow
+    {
+        let td = TestDir::new("lim-delta");
+        let mut lim = Limits::hard_limits();
+        lim.retained_delta_bytes = 512;
+        let producer = start_producer(
+            &td,
+            51,
+            lim,
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let _ack = register_epoch(&producer, standard_manifest(), 0, lim);
+        let _ = commit_account(
+            &producer,
+            10,
+            10,
+            [0x01; 32],
+            [0x02; 32],
+            10,
+            false,
+            0,
+            &[0xcd; 400],
+            1,
+            None,
+            1000,
+        );
+        producer.flush().expect("flush");
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::ResourceLimit.code());
+        assert_eq!(snap.latest_generation, 0);
+    }
+
+    // 3. publisher_scratch_bytes overflow
+    {
+        let td = TestDir::new("lim-scratch");
+        let mut extra = ExtraBudgetCaps::hard_caps();
+        extra.publisher_scratch_bytes = 64;
+        let producer = start_producer(
+            &td,
+            52,
+            Limits::hard_limits(),
+            extra,
+            ProducerTimingConfig::default(),
+            false,
+        );
+        producer.observe_callback(9);
+        let _ack = register_epoch(&producer, standard_manifest(), 0, Limits::hard_limits());
+        complete_bank_events(
+            &producer,
+            10,
+            10,
+            9,
+            [10u8; 32],
+            [9u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            now_ns() + 10_000,
+        );
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::ResourceLimit.code());
+        assert_eq!(snap.latest_generation, 0);
+    }
+
+    // 4. control_queue_bytes overflow (independent 1 MiB control reserve)
+    {
+        let td = TestDir::new("lim-ctrl");
+        let mut extra = ExtraBudgetCaps::hard_caps();
+        extra.control_queue_bytes = 64; // smaller than a single ReconstructionReceipt + overhead
+        let producer = start_producer(
+            &td,
+            53,
+            Limits::hard_limits(),
+            extra,
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let _ack = register_epoch(&producer, standard_manifest(), 0, Limits::hard_limits());
+        let err = producer
+            .on_reconstructed(ReconstructionReceipt {
+                slot: 10,
+                bank_id: 10,
+                parent_slot: 9,
+                sysvar_mask: 0x0f,
+                footer_required: false,
+                footer_present: false,
+                tx_count: 0,
+                entry_count: 0,
+                blockmeta_digest: [0u8; 32],
+                footer_digest: [0u8; 32],
+            })
+            .expect_err("control_queue_bytes overflow");
+        assert!(matches!(
+            err,
+            PublicationError::ResourceLimit {
+                resource: "control_queue_bytes",
+                ..
+            }
+        ));
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::ResourceLimit.code());
+        assert_eq!(snap.latest_generation, 0);
+    }
+
+    // 5. retained_publications overflow when pinned old generation prevents eviction
+    {
+        let td = TestDir::new("lim-retpub");
+        let mut lim = Limits::hard_limits();
+        lim.retained_publications = 1;
+        let producer = start_producer(
+            &td,
+            54,
+            lim,
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, lim);
+        let active = producer.active_epoch().expect("active");
+        let gen1_bytes_before = fs::read(active.generation_path(1)).expect("read gen 1");
+        let _pin = active
+            .pin_generation(77, &producer.registry().source_digest(), 1, &[0u8; 32])
+            .expect("pin gen 1");
+
+        // Completing bank 101 tries to publish gen 2 while gen 1 is pinned and cap=1 -> ResourceLimit!
+        complete_bank_events(
+            &producer,
+            101,
+            101,
+            100,
+            [101u8; 32],
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            now_ns() + 40_000,
+        );
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::ResourceLimit.code());
+        assert_eq!(snap.latest_generation, 1);
+        assert_eq!(
+            fs::read(active.generation_path(1)).expect("gen 1 untouched"),
+            gen1_bytes_before,
+            "pinned generation file must never be overwritten"
+        );
+        assert_eq!(ack.coverage.coverage_epoch, 1);
+    }
+}
+
+#[test]
+fn completion_deadline_does_not_extend_on_progress() {
+    let td = TestDir::new("deadline");
+    let timing = ProducerTimingConfig {
+        completion_deadline_ns: 50_000_000, // 50ms
+        fence_drain_deadline_ns: 1_000_000_000,
+        heartbeat_interval_ns: 50_000_000,
+    };
+    let producer = start_producer(
+        &td,
+        55,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        timing,
+        false,
+    );
+    let _ack = register_epoch(&producer, standard_manifest(), 0, Limits::hard_limits());
+
+    let t0 = monotonic_now_ns().expect("mono");
+    producer
+        .on_created_bank(10, 10, Some(9), t0)
+        .expect("cb at t0");
+    // Partial progress at t0 + 20ms and t0 + 40ms must NOT reset the deadline.
+    commit_account(
+        &producer,
+        10,
+        10,
+        [0x01; 32],
+        [0x02; 32],
+        10,
+        false,
+        0,
+        &[1],
+        1,
+        None,
+        t0 + 20_000_000,
+    )
+    .expect("progress 1");
+    producer
+        .on_transaction(10, 10, 0, [1u8; 64], false, false, t0 + 40_000_000)
+        .expect("progress 2");
+    producer.flush().expect("flush");
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").state,
+        Some(ControlState::CatchingUp)
+    );
+
+    // Advance clock past t0 + 50ms -> immediate CompletionTimeout!
+    producer
+        .tick_deadlines_at(t0 + 55_000_000)
+        .expect("tick deadline");
+    let snap = producer.control_snapshot().expect("ctrl after deadline");
+    assert_eq!(snap.state, Some(ControlState::Invalid));
+    assert_eq!(snap.fatal_code, Invalidation::CompletionTimeout.code());
+    assert_eq!(snap.latest_generation, 0);
+}
+
+#[test]
+fn late_key_callback_revokes_before_next_seal() {
+    let td = TestDir::new("freshness");
+    let producer = start_producer(
+        &td,
+        56,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        true,
+    );
+    let (ack, manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+    let active = producer.active_epoch().expect("active");
+    let client_cfg = PublicationClientConfig::with_defaults(
+        active.coverage_dir.clone(),
+        td.sock_path.clone(),
+        producer.registry().source().source_uuid,
+        producer.registry().source().os_boot_id,
+        ack.coverage.coverage_epoch,
+    );
+    let client = PublicationClient::connect(client_cfg).expect("connect U1 PublicationClient");
+    let ls_manifest = LsManifest::new(manifest, &Limits::hard_limits()).expect("ls manifest");
+    let snapshot = client.acquire_latest(&ls_manifest).expect("acquire gen 1");
+
+    // Verify account contents & initial freshness before any new callback on [0x01; 32].
+    match snapshot.account(&[0x01; 32]).expect("lookup k1") {
+        FrozenAccountRef::Present(a) => assert_eq!(a.lamports, 42),
+        FrozenAccountRef::Absent(_) => panic!("expected k1 Present"),
+    }
+    snapshot
+        .check_freshness(&[[0x01; 32]])
+        .expect("fresh before next callback");
+
+    // Deliver a single callback for [0x01; 32] on unsealed bank 101 (no BlockMeta/Processed yet).
+    commit_account(
+        &producer,
+        101,
+        101,
+        [0x01; 32],
+        [0x02; 32],
+        43,
+        true,
+        9,
+        &[0x00, 0x01, 0xff],
+        12,
+        None,
+        now_ns() + 50_000,
+    )
+    .expect("new callback on unsealed bank 101");
+
+    // Freshness check MUST fail immediately BEFORE bank 101 seals!
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        1
+    );
+    let err = snapshot
+        .check_freshness(&[[0x01; 32]])
+        .expect_err("must be stale immediately upon callback");
+    assert!(matches!(err, SnapshotError::SnapshotStale { .. }));
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").state,
+        Some(ControlState::Ready),
+        "normal freshness staleness does not destroy Ready epoch"
+    );
+}
+
+#[test]
+fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
+    #[derive(Debug, PartialEq)]
+    struct ProjectionSnapshot {
+        shm_v1_account_region: Vec<u8>,
+        shm_v1_global_slot: u64,
+        grpc_ready_blocks: Vec<(u64, u64, usize, String)>,
+        b_wire_frames: Vec<Vec<u8>>,
+        b_history_enabled_after_close: bool,
+    }
+
+    fn run_projection_scenario(mode: &str) -> ProjectionSnapshot {
+        let td = TestDir::new(&format!("proj-{mode}"));
+        let shm_path = td.root.join("v1.shm");
+        let k1 = [0x01; 32];
+        let k1_pk = Pubkey::new_from_array(k1);
+        let owner_pk = Pubkey::new_from_array([0x02; 32]);
+        let fixed_ts = Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        };
+
+        // 1. Legacy SHM v1 writer
+        let shm_writer = ShmWriter::create(&ShmConfig {
+            shm_path: shm_path.to_string_lossy().into_owned(),
+            accounts: vec![k1],
+            capacities: vec![64],
+        })
+        .expect("create v1 shm");
+        shm_writer.set_ready();
+
+        // 2. Optional LS-B producer (off / healthy / failed-overflow)
+        let producer = match mode {
+            "off" => None,
+            "on" => {
+                let p = start_producer(
+                    &td,
+                    60,
+                    Limits::hard_limits(),
+                    ExtraBudgetCaps::hard_caps(),
+                    ProducerTimingConfig::default(),
+                    false,
+                );
+                let (_ack, _m) = bootstrap_ready_at_slot_100(&p, Limits::hard_limits());
+                Some(p)
+            }
+            "failed" => {
+                let mut lim = Limits::hard_limits();
+                lim.intake_bytes = 300;
+                let p = start_producer(
+                    &td,
+                    61,
+                    lim,
+                    ExtraBudgetCaps::hard_caps(),
+                    ProducerTimingConfig::default(),
+                    false,
+                );
+                let _ack = register_epoch(&p, standard_manifest(), 0, lim);
+                // Force LS failure before workload.
+                let _ = p.invalidate(Invalidation::ResourceLimit);
+                Some(p)
+            }
+            other => panic!("unexpected mode {other}"),
+        };
+
+        // 3. Real BlockMachineStorage + HistoryRegistry + OrderSession + HistorySession
+        let history = Arc::new(HistoryRegistry::default());
+        let mut block_machine = BlockMachineStorage::new(64);
+        block_machine.set_history(Some(Arc::clone(&history)));
+        block_machine.set_publication(producer.as_ref().map(Arc::clone));
+
+        // Register paired CONFIRMED B session (order + tracked history).
+        let mut order_req = SubscribeRequestOrderWrites {
+            protocol_version: Some(1),
+            request_version: Some(1),
+            tracked_keys: vec![k1.to_vec()],
+            ..Default::default()
+        };
+        order_req.request_sha256 =
+            yellowstone_grpc_geyser::order_protocol::request_digest(&order_req);
+        let mut hist_req = SubscribeRequestTrackedHistory {
+            protocol_version: Some(1),
+            request_version: Some(1),
+            tracked_keys: vec![k1.to_vec()],
+            order_request_sha256: order_req.request_sha256.clone(),
+            ..Default::default()
+        };
+        hist_req.request_sha256 =
+            yellowstone_grpc_geyser::history_protocol::request_digest(&hist_req);
+        let sub_req = SubscribeRequest {
+            commitment: Some(1),
+            order_writes: Some(order_req),
+            tracked_account_history: Some(hist_req),
+            accounts: HashMap::from([(
+                "a".to_owned(),
+                SubscribeRequestFilterAccounts {
+                    account: vec![k1_pk.to_string()],
+                    include_owner_rejected: Some(true),
+                    ..Default::default()
+                },
+            )]),
+            slots: HashMap::from([(
+                "s".to_owned(),
+                SubscribeRequestFilterSlots {
+                    interslot_updates: Some(true),
+                    ..Default::default()
+                },
+            )]),
+            blocks_meta: HashMap::from([("m".to_owned(), SubscribeRequestFilterBlocksMeta {})]),
+            ..Default::default()
+        };
+        let owner_ack = yellowstone_grpc_geyser::order_protocol::wrap(
+            subscribe_update::UpdateOneof::OwnerRejectExemption(
+                SubscribeUpdateOwnerRejectExemption {
+                    accounts: vec![OwnerRejectExemptAccount {
+                        pubkey: k1_pk.to_string(),
+                        active_from_slot: 100,
+                    }],
+                    owner_reject: vec![],
+                },
+            ),
+            fixed_ts,
+        );
+
+        let mut b_frames: Vec<Vec<u8>> = Vec::new();
+        let mut last_raw_order_ack_sha256: Option<Vec<u8>> = None;
+        let mut order_session = OrderSession::default();
+        let mut history_session = HistorySession::default();
+        let mut push_b = |u: yellowstone_grpc_geyser::plugin::filter::message::FilteredUpdate| {
+            use prost::Message as _;
+            use sha2::Digest as _;
+            let raw_bytes = u.encode_to_vec();
+            let mut upd = u.as_subscribe_update();
+            // Normalize random UUIDs & wall-clock created_at in control headers so deterministic
+            // structural ACK/seq/seal/version bytes compare identically across runs.
+            upd.created_at = Some(fixed_ts);
+            if let Some(ref mut oneof) = upd.update_oneof {
+                match oneof {
+                    subscribe_update::UpdateOneof::OrderCoverageAck(a) => {
+                        last_raw_order_ack_sha256 = Some(sha2::Sha256::digest(&raw_bytes).to_vec());
+                        if let Some(c) = a.context.as_mut() {
+                            c.source_stream_id = vec![0; 16];
+                            c.source_epoch = vec![0; 16];
+                        }
+                    }
+                    subscribe_update::UpdateOneof::TrackedHistoryAck(a) => {
+                        assert_eq!(
+                            Some(a.order_coverage_ack_sha256.clone()),
+                            last_raw_order_ack_sha256,
+                            "TrackedHistoryAck must bind to exact OrderCoverageAck digest"
+                        );
+                        // Digest covers random UUID + wall-clock created_at; zero after asserting exact binding.
+                        a.order_coverage_ack_sha256 = vec![0; 32];
+                        if let Some(c) = a.context.as_mut() {
+                            c.source_stream_id = vec![0; 16];
+                            c.source_epoch = vec![0; 16];
+                        }
+                    }
+                    subscribe_update::UpdateOneof::OrderSlotSeal(s) => {
+                        if let Some(c) = s.context.as_mut() {
+                            c.source_stream_id = vec![0; 16];
+                            c.source_epoch = vec![0; 16];
+                        }
+                    }
+                    subscribe_update::UpdateOneof::TrackedAccountVersion(v) => {
+                        if let Some(c) = v.context.as_mut() {
+                            c.source_stream_id = vec![0; 16];
+                            c.source_epoch = vec![0; 16];
+                        }
+                    }
+                    subscribe_update::UpdateOneof::TrackedHistoryEpochSeal(s) => {
+                        if let Some(c) = s.context.as_mut() {
+                            c.source_stream_id = vec![0; 16];
+                            c.source_epoch = vec![0; 16];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            b_frames.push(upd.encode_to_vec());
+            Ok(())
+        };
+
+        let wm_atomic = AtomicU64::new(100);
+        let order_limits =
+            yellowstone_grpc_geyser::plugin::filter::limits::FilterLimitsOrder::default();
+        order_session
+            .request(&sub_req, &owner_ack, 100, &mut push_b)
+            .expect("order request");
+        history_session
+            .request(
+                &sub_req,
+                &owner_ack,
+                &history,
+                &wm_atomic,
+                &order_limits,
+                &mut push_b,
+            )
+            .expect("history request");
+        // Also attach an independent HistoryWatch to assert retained committed-store versions & counts.
+        let (hist_watch, hist_plan) = history
+            .register(
+                vec![OrderKeyCoverage {
+                    pubkey: k1.to_vec(),
+                    active_from_slot: None,
+                    owner_exempt_active_from_slot: Some(100),
+                }],
+                100,
+            )
+            .expect("register history watch");
+
+        // Feed deterministic bank 101 through legacy SHM v1, B history ingress, BlockMachineStorage,
+        // and (if enabled) LS-B producer.
+        let slot = 101u64;
+        let bank_id = 101u64;
+        let bh_101 = bs58::encode([101u8; 32]).into_string();
+        let bh_100 = bs58::encode([100u8; 32]).into_string();
+
+        // CreatedBank
+        if let Some(ref p) = producer {
+            let _ = p.on_created_bank(slot, bank_id, Some(100), now_ns() + 40_000);
+        }
+        block_machine.add(Message::Slot(Arc::new(MessageSlot {
+            slot,
+            parent: Some(100),
+            status: SlotStatus::CreatedBank,
+            dead_error: None,
+            created_at: fixed_ts,
+            bank_id: Some(bank_id),
+        })));
+
+        // Four must-have sysvars
+        let clk = clock_data(slot);
+        for (i, &sysvar_pk) in MUST_HAVE_SYSVAR_ACCOUNTS.iter().enumerate() {
+            let data = if sysvar_pk.to_bytes() == CLOCK_SYSVAR_KEY {
+                clk.clone()
+            } else {
+                vec![1u8; 8]
+            };
+            if let Some(ref p) = producer {
+                let _ = commit_account(
+                    p,
+                    slot,
+                    bank_id,
+                    sysvar_pk.to_bytes(),
+                    SYSVAR_OWNER,
+                    1,
+                    false,
+                    0,
+                    &data,
+                    slot * 10 + i as u64,
+                    None,
+                    now_ns() + 40_010 + i as u64,
+                );
+            }
+            block_machine.add(Message::Account(Arc::new(MessageAccount {
+                account: MessageAccountInfo {
+                    pubkey: sysvar_pk,
+                    lamports: 1,
+                    owner: Pubkey::new_from_array(SYSVAR_OWNER),
+                    executable: false,
+                    rent_epoch: 0,
+                    data: bytes::Bytes::from(data),
+                    write_version: slot * 10 + i as u64,
+                    txn_signature: None,
+                    pre_encoded: std::sync::OnceLock::new(),
+                },
+                slot,
+                is_startup: false,
+                owner_reject_exempt: false,
+                bank_id: Some(bank_id),
+                created_at: fixed_ts,
+            })));
+        }
+
+        // Tracked account k1 update
+        let k1_data = vec![0x11, 0x22, 0x33, 0x44];
+        let mut hist_ing = history.enter(slot, Some(bank_id), Some(k1), false, false, true);
+        if let Some(ref p) = producer {
+            let _ = commit_account(
+                p,
+                slot,
+                bank_id,
+                k1,
+                owner_pk.to_bytes(),
+                888,
+                false,
+                5,
+                &k1_data,
+                501,
+                None,
+                now_ns() + 40_020,
+            );
+        }
+        let owner_bytes = owner_pk.to_bytes();
+        shm_writer
+            .write_account(&k1, &owner_bytes, 888, false, 5, &k1_data, slot)
+            .expect("v1 shm write");
+        let msg_acc = Arc::new(MessageAccount {
+            account: MessageAccountInfo {
+                pubkey: k1_pk,
+                lamports: 888,
+                owner: owner_pk,
+                executable: false,
+                rent_epoch: 5,
+                data: bytes::Bytes::from(k1_data),
+                write_version: 501,
+                txn_signature: None,
+                pre_encoded: std::sync::OnceLock::new(),
+            },
+            slot,
+            is_startup: false,
+            owner_reject_exempt: false,
+            bank_id: Some(bank_id),
+            created_at: fixed_ts,
+        });
+        hist_ing.attach(&msg_acc);
+        drop(hist_ing);
+        block_machine.add(Message::Account(msg_acc));
+
+        // BlockMeta
+        if let Some(ref p) = producer {
+            let _ = p.close_accounts(BankMeta {
+                slot,
+                bank_id,
+                parent_slot: 100,
+                last_blockhash: [101u8; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: now_ns() + 40_030,
+            });
+        }
+        block_machine.add(Message::BlockMeta(Arc::new(
+            MessageBlockMeta::from_update_oneof(
+                SubscribeUpdateBlockMeta {
+                    slot,
+                    blockhash: bh_101,
+                    rewards: None,
+                    block_time: None,
+                    block_height: None,
+                    parent_slot: 100,
+                    parent_blockhash: bh_100,
+                    executed_transaction_count: 0,
+                    entries_count: 0,
+                    bank_id,
+                },
+                fixed_ts,
+            ),
+        )));
+
+        // Processed + Confirmed
+        shm_writer.update_global_slot(slot);
+        if let Some(ref p) = producer {
+            let _ = p.on_processed(slot, bank_id, Some(100), now_ns() + 40_040);
+            let _ = p.on_confirmed(slot, bank_id, Some(100), now_ns() + 40_050);
+        }
+        block_machine.add(Message::Slot(Arc::new(MessageSlot {
+            slot,
+            parent: Some(100),
+            status: SlotStatus::Processed,
+            dead_error: None,
+            created_at: fixed_ts,
+            bank_id: Some(bank_id),
+        })));
+        block_machine.add(Message::Slot(Arc::new(MessageSlot {
+            slot,
+            parent: Some(100),
+            status: SlotStatus::Confirmed,
+            dead_error: None,
+            created_at: fixed_ts,
+            bank_id: Some(bank_id),
+        })));
+
+        let mut grpc_ready_blocks = Vec::new();
+        while let Some((upd, frozen)) = block_machine.pop_ready_block() {
+            let meta = frozen.get_block_meta();
+            grpc_ready_blocks.push((
+                upd.slot,
+                upd.bank_id,
+                frozen.messages().len(),
+                format!("{:?}:{}", upd.commitment, meta.blockhash),
+            ));
+            if upd.commitment == solana_commitment_config::CommitmentLevel::Confirmed {
+                history.authoritative((upd.slot, upd.bank_id));
+                let group = BankGroup::from_block(&frozen.get_message_block());
+                let block_meta = frozen.get_block_meta();
+                let confirmed_slot = Arc::new(MessageSlot {
+                    slot: upd.slot,
+                    parent: upd.parent_slot,
+                    status: SlotStatus::Confirmed,
+                    dead_error: None,
+                    created_at: fixed_ts,
+                    bank_id: Some(upd.bank_id),
+                });
+                let meta_upd = yellowstone_grpc_geyser::plugin::filter::message::FilteredUpdate::new(
+                    yellowstone_grpc_geyser::plugin::filter::message::FilteredUpdateFilters::new(),
+                    yellowstone_grpc_geyser::plugin::filter::message::FilteredUpdateOneof::BlockMeta(
+                        Arc::clone(&block_meta),
+                    ),
+                    fixed_ts,
+                );
+                let slot_upd = yellowstone_grpc_geyser::plugin::filter::message::FilteredUpdate::new(
+                    yellowstone_grpc_geyser::plugin::filter::message::FilteredUpdateFilters::new(),
+                    yellowstone_grpc_geyser::plugin::filter::message::FilteredUpdateOneof::slot(
+                        (*confirmed_slot).clone(),
+                    ),
+                    fixed_ts,
+                );
+                order_session
+                    .begin(group, &mut push_b)
+                    .expect("order begin");
+                order_session
+                    .observe_sent(&Message::BlockMeta(block_meta), &[meta_upd], &mut push_b)
+                    .expect("order meta");
+                order_session
+                    .observe_sent(&Message::Slot(confirmed_slot), &[slot_upd], &mut push_b)
+                    .expect("order slot");
+                order_session
+                    .end(upd.slot, upd.bank_id, upd.slot, &mut push_b)
+                    .expect("order end");
+                let (versions, cb_count) = hist_watch
+                    .versions((upd.slot, upd.bank_id), &hist_plan)
+                    .expect("history watch versions");
+                assert_eq!(cb_count, 1);
+                assert_eq!(versions.len(), 1);
+                assert_eq!(versions[0].account.account.lamports, 888);
+                assert_eq!(versions[0].account.account.write_version, 501);
+                hist_watch
+                    .complete((upd.slot, upd.bank_id))
+                    .expect("complete history bank");
+                history_session.tick(&mut push_b).expect("history tick");
+            }
+        }
+
+        if let Some(ref p) = producer {
+            p.flush().expect("flush ls");
+            if mode == "on" {
+                assert_eq!(p.control_snapshot().expect("ctrl").latest_generation, 2);
+            } else if mode == "failed" {
+                assert_eq!(
+                    p.control_snapshot().expect("ctrl").state,
+                    Some(ControlState::Invalid)
+                );
+            }
+        }
+
+        // Compare SHM v1 raw bytes starting past header (offset 64 = offset table + account region)
+        // plus global_solana_slot.
+        let v1_raw = fs::read(&shm_path).expect("read v1 shm bytes");
+        let v1_reader =
+            solana_shm_accounts::reader::ShmReader::open(shm_path.to_str().expect("path"))
+                .expect("open v1 reader");
+        let global_slot = v1_reader.global_solana_slot();
+        drop(order_session);
+        drop(history_session);
+        drop(hist_watch);
+
+        ProjectionSnapshot {
+            shm_v1_account_region: v1_raw[64..].to_vec(),
+            shm_v1_global_slot: global_slot,
+            grpc_ready_blocks,
+            b_wire_frames: b_frames,
+            b_history_enabled_after_close: history.enabled(),
+        }
+    }
+
+    let off = run_projection_scenario("off");
+    let on = run_projection_scenario("on");
+    let failed = run_projection_scenario("failed");
+
+    assert!(!off.grpc_ready_blocks.is_empty());
+    assert!(!off.b_wire_frames.is_empty());
+    assert_eq!(off.shm_v1_global_slot, 101);
+    assert_eq!(
+        off, on,
+        "LS ON must preserve legacy SHM v1 bytes, gRPC sequence, and CONFIRMED B projections byte-for-byte"
+    );
+    assert_eq!(
+        off, failed,
+        "LS FAILED must preserve legacy SHM v1 bytes, gRPC sequence, and CONFIRMED B projections byte-for-byte"
+    );
+}
+
+#[test]
+fn ipc_rejects_bad_peer_frame_path_and_request_order() {
+    let td = TestDir::new("ipc-neg");
+
+    // 1. Bad consumer_uid when unprivileged is rejected at startup.
+    let wrong_uid = current_euid().wrapping_add(1);
+    if current_euid() != 0 {
+        let bad_cfg = PublicationRegistryConfig {
+            data_root: td.root.join("bad-uid-shm"),
+            consumer_uid: wrong_uid,
+            source: make_source(70),
+            configured_limits: Limits::hard_limits(),
+            extra_caps: ExtraBudgetCaps::hard_caps(),
+        };
+        let err = PublicationProducer::start(bad_cfg, None, ProducerTimingConfig::default())
+            .expect_err("non-root mismatching consumer_uid must fail startup");
+        assert!(matches!(err, PublicationError::PeerRejected { .. }));
+    }
+
+    // 2. Symlink control socket path is rejected.
+    let sym_sock = td.root.join("sym.sock");
+    std::os::unix::fs::symlink(td.root.join("nonexistent"), &sym_sock).expect("create symlink");
+    let sym_cfg = PublicationRegistryConfig {
+        data_root: td.root.join("sym-shm"),
+        consumer_uid: current_euid(),
+        source: make_source(71),
+        configured_limits: Limits::hard_limits(),
+        extra_caps: ExtraBudgetCaps::hard_caps(),
+    };
+    let err = PublicationProducer::start(
+        sym_cfg,
+        Some(sym_sock.clone()),
+        ProducerTimingConfig::default(),
+    )
+    .expect_err("symlink socket must be rejected");
+    assert!(matches!(err, PublicationError::UnsafePath { .. }));
+    let _ = fs::remove_file(&sym_sock);
+
+    // Start valid IPC server with small control_frame_bytes for frame-limit testing.
+    let mut lim = Limits::hard_limits();
+    lim.control_frame_bytes = 2048;
+    let producer = start_producer(
+        &td,
+        72,
+        lim,
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        true,
+    );
+
+    // 3. Oversized frame (> control_frame_bytes - 48) is rejected.
+    {
+        let mut c = IpcControlClient::connect(&td.sock_path, Duration::from_secs(2)).expect("conn");
+        let bad_hdr = make_ipc_header(IpcOpcode::Hello.as_u16(), 1, 5000, 0);
+        let (resp_hdr, resp_payload) = c.send_raw_frame(&bad_hdr, &[]).expect("error frame");
+        assert_eq!(resp_hdr.opcode, 0xffff);
+        let (code, _) =
+            solana_shm_accounts::publication::control::decode_ipc_error_payload(&resp_payload)
+                .expect("decode error");
+        assert_eq!(code, IpcErrorCode::InvalidRequest);
+    }
+
+    // 4. Half-frame / truncated header EOF does not advance state or crash server.
+    {
+        let mut raw = UnixStream::connect(&td.sock_path).expect("raw connect");
+        raw.write_all(&[b'L', b'S', b'B', b'I', b'P', b'C', b'0', b'2', 2, 0])
+            .expect("partial write");
+        raw.shutdown(std::net::Shutdown::Write).expect("half close");
+    }
+
+    // 5. Trailing path bytes smuggled into Hello / GetBankAnchor rejected with InvalidRequest.
+    {
+        let mut c = IpcControlClient::connect(&td.sock_path, Duration::from_secs(2)).expect("conn");
+        let smuggled = b"/etc/passwd";
+        let hdr = make_ipc_header(IpcOpcode::Hello.as_u16(), 1, smuggled.len() as u64, 0);
+        let (resp_hdr, resp_payload) = c.send_raw_frame(&hdr, smuggled).expect("error frame");
+        assert_eq!(resp_hdr.opcode, 0xffff);
+        let (code, _) =
+            solana_shm_accounts::publication::control::decode_ipc_error_payload(&resp_payload)
+                .expect("decode error");
+        assert_eq!(code, IpcErrorCode::InvalidRequest);
+    }
+
+    // 6. Out-of-order / replayed request_id (sending request_id = 1 twice) rejected with InvalidRequest.
+    {
+        let mut c = IpcControlClient::connect(&td.sock_path, Duration::from_secs(2)).expect("conn");
+        let _ = c.hello().expect("first Hello req_id=1");
+        let replay_hdr = make_ipc_header(IpcOpcode::Hello.as_u16(), 1, 0, 0);
+        let (resp_hdr, resp_payload) = c.send_raw_frame(&replay_hdr, &[]).expect("error frame");
+        assert_eq!(resp_hdr.opcode, 0xffff);
+        let (code, _) =
+            solana_shm_accounts::publication::control::decode_ipc_error_payload(&resp_payload)
+                .expect("decode error");
+        assert_eq!(code, IpcErrorCode::InvalidRequest);
+    }
+
+    // Verify server is still healthy after all negative attacks and serves a clean Hello.
+    let mut clean =
+        IpcControlClient::connect(&td.sock_path, Duration::from_secs(2)).expect("clean conn");
+    let (src, _lims) = clean.hello().expect("clean hello");
+    assert_eq!(src.source_uuid, producer.registry().source().source_uuid);
+    assert!(producer.active_epoch().is_none());
+}

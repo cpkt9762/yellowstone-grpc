@@ -63,6 +63,7 @@ pub struct PluginInner {
     dynamic_pre_accounts_program_ids: Arc<arc_swap::ArcSwap<HashSet<Pubkey>>>,
     pub shm_state: Arc<arc_swap::ArcSwap<ShmSubscriptionState>>,
     pub shm_path: Option<String>,
+    pub publication: Option<Arc<crate::publication::PublicationProducer>>,
     owner_reject_registry: Arc<OwnerRejectRegistry>,
     plugin_cancellation_token: CancellationToken,
     plugin_task_tracker: TaskTracker,
@@ -144,6 +145,22 @@ impl Plugin {
         let inner = self.inner.as_ref().expect("initialized");
         f(inner)
     }
+
+    /// Returns the LS-B publication producer handle when `publication.enabled == true`.
+    #[must_use]
+    pub fn publication(&self) -> Option<Arc<crate::publication::PublicationProducer>> {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.publication.as_ref().map(Arc::clone))
+    }
+
+    /// Returns the legacy SHM v1 subscription state handle.
+    #[must_use]
+    pub fn shm_state(&self) -> Option<Arc<arc_swap::ArcSwap<ShmSubscriptionState>>> {
+        self.inner
+            .as_ref()
+            .map(|inner| Arc::clone(&inner.shm_state))
+    }
 }
 
 impl GeyserPlugin for Plugin {
@@ -175,6 +192,27 @@ impl GeyserPlugin for Plugin {
         let dynamic_pre_accounts_program_ids = Arc::new(ArcSwap::from_pointee(static_program_ids));
         let shm_path = config.shm.as_ref().map(|cfg| cfg.shm_path.clone());
         let shm_state = Arc::new(ArcSwap::from_pointee(ShmSubscriptionState::empty()));
+        let publication =
+            match config.publication.as_ref() {
+                Some(pub_cfg) if pub_cfg.enabled => {
+                    let reg_cfg = crate::publication::registry_config_from_plugin(pub_cfg)
+                        .map_err(|error| GeyserPluginError::ConfigFileReadError {
+                            msg: format!("invalid publication config: {error}"),
+                        })?;
+                    let producer = crate::publication::PublicationProducer::start(
+                        reg_cfg,
+                        Some(pub_cfg.control_socket.clone()),
+                        crate::publication::ProducerTimingConfig::default(),
+                    )
+                    .map_err(|error| {
+                        GeyserPluginError::Custom(
+                            format!("failed to start publication producer: {error}").into(),
+                        )
+                    })?;
+                    Some(producer)
+                }
+                _ => None,
+            };
 
         // Setup logger
         solana_logger::setup_with_default(&config.log.level);
@@ -217,6 +255,7 @@ impl GeyserPlugin for Plugin {
         let dynamic_pre_accounts_for_grpc = Arc::clone(&dynamic_pre_accounts_program_ids);
         let shm_state_for_grpc = Arc::clone(&shm_state);
         let shm_path_for_grpc = shm_path.clone();
+        let publication_for_grpc = publication.as_ref().map(Arc::clone);
         let result = runtime.block_on(async move {
             static CRYPTO_PROVIDER_INIT: Once = Once::new();
 
@@ -244,6 +283,7 @@ impl GeyserPlugin for Plugin {
                 dynamic_pre_accounts_for_grpc,
                 shm_state_for_grpc,
                 shm_path_for_grpc,
+                publication_for_grpc,
             )
             .await
             .map_err(|error| GeyserPluginError::Custom(format!("{error:?}").into()))?;
@@ -275,6 +315,7 @@ impl GeyserPlugin for Plugin {
             dynamic_pre_accounts_program_ids,
             shm_state,
             shm_path,
+            publication,
             owner_reject_registry: grpc_service_result.owner_reject_registry,
             plugin_cancellation_token,
             plugin_task_tracker,
@@ -286,6 +327,9 @@ impl GeyserPlugin for Plugin {
 
     fn on_unload(&mut self) {
         if let Some(inner) = self.inner.take() {
+            if let Some(ref publication) = inner.publication {
+                publication.shutdown();
+            }
             let number_of_tasks = inner.plugin_task_tracker.len();
             log::info!("shutting down plugin: {number_of_tasks} tasks to cancel.");
             inner.plugin_cancellation_token.cancel();
@@ -378,6 +422,53 @@ impl GeyserPlugin for Plugin {
                 true,
             );
 
+            // LS-B independent account intake runs BEFORE legacy owner_reject filtering (§2.2.3).
+            // Any LS failure invalidates LS fail-closed and NEVER alters or short-circuits legacy paths.
+            if let Some(ref publication) = inner.publication {
+                if let (Ok(key), Ok(owner)) = (
+                    <[u8; 32]>::try_from(account.pubkey),
+                    <[u8; 32]>::try_from(account.owner),
+                ) {
+                    let callback_mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
+                    let borrowed = crate::publication::BorrowedAccount {
+                        slot,
+                        bank_id,
+                        key,
+                        owner,
+                        lamports: account.lamports,
+                        executable: account.executable,
+                        rent_epoch: account.rent_epoch,
+                        data: account.data,
+                        write_version: account.write_version,
+                        signature: account.txn.map(|tx| *tx.signature().as_array()),
+                        callback_mono_ns,
+                    };
+                    match publication.admit_account(borrowed) {
+                        Ok(ingress) => {
+                            if let Some(seq) = ingress.ingress_seq() {
+                                match crate::publication::OwnedAccount::from_borrowed(borrowed, seq)
+                                {
+                                    Ok(owned) => {
+                                        if let Err(err) = ingress.commit(owned) {
+                                            log::warn!(
+                                                "ls-b publication account commit failed: {err}"
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        drop(ingress);
+                                        log::warn!("ls-b publication account copy failed: {err}");
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!("ls-b publication account intake failed: {err}");
+                        }
+                    }
+                }
+            }
+
             if let Ok(owner) = Pubkey::try_from(account.owner) {
                 // Only explicitly registered live accounts can bypass the owner drop.
                 if inner.filter_limits.accounts.owner_reject.contains(&owner) {
@@ -449,6 +540,25 @@ impl GeyserPlugin for Plugin {
                     .broadcast_channel
                     .history
                     .rooted(slot, parent, bank_id);
+            }
+            if let Some(ref publication) = inner.publication {
+                let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
+                let ls_res = match status {
+                    SlotStatus::CreatedBank => {
+                        publication.on_created_bank(slot, bank_id, parent, mono_ns)
+                    }
+                    SlotStatus::Processed => {
+                        publication.on_processed(slot, bank_id, parent, mono_ns)
+                    }
+                    SlotStatus::Confirmed => {
+                        publication.on_confirmed(slot, bank_id, parent, mono_ns)
+                    }
+                    SlotStatus::Rooted => publication.on_rooted(slot, bank_id, parent, mono_ns),
+                    _ => Ok(()),
+                };
+                if let Err(err) = ls_res {
+                    log::warn!("ls-b publication bank status intake failed: {err}");
+                }
             }
             if matches!(status, SlotStatus::Processed) {
                 let shm_guard = inner.shm_state.load();
@@ -578,6 +688,15 @@ impl GeyserPlugin for Plugin {
                 false,
                 false,
             );
+            if let Some(ref publication) = inner.publication {
+                if matches!(status, SlotStatus::Dead(_)) {
+                    if let Err(err) = publication.on_dead_slot(slot) {
+                        log::warn!("ls-b publication dead slot intake failed: {err}");
+                    }
+                } else {
+                    publication.observe_callback(slot);
+                }
+            }
             #[cfg(test)]
             if let Some((entered, resume)) = &inner.entry_test_pause {
                 entered.wait();
@@ -638,6 +757,18 @@ impl GeyserPlugin for Plugin {
             let transaction = match transaction {
                 ReplicaTransactionInfoVersions::V0_0_4(info) => info,
                 ReplicaTransactionInfoVersions::V0_0_5(info) => {
+                    if let Some(ref publication) = inner.publication {
+                        let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
+                        let _ = publication.on_transaction(
+                            slot,
+                            bank_id,
+                            info.index as u64,
+                            *info.signature.as_array(),
+                            info.is_vote,
+                            info.transaction_status_meta.status.is_err(),
+                            mono_ns,
+                        );
+                    }
                     let message = Message::Transaction(Arc::new(
                         MessageTransaction::from_geyser_v5(info, slot, bank_id),
                     ));
@@ -645,6 +776,19 @@ impl GeyserPlugin for Plugin {
                     return Ok(());
                 }
             };
+
+            if let Some(ref publication) = inner.publication {
+                let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
+                let _ = publication.on_transaction(
+                    slot,
+                    bank_id,
+                    transaction.index as u64,
+                    *transaction.signature.as_array(),
+                    transaction.is_vote,
+                    transaction.transaction_status_meta.status.is_err(),
+                    mono_ns,
+                );
+            }
 
             let message = Message::Transaction(Arc::new(MessageTransaction::from_geyser(
                 transaction,
@@ -683,6 +827,11 @@ impl GeyserPlugin for Plugin {
     ) -> PluginResult<()> {
         self.with_inner(|inner| {
             let ReplicaEntryUpdateParentInfoVersions::V0_0_1(info) = update_parent;
+            if let Some(ref publication) = inner.publication {
+                if let Err(err) = publication.on_cleared_bank(info.slot, info.cleared_bank_id) {
+                    log::warn!("ls-b publication cleared bank intake failed: {err}");
+                }
+            }
             let message =
                 Message::EntryUpdateParent(Arc::new(MessageEntryUpdateParent::from_geyser(info)));
             inner.send_message(message);
@@ -727,6 +876,21 @@ impl GeyserPlugin for Plugin {
                 false,
                 true,
             );
+            if let Some(ref publication) = inner.publication {
+                if let Ok(hash_arr) = <[u8; 32]>::try_from(entry.hash) {
+                    let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
+                    let _ = publication.on_entry(
+                        entry.slot,
+                        bank_id,
+                        entry.index as u64,
+                        entry.starting_transaction_index as u64,
+                        entry.executed_transaction_count,
+                        entry.num_hashes,
+                        hash_arr,
+                        mono_ns,
+                    );
+                }
+            }
 
             let message = Message::Entry(Arc::new(MessageEntry::from_geyser(entry, bank_id)));
             inner.send_message(message);
@@ -758,6 +922,24 @@ impl GeyserPlugin for Plugin {
                 false,
                 true,
             );
+            if let Some(ref publication) = inner.publication {
+                if let (Ok(last_bh), Ok(parent_bh)) = (
+                    crate::publication::decode_blockhash_bs58(blockinfo.blockhash),
+                    crate::publication::decode_blockhash_bs58(blockinfo.parent_blockhash),
+                ) {
+                    let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
+                    let _ = publication.close_accounts(crate::publication::BankMeta {
+                        slot: blockinfo.slot,
+                        bank_id,
+                        parent_slot: blockinfo.parent_slot,
+                        last_blockhash: last_bh,
+                        parent_last_blockhash: parent_bh,
+                        executed_transaction_count: blockinfo.executed_transaction_count,
+                        entries_count: blockinfo.entry_count,
+                        callback_mono_ns: mono_ns,
+                    });
+                }
+            }
 
             let message =
                 Message::BlockMeta(Arc::new(MessageBlockMeta::from_geyser(blockinfo, bank_id)));
@@ -812,6 +994,13 @@ impl GeyserPlugin for Plugin {
 
             let message =
                 Message::BlockFooter(Arc::new(MessageBlockFooter::from_geyser(info, bank_id)));
+            if let Some(ref publication) = inner.publication {
+                if let Message::BlockFooter(ref footer) = message {
+                    let mono_ns = crate::publication::ingress::now_mono_ns().unwrap_or(0);
+                    let digest = crate::publication::hash_block_footer_proto(&footer.block_footer);
+                    let _ = publication.on_block_footer(info.slot, bank_id, digest, mono_ns);
+                }
+            }
             inner.send_message(message);
 
             Ok(())
@@ -979,6 +1168,7 @@ mod tracked_account_history_v1 {
                 dynamic_pre_accounts_program_ids: Arc::new(ArcSwap::from_pointee(HashSet::new())),
                 shm_state: Arc::new(ArcSwap::from_pointee(ShmSubscriptionState::empty())),
                 shm_path: None,
+                publication: None,
                 owner_reject_registry: Arc::new(OwnerRejectRegistry::default()),
                 plugin_cancellation_token: CancellationToken::new(),
                 plugin_task_tracker: TaskTracker::new(),

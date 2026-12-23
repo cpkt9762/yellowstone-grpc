@@ -1,10 +1,21 @@
 //! LS-B processed frozen-bank publication producer (§2.2).
 
 pub mod bank;
+pub mod baseline;
 pub mod budget;
 pub mod ingress;
+pub mod producer;
 pub mod protocol;
 pub mod registry;
+
+pub use ingress::{AccountIngress, BankMeta, BorrowedAccount, OwnedAccount, ReconstructionReceipt};
+pub use producer::{
+    BankTrackerStatus, CompletedBankSummary, ProducerTimingConfig, PublicationProducer,
+};
+pub use protocol::{BankAnchorAck, BaselineBatch, IpcControlClient, ReadyAck};
+pub use registry::{
+    ActiveEpoch, PublicationRegistry, PublicationRegistryConfig, RegisterManifest, RegistrationAck,
+};
 
 use std::sync::LazyLock;
 
@@ -17,7 +28,6 @@ use solana_shm_accounts::publication::PublicationError;
 
 use crate::config::{ConfigPublication, ConfigPublicationNodeBinding};
 use crate::publication::budget::ExtraBudgetCaps;
-use crate::publication::registry::PublicationRegistryConfig;
 
 #[cfg(not(target_os = "linux"))]
 static PROCESS_FALLBACK_BOOT_ID: LazyLock<[u8; 16]> =
@@ -143,4 +153,64 @@ const fn decode_hex_nibble(b: u8, field: &'static str) -> Result<u8, Publication
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => Err(PublicationError::InvalidHeaderField { field }),
     }
+}
+
+/// Computes `H("footer", prost_bytes)` from a `SubscribeUpdateBlockFooter` with certificates
+/// stripped per spec §2.1.8 (no wrapper, no `created_at`, certificates off).
+#[must_use]
+pub fn hash_block_footer_proto(
+    footer: &yellowstone_grpc_proto::geyser::SubscribeUpdateBlockFooter,
+) -> [u8; 32] {
+    use prost::Message as _;
+    let stripped = yellowstone_grpc_proto::geyser::SubscribeUpdateBlockFooter {
+        slot: footer.slot,
+        bank_id: footer.bank_id,
+        bank_hash: footer.bank_hash.clone(),
+        block_producer_time_nanos: footer.block_producer_time_nanos,
+        block_user_agent: footer.block_user_agent.clone(),
+        block_final_cert: None,
+        skip_reward_cert: None,
+        notar_reward_cert: None,
+    };
+    let bytes = stripped.encode_to_vec();
+    solana_shm_accounts::publication::identity::hash_footer(&bytes)
+}
+
+/// Decodes a base58 32-byte blockhash string from `MessageBlockMeta`.
+pub fn decode_blockhash_bs58(hash_str: &str) -> Result<[u8; 32], PublicationError> {
+    decode_bs58_32(hash_str, "blockhash")
+}
+
+/// Computes `H("blockmeta", ...)` matching §2.1.8 directly from `MessageBlockMeta` fields.
+pub fn hash_block_meta_fields(
+    slot: u64,
+    bank_id: u64,
+    parent_slot: u64,
+    last_blockhash: [u8; 32],
+    parent_last_blockhash: [u8; 32],
+    executed_transaction_count: u64,
+    entries_count: u64,
+) -> [u8; 32] {
+    let bank = solana_shm_accounts::publication::identity::BankRecord {
+        slot,
+        bank_id,
+        parent_slot,
+        parent_bank_id: 0,
+        flags: 0,
+        last_blockhash,
+        parent_last_blockhash,
+        bank_hash: [0u8; 32],
+        footer_digest: [0u8; 32],
+        created_seq: 0,
+        processed_seq: 0,
+        blockmeta_seq: 0,
+        created_mono_ns: 0,
+        processed_mono_ns: 0,
+        blockmeta_mono_ns: 0,
+    };
+    solana_shm_accounts::publication::identity::hash_blockmeta(
+        &bank,
+        executed_transaction_count,
+        entries_count,
+    )
 }

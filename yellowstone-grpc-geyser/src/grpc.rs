@@ -1193,7 +1193,7 @@ impl GrpcService {
         dyn_ids.store(std::sync::Arc::new(updated));
     }
 
-    fn maybe_update_shm_subscription(
+    pub fn maybe_update_shm_subscription(
         request: &SubscribeRequest,
         shm_state: &arc_swap::ArcSwap<ShmSubscriptionState>,
         shm_path: Option<&str>,
@@ -1239,7 +1239,7 @@ impl GrpcService {
         }
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub async fn create<St>(
         config: ConfigGrpc,
         is_reload: bool,
@@ -1252,6 +1252,7 @@ impl GrpcService {
         >,
         shm_state: Arc<arc_swap::ArcSwap<ShmSubscriptionState>>,
         shm_path: Option<String>,
+        publication: Option<Arc<crate::publication::PublicationProducer>>,
     ) -> anyhow::Result<GrpcServiceResult>
     where
         St: BatchStream<Item = Message> + Unpin + Send + 'static,
@@ -1526,14 +1527,16 @@ impl GrpcService {
 
         {
             let broadcast = broadcast.clone();
+            let publication = publication.clone();
 
             task_tracker.spawn(async move {
-                Self::block_reconstruction_loop(
+                Self::block_reconstruction_loop_with_publication(
                     BatchStreamUnboundedReceiver::new(block_reconstruction_rx),
                     broadcast,
                     replay_stored_slots_rx,
                     replay_first_available_slot,
                     config.replay_stored_slots,
+                    publication,
                 )
                 .await;
             });
@@ -1775,12 +1778,34 @@ impl GrpcService {
         }
     }
 
+    #[allow(dead_code)]
     async fn block_reconstruction_loop<St>(
+        messages_rx: St,
+        broadcast: SubscriberChannels,
+        replay_stored_slots_rx: Option<mpsc::Receiver<ReplayStoredSlotsRequest>>,
+        replay_first_available_slot: Option<Arc<AtomicU64>>,
+        replay_stored_slots: u64,
+    ) where
+        St: BatchStream<Item = BlockReconstructionMessage> + Unpin + Send + 'static,
+    {
+        Self::block_reconstruction_loop_with_publication(
+            messages_rx,
+            broadcast,
+            replay_stored_slots_rx,
+            replay_first_available_slot,
+            replay_stored_slots,
+            None,
+        )
+        .await;
+    }
+
+    async fn block_reconstruction_loop_with_publication<St>(
         mut messages_rx: St,
         broadcast: SubscriberChannels,
         replay_stored_slots_rx: Option<mpsc::Receiver<ReplayStoredSlotsRequest>>,
         replay_first_available_slot: Option<Arc<AtomicU64>>,
         replay_stored_slots: u64,
+        publication: Option<Arc<crate::publication::PublicationProducer>>,
     ) where
         St: BatchStream<Item = BlockReconstructionMessage> + Unpin + Send + 'static,
     {
@@ -1790,6 +1815,7 @@ impl GrpcService {
         let mut block_machine = BlockMachineStorage::new(replay_stored_slots as usize);
         block_machine.order_integrity = Some(Arc::clone(&broadcast.order_integrity));
         block_machine.history = Some(Arc::clone(&broadcast.history));
+        block_machine.publication = publication;
         const ALL_COMMITMENT_LEVELS: [CommitmentLevel; 3] = [
             CommitmentLevel::Processed,
             CommitmentLevel::Confirmed,

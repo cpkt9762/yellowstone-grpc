@@ -109,8 +109,6 @@ struct RetiredEntry {
 
 #[derive(Debug)]
 struct BankAccumulator {
-    slot: u64,
-    bank_id: u64,
     first_observed_mono_ns: u64,
     created_bank: Option<(Option<u64>, u64, u64)>, // (parent_slot, seq, mono_ns)
     processed: Option<(Option<u64>, u64, u64)>,    // (parent_slot, seq, mono_ns)
@@ -141,21 +139,17 @@ struct BankAccumulator {
 
     bank_delta_bytes: u64,
     delta_ticket: BudgetTicket,
-    pending_ticket: BudgetTicket,
+    _pending_ticket: BudgetTicket,
 }
 
 impl BankAccumulator {
     fn new(
-        slot: u64,
-        bank_id: u64,
         key_count: usize,
         first_observed_mono_ns: u64,
         delta_ticket: BudgetTicket,
         pending_ticket: BudgetTicket,
     ) -> Self {
         Self {
-            slot,
-            bank_id,
             first_observed_mono_ns,
             created_bank: None,
             processed: None,
@@ -179,7 +173,7 @@ impl BankAccumulator {
             entries: BTreeMap::new(),
             bank_delta_bytes: delta_ticket.amount(),
             delta_ticket,
-            pending_ticket,
+            _pending_ticket: pending_ticket,
         }
     }
 
@@ -224,7 +218,7 @@ pub struct BankManager {
 
 impl BankManager {
     #[must_use]
-    pub fn new(
+    pub const fn new(
         epoch: Arc<ActiveEpoch>,
         intake: Arc<EpochIntake>,
         completion_deadline_ns: u64,
@@ -544,39 +538,55 @@ impl BankManager {
         key: BankKey,
         observed_mono_ns: u64,
     ) -> Result<&mut BankAccumulator, PublicationError> {
-        if !self.pending.contains_key(&key) {
-            let pending_ticket = match self.epoch.budgets.pending_banks.reserve(1) {
-                Ok(t) => t,
-                Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
-            };
-            let init_bytes = FIXED_ENTRY_OVERHEAD_BYTES
-                .saturating_add((self.epoch.manifest.len() as u64).saturating_mul(16));
-            let delta_ticket = match self.epoch.budgets.retained_delta_bytes.reserve(init_bytes) {
-                Ok(t) => t,
-                Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
-            };
-            if init_bytes > self.epoch.budgets.per_bank_delta_cap {
-                return Err(self.fail_epoch(Invalidation::ResourceLimit));
+        use std::collections::btree_map::Entry;
+        match self.pending.entry(key) {
+            Entry::Occupied(occ) => Ok(occ.into_mut()),
+            Entry::Vacant(vac) => {
+                let pending_ticket = match self.epoch.budgets.pending_banks.reserve(1) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        let rev = self.epoch.invalidate(Invalidation::ResourceLimit);
+                        return Err(PublicationError::Revoked {
+                            reason: Invalidation::ResourceLimit,
+                            revocation_epoch: rev,
+                        });
+                    }
+                };
+                let init_bytes = FIXED_ENTRY_OVERHEAD_BYTES
+                    .saturating_add((self.epoch.manifest.len() as u64).saturating_mul(16));
+                let delta_ticket = match self.epoch.budgets.retained_delta_bytes.reserve(init_bytes)
+                {
+                    Ok(t) => t,
+                    Err(_) => {
+                        let rev = self.epoch.invalidate(Invalidation::ResourceLimit);
+                        return Err(PublicationError::Revoked {
+                            reason: Invalidation::ResourceLimit,
+                            revocation_epoch: rev,
+                        });
+                    }
+                };
+                if init_bytes > self.epoch.budgets.per_bank_delta_cap {
+                    let rev = self.epoch.invalidate(Invalidation::ResourceLimit);
+                    return Err(PublicationError::Revoked {
+                        reason: Invalidation::ResourceLimit,
+                        revocation_epoch: rev,
+                    });
+                }
+                let first_obs = self
+                    .intake
+                    .get_gate(key.0, key.1)
+                    .map(|g| g.first_observed_mono_ns())
+                    .filter(|&t| t > 0)
+                    .unwrap_or(observed_mono_ns);
+                let acc = BankAccumulator::new(
+                    self.epoch.manifest.len(),
+                    first_obs,
+                    delta_ticket,
+                    pending_ticket,
+                );
+                Ok(vac.insert(acc))
             }
-            let first_obs = self
-                .intake
-                .get_gate(key.0, key.1)
-                .map(|g| g.first_observed_mono_ns())
-                .filter(|&t| t > 0)
-                .unwrap_or(observed_mono_ns);
-            let acc = BankAccumulator::new(
-                key.0,
-                key.1,
-                self.epoch.manifest.len(),
-                first_obs,
-                delta_ticket,
-                pending_ticket,
-            );
-            self.pending.insert(key, acc);
         }
-        self.pending
-            .get_mut(&key)
-            .ok_or_else(|| self.fail_epoch(Invalidation::SourceGap))
     }
 
     fn on_account(
@@ -881,10 +891,9 @@ impl BankManager {
                 .is_err()
             {
                 Some(Invalidation::ResourceLimit)
-            } else if acc.entries.contains_key(&index) {
-                Some(Invalidation::SourceConflict)
-            } else {
-                acc.entries.insert(
+            } else if acc
+                .entries
+                .insert(
                     index,
                     EntryRecord {
                         starting_transaction_index,
@@ -892,7 +901,11 @@ impl BankManager {
                         num_hashes,
                         hash,
                     },
-                );
+                )
+                .is_some()
+            {
+                Some(Invalidation::SourceConflict)
+            } else {
                 let count = acc.entries.len() as u64;
                 if count > max_entries {
                     Some(Invalidation::ResourceLimit)

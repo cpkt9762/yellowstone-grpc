@@ -507,10 +507,15 @@ pub struct EpochIntake {
     control_tx: Sender<ControlEvent>,
 }
 
+/// Pair of bounded receivers created alongside [`EpochIntake`].
+pub struct EpochIntakeChannels {
+    pub intake: Arc<EpochIntake>,
+    pub intake_rx: Receiver<IntakeEvent>,
+    pub control_rx: Receiver<ControlEvent>,
+}
+
 impl EpochIntake {
-    pub fn new(
-        epoch: Arc<ActiveEpoch>,
-    ) -> Result<(Arc<Self>, Receiver<IntakeEvent>, Receiver<ControlEvent>), PublicationError> {
+    pub fn create(epoch: Arc<ActiveEpoch>) -> Result<EpochIntakeChannels, PublicationError> {
         let intake_cap = usize::try_from(epoch.limits.intake_jobs).map_err(|_| {
             PublicationError::ArithmeticOverflow {
                 context: "intake_jobs_capacity",
@@ -530,7 +535,11 @@ impl EpochIntake {
             intake_tx,
             control_tx,
         });
-        Ok((intake, intake_rx, control_rx))
+        Ok(EpochIntakeChannels {
+            intake,
+            intake_rx,
+            control_rx,
+        })
     }
 
     #[must_use]
