@@ -173,12 +173,166 @@ fi
 CROSS_TARGET_DIR="${Y_ROOT}/target/linux-cross"
 TMP_BUILD_DIR="${Y_ROOT}/target/test-data/publication-v2"
 SHIM_DIR="${CROSS_TARGET_DIR}/cross-link-shims"
+
+# --- Strict provenance & cleanliness gates (P2-05 / §5.1) ---
+# Fail immediately if Y-LS, A-LS, or any Agave path dependency is missing or dirty.
+if ! git -C "${Y_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "error: Y-LS directory is not a git worktree: ${Y_ROOT}" >&2
+  exit 1
+fi
+if ! git -C "${A_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "error: A-LS parent directory is not a git worktree: ${A_ROOT}" >&2
+  exit 1
+fi
+
+Y_DIRTY_OUT="$(git -C "${Y_ROOT}" status --porcelain --untracked-files=all)"
+if [[ -n "${Y_DIRTY_OUT}" ]]; then
+  echo "error: refusing to build from dirty Y-LS tree (${Y_ROOT}):" >&2
+  echo "${Y_DIRTY_OUT}" | head -n 30 >&2
+  exit 1
+fi
+
+Y_REL_FROM_A="$(python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])))' "${Y_ROOT}" "${A_ROOT}")"
+if [[ -z "${Y_REL_FROM_A}" || "${Y_REL_FROM_A}" == "." || "${Y_REL_FROM_A}" == ..* ]]; then
+  echo "error: Y-LS (${Y_ROOT}) must live inside A-LS (${A_ROOT}), got relpath=${Y_REL_FROM_A}" >&2
+  exit 1
+fi
+
+SHM_DEP_DIR="${Y_ROOT}/../solana-shm-accounts"
+IFACE_DEP_DIR="${Y_ROOT}/../../geyser-plugin-interface"
+if [[ ! -f "${SHM_DEP_DIR}/Cargo.toml" ]]; then
+  echo "error: required path dependency missing: ${SHM_DEP_DIR}/Cargo.toml" >&2
+  exit 1
+fi
+if [[ ! -f "${IFACE_DEP_DIR}/Cargo.toml" ]]; then
+  echo "error: required path dependency missing: ${IFACE_DEP_DIR}/Cargo.toml" >&2
+  exit 1
+fi
+
+A_DIRTY_OUT="$(git -C "${A_ROOT}" status --porcelain --untracked-files=all -- . ":(exclude)${Y_REL_FROM_A}")"
+if [[ -n "${A_DIRTY_OUT}" ]]; then
+  echo "error: refusing to build with dirty A-LS tree or path dependencies (${A_ROOT}):" >&2
+  echo "${A_DIRTY_OUT}" | head -n 30 >&2
+  exit 1
+fi
+
+DEPS_DIRTY_OUT="$(git -C "${A_ROOT}" status --porcelain --untracked-files=all -- geyser-plugin/solana-shm-accounts geyser-plugin-interface)"
+if [[ -n "${DEPS_DIRTY_OUT}" ]]; then
+  echo "error: refusing to build with dirty path dependencies:" >&2
+  echo "${DEPS_DIRTY_OUT}" | head -n 30 >&2
+  exit 1
+fi
+
+GIT_SHA="$(git -C "${Y_ROOT}" rev-parse HEAD)"
+GIT_DIRTY="false"
+EXPECTED_GIT_VERSION="$(git -C "${Y_ROOT}" describe --always --dirty=-modified)"
+if [[ "${EXPECTED_GIT_VERSION}" == *-modified ]]; then
+  echo "error: git describe reported dirty Y-LS tree: ${EXPECTED_GIT_VERSION}" >&2
+  exit 1
+fi
+
+A_GIT_SHA="$(git -C "${A_ROOT}" rev-parse HEAD)"
+A_GIT_DIRTY="false"
+A_SHM_TREE_SHA="$(git -C "${A_ROOT}" rev-parse HEAD:geyser-plugin/solana-shm-accounts)"
+A_IFACE_TREE_SHA="$(git -C "${A_ROOT}" rev-parse HEAD:geyser-plugin-interface)"
+
 mkdir -p "${CROSS_TARGET_DIR}" "${TMP_BUILD_DIR}" "${OUT_DIR}"
 if [[ "$OUT_EXPLICIT" -eq 0 ]]; then
-  rm -f "${OUT_DIR}"/libyellowstone_grpc_geyser-lsb-*.so "${OUT_DIR}/SHA256SUMS" "${OUT_DIR}/build-manifest.json"
+  rm -f "${OUT_DIR}"/libyellowstone_grpc_geyser-lsb-*.so \
+    "${OUT_DIR}/SHA256SUMS" \
+    "${OUT_DIR}/build-manifest.json" \
+    "${OUT_DIR}/sysroot-manifest.sha256"
 fi
 rm -rf "${SHIM_DIR}"
 mkdir -p "${SHIM_DIR}"
+
+# Generate deterministic file-level SHA256 digest manifest of --sysroot (§5.1 / P2-05).
+SYSROOT_MANIFEST_NAME="sysroot-manifest.sha256"
+SYSROOT_MANIFEST_PATH="${OUT_DIR}/${SYSROOT_MANIFEST_NAME}"
+SYSROOT_SUMMARY_JSON="${CROSS_TARGET_DIR}/sysroot-summary.json"
+python3 - "${SYSROOT}" "${SYSROOT_MANIFEST_PATH}" "${SYSROOT_SUMMARY_JSON}" <<'PY'
+import hashlib, json, os, stat, sys
+
+sysroot, out_manifest, out_summary = sys.argv[1], sys.argv[2], sys.argv[3]
+sysroot_real = os.path.realpath(sysroot)
+if not os.path.isdir(sysroot_real):
+    sys.stderr.write(f"error: sysroot is not a directory: {sysroot}\n")
+    sys.exit(1)
+
+entries = []
+regular_count = 0
+symlink_count = 0
+regular_total_bytes = 0
+
+for root, dirs, files in os.walk(sysroot_real, topdown=True, followlinks=False):
+    dirs.sort()
+    files.sort()
+    rel_dir = os.path.relpath(root, sysroot_real)
+    # Also capture symlinks that point to directories (os.walk puts them in dirs when followlinks=False).
+    kept_dirs = []
+    for d in dirs:
+        full = os.path.join(root, d)
+        st = os.lstat(full)
+        rel = d if rel_dir == "." else os.path.join(rel_dir, d)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(full)
+            symlink_count += 1
+            entries.append((rel, f"SYMLINK:{target}  {rel}\n"))
+        else:
+            kept_dirs.append(d)
+    dirs[:] = kept_dirs
+
+    for f in files:
+        full = os.path.join(root, f)
+        st = os.lstat(full)
+        rel = f if rel_dir == "." else os.path.join(rel_dir, f)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(full)
+            symlink_count += 1
+            entries.append((rel, f"SYMLINK:{target}  {rel}\n"))
+        elif stat.S_ISREG(st.st_mode):
+            h = hashlib.sha256()
+            size = 0
+            with open(full, "rb") as fp:
+                while True:
+                    chunk = fp.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    size += len(chunk)
+            regular_count += 1
+            regular_total_bytes += size
+            entries.append((rel, f"{h.hexdigest()}  {rel}\n"))
+        else:
+            sys.stderr.write(f"error: unsupported non-regular entry in sysroot: {rel}\n")
+            sys.exit(1)
+
+if regular_count == 0:
+    sys.stderr.write(f"error: sysroot contains zero regular files: {sysroot}\n")
+    sys.exit(1)
+
+entries.sort(key=lambda item: item[0])
+manifest_hasher = hashlib.sha256()
+with open(out_manifest, "wb") as fp:
+    for _, line in entries:
+        data = line.encode("utf-8")
+        fp.write(data)
+        manifest_hasher.update(data)
+
+summary = {
+    "regular_file_count": regular_count,
+    "symlink_count": symlink_count,
+    "regular_total_bytes": regular_total_bytes,
+    "manifest_sha256": manifest_hasher.hexdigest(),
+}
+with open(out_summary, "w", encoding="utf-8") as fp:
+    json.dump(summary, fp, sort_keys=True)
+PY
+
+if [[ ! -s "${SYSROOT_MANIFEST_PATH}" ]]; then
+  echo "error: sysroot file-level digest manifest is missing or empty: ${SYSROOT_MANIFEST_PATH}" >&2
+  exit 1
+fi
 
 # Generate sysroot-internal unversioned .so shims ONLY for versioned .so.* that exist
 # inside SYSROOT (never referencing any host library).
@@ -260,14 +414,8 @@ REMAP_FLAGS=(
 )
 export RUSTFLAGS="${REMAP_FLAGS[*]}"
 
-# Record git provenance before building.
+# Build in clean Y-LS tree (provenance already verified above).
 cd "${Y_ROOT}"
-GIT_SHA="$(git rev-parse HEAD)"
-GIT_DIRTY="false"
-if [[ -n "$(git status --porcelain)" ]]; then
-  GIT_DIRTY="true"
-fi
-EXPECTED_GIT_VERSION="$(git describe --always --dirty=-modified)"
 LOCK_SHA256="$(shasum -a 256 "${Y_ROOT}/Cargo.lock" | awk '{print $1}')"
 
 BUILD_CMD=(
@@ -310,7 +458,12 @@ echo "${ELF_HDR}" | grep -q "Type:[[:space:]]*DYN" || { echo "error: not DYN sha
 }
 
 # Verify NEEDED entries have no host macOS libraries or absolute paths.
-NEEDED_LIST="$("${LLVM_READELF_BIN}" -d "${OUT_SO}" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort -u)"
+DYNAMIC_SEC="$("${LLVM_READELF_BIN}" -d "${OUT_SO}")"
+NEEDED_LIST="$(printf '%s\n' "${DYNAMIC_SEC}" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort -u)"
+if [[ -z "${NEEDED_LIST}" ]]; then
+  echo "error: failed to read any NEEDED shared library entries from ${OUT_SO}" >&2
+  exit 1
+fi
 while IFS= read -r lib; do
   [[ -z "$lib" ]] && continue
   if [[ "$lib" == /* || "$lib" == *.dylib* || "$lib" == *libSystem* ]]; then
@@ -319,20 +472,42 @@ while IFS= read -r lib; do
   fi
 done <<< "${NEEDED_LIST}"
 
-# Verify all GLIBC_* version requirements are <= MAX_GLIBC.
-GLIBC_VERS="$("${LLVM_READELF_BIN}" --version-info "${OUT_SO}" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -u -V || true)"
-HIGHEST_GLIBC="none"
-if [[ -n "${GLIBC_VERS}" ]]; then
-  HIGHEST_GLIBC="$(echo "${GLIBC_VERS}" | tail -n 1 | sed 's/^GLIBC_//')"
-  python3 - "${HIGHEST_GLIBC}" "${MAX_GLIBC}" <<'PY'
-import sys
-def parse(v): return tuple(int(x) for x in v.split("."))
-got, cap = parse(sys.argv[1]), parse(sys.argv[2])
-if got > cap:
-    sys.stderr.write(f"error: ELF requires GLIBC_{sys.argv[1]} > allowed GLIBC_{sys.argv[2]}\n")
+# Verify all GLIBC_* symbol-version requirements are readable and <= MAX_GLIBC (no `|| true`, P2-05).
+VERSION_INFO_OUT="$("${LLVM_READELF_BIN}" --version-info "${OUT_SO}")"
+GLIBC_INFO_JSON="${CROSS_TARGET_DIR}/glibc-info.json"
+python3 - "${VERSION_INFO_OUT}" "${NEEDED_LIST}" "${MAX_GLIBC}" "${GLIBC_INFO_JSON}" <<'PY'
+import json, re, sys
+
+version_info, needed_raw, max_glibc, out_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+needed = [line.strip() for line in needed_raw.splitlines() if line.strip()]
+raw_matches = set(re.findall(r"GLIBC_([0-9]+\.[0-9]+(?:\.[0-9]+)?)", version_info))
+
+def parse_ver(v):
+    return tuple(int(x) for x in v.split("."))
+
+sorted_vers = sorted(raw_matches, key=parse_ver)
+needs_libc = any(lib.startswith("libc.so.") for lib in needed)
+if needs_libc and not sorted_vers:
+    sys.stderr.write("error: ELF links libc.so but no GLIBC_* symbol versions were extracted from --version-info\n")
     sys.exit(1)
+
+highest = sorted_vers[-1] if sorted_vers else "none"
+if sorted_vers:
+    if parse_ver(highest) > parse_ver(max_glibc):
+        sys.stderr.write(f"error: ELF requires GLIBC_{highest} > allowed GLIBC_{max_glibc}\n")
+        sys.exit(1)
+
+with open(out_json, "w", encoding="utf-8") as fp:
+    json.dump(
+        {
+            "highest_glibc": highest,
+            "glibc_versions": [f"GLIBC_{v}" for v in sorted_vers],
+        },
+        fp,
+        sort_keys=True,
+    )
 PY
-fi
+HIGHEST_GLIBC="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["highest_glibc"])' "${GLIBC_INFO_JSON}")"
 
 # Extract embedded GetVersion git string & full ORDER_GIT_SHA from the built .so.
 SO_STRINGS_FILE="${CROSS_TARGET_DIR}/last-so-strings.txt"
@@ -359,28 +534,87 @@ if [[ -n "${LEAK_HITS}" ]]; then
 fi
 rm -f "${SO_STRINGS_FILE}"
 
-# Write SHA256SUMS and build-manifest.json.
-(cd "${OUT_DIR}" && shasum -a 256 "${OUT_SO_NAME}" > SHA256SUMS)
+# Write SHA256SUMS and build-manifest.json (with complete frozen build inputs, P2-05).
+(cd "${OUT_DIR}" && shasum -a 256 "${OUT_SO_NAME}" "${SYSROOT_MANIFEST_NAME}" > SHA256SUMS)
 
 CLANG_VERSION="$("${CLANG_BIN}" --version | head -n 1)"
+CLANGXX_VERSION="$("${CLANGXX_BIN}" --version | head -n 1)"
 LLD_VERSION="$("${LD_LLD_BIN}" --version | head -n 1)"
+AR_VERSION="$("${LLVM_AR_BIN}" --version | head -n 1)"
+RANLIB_VERSION="$("${LLVM_RANLIB_BIN}" --version | head -n 1)"
+READELF_VERSION="$("${LLVM_READELF_BIN}" --version | head -n 1)"
+STRINGS_VERSION="$("${LLVM_STRINGS_BIN}" --version | head -n 1)"
 
 python3 - "${OUT_DIR}/build-manifest.json" \
   "${OUT_SO}" "${SO_SHA256}" "${SO_BYTES}" \
+  "${Y_ROOT}" "${A_ROOT}" \
   "${GIT_SHA}" "${GIT_DIRTY}" "${EMBEDDED_GIT_VERSION}" \
-  "${LOCK_SHA256}" "${SYSROOT}" "${TARGET}" "${JOBS}" \
-  "${RUSTC_VERSION}" "${CARGO_VERSION}" "${CLANG_VERSION}" "${LLD_VERSION}" \
-  "${HIGHEST_GLIBC}" "${MAX_GLIBC}" "${NEEDED_LIST}" "${BUILD_CMD[*]}" <<'PY'
-import json, sys, datetime
+  "${A_GIT_SHA}" "${A_GIT_DIRTY}" "${A_SHM_TREE_SHA}" "${A_IFACE_TREE_SHA}" \
+  "${LOCK_SHA256}" "${SYSROOT}" "${SYSROOT_MANIFEST_NAME}" "${SYSROOT_SUMMARY_JSON}" \
+  "${TARGET}" "${JOBS}" "${TOOLCHAIN}" \
+  "${RUSTC_VERSION}" "${CARGO_VERSION}" "${CLANG_VERSION}" "${CLANGXX_VERSION}" \
+  "${LLD_VERSION}" "${AR_VERSION}" "${RANLIB_VERSION}" "${READELF_VERSION}" "${STRINGS_VERSION}" \
+  "${GLIBC_INFO_JSON}" "${MAX_GLIBC}" "${NEEDED_LIST}" "${BUILD_CMD[*]}" <<'PY'
+import datetime, hashlib, json, os, sys
+
 (
   out_path, so_path, so_sha, so_bytes,
+  y_root, a_root,
   git_sha, git_dirty, embedded_git,
-  lock_sha, sysroot, target, jobs,
-  rustc_v, cargo_v, clang_v, lld_v,
-  highest_glibc, max_glibc, needed_raw, build_cmd
+  a_git_sha, a_git_dirty, a_shm_tree_sha, a_iface_tree_sha,
+  lock_sha, sysroot, sysroot_manifest_name, sysroot_summary_json,
+  target, jobs, toolchain,
+  rustc_v, cargo_v, clang_v, clangxx_v,
+  lld_v, ar_v, ranlib_v, readelf_v, strings_v,
+  glibc_info_json, max_glibc, needed_raw, build_cmd
 ) = sys.argv[1:]
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fp:
+        while True:
+            chunk = fp.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+input_files = {
+    "build_script": os.path.join(y_root, "scripts/build-lsb-tsw.sh"),
+    "cross_cc_wrapper": os.path.join(y_root, "scripts/cross/cc.sh"),
+    "cross_cxx_wrapper": os.path.join(y_root, "scripts/cross/cxx.sh"),
+    "cross_linker_wrapper": os.path.join(y_root, "scripts/cross/linker.sh"),
+    "workspace_cargo_toml": os.path.join(y_root, "Cargo.toml"),
+    "workspace_cargo_lock": os.path.join(y_root, "Cargo.lock"),
+    "geyser_cargo_toml": os.path.join(y_root, "yellowstone-grpc-geyser/Cargo.toml"),
+    "geyser_build_rs": os.path.join(y_root, "yellowstone-grpc-geyser/build.rs"),
+    "rust_toolchain_toml": os.path.join(y_root, "rust-toolchain.toml"),
+    "dep_solana_shm_accounts_cargo_toml": os.path.join(y_root, "../solana-shm-accounts/Cargo.toml"),
+    "dep_solana_shm_accounts_cargo_lock": os.path.join(y_root, "../solana-shm-accounts/Cargo.lock"),
+    "dep_geyser_plugin_interface_cargo_toml": os.path.join(y_root, "../../geyser-plugin-interface/Cargo.toml"),
+}
+build_input_hashes = {}
+for key, path in sorted(input_files.items()):
+    if os.path.isfile(path):
+        build_input_hashes[key] = sha256_file(path)
+    else:
+        sys.stderr.write(f"error: required build input file missing for manifest: {key} ({path})\n")
+        sys.exit(1)
+
+with open(sysroot_summary_json, "r", encoding="utf-8") as fp:
+    sysroot_summary = json.load(fp)
+sysroot_manifest_path = os.path.join(os.path.dirname(out_path), sysroot_manifest_name)
+if not os.path.isfile(sysroot_manifest_path) or os.path.getsize(sysroot_manifest_path) == 0:
+    sys.stderr.write(f"error: sysroot digest manifest missing or empty: {sysroot_manifest_path}\n")
+    sys.exit(1)
+if sha256_file(sysroot_manifest_path) != sysroot_summary["manifest_sha256"]:
+    sys.stderr.write("error: sysroot digest manifest changed during build\n")
+    sys.exit(1)
+with open(glibc_info_json, "r", encoding="utf-8") as fp:
+    glibc_info = json.load(fp)
+
 manifest = {
-  "schema": "lsb-u2-build-manifest-v1",
+  "schema": "lsb-u2-build-manifest-v2",
   "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
   "artifact_path": so_path,
   "artifact_sha256": so_sha,
@@ -388,42 +622,88 @@ manifest = {
   "git_sha": git_sha,
   "git_dirty": (git_dirty == "true"),
   "embedded_git_version": embedded_git,
+  "agave_git_sha": a_git_sha,
+  "agave_git_dirty": (a_git_dirty == "true"),
+  "path_dependencies": {
+    "solana-shm-accounts": {
+      "rel_path": "../solana-shm-accounts",
+      "agave_git_sha": a_git_sha,
+      "git_tree_sha": a_shm_tree_sha,
+      "clean": True,
+      "cargo_toml_sha256": build_input_hashes["dep_solana_shm_accounts_cargo_toml"],
+      "cargo_lock_sha256": build_input_hashes["dep_solana_shm_accounts_cargo_lock"],
+    },
+    "agave-geyser-plugin-interface": {
+      "rel_path": "../../geyser-plugin-interface",
+      "agave_git_sha": a_git_sha,
+      "git_tree_sha": a_iface_tree_sha,
+      "clean": True,
+      "cargo_toml_sha256": build_input_hashes["dep_geyser_plugin_interface_cargo_toml"],
+    },
+  },
   "cargo_lock_sha256": lock_sha,
-  "sysroot": sysroot,
+  "build_input_sha256": build_input_hashes,
+  "sysroot": {
+    "path": sysroot,
+    "manifest_file": sysroot_manifest_name,
+    "manifest_sha256": sysroot_summary["manifest_sha256"],
+    "regular_file_count": sysroot_summary["regular_file_count"],
+    "symlink_count": sysroot_summary["symlink_count"],
+    "regular_total_bytes": sysroot_summary["regular_total_bytes"],
+  },
   "target": target,
+  "toolchain": toolchain,
   "jobs": int(jobs),
   "command": build_cmd,
   "tools": {
     "rustc": rustc_v,
     "cargo": cargo_v,
     "clang": clang_v,
+    "clangxx": clangxx_v,
     "ld_lld": lld_v,
+    "llvm_ar": ar_v,
+    "llvm_ranlib": ranlib_v,
+    "llvm_readelf": readelf_v,
+    "llvm_strings": strings_v,
   },
   "abi": {
     "elf_class": "ELF64",
     "machine": "x86-64",
     "type": "DYN",
     "exported_entry": "_create_plugin",
-    "highest_glibc": highest_glibc,
+    "highest_glibc": glibc_info["highest_glibc"],
+    "glibc_versions": glibc_info["glibc_versions"],
     "max_allowed_glibc": max_glibc,
     "needed": [x for x in needed_raw.splitlines() if x],
   },
   "env": {
-    "CARGO_PROFILE_RELEASE_LTO": "thin",
-    "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1",
-    "PKG_CONFIG_ALLOW_CROSS": "1",
-    "NO_PROXY": "127.0.0.1,localhost",
+    "CARGO_PROFILE_RELEASE_LTO": os.environ.get("CARGO_PROFILE_RELEASE_LTO", ""),
+    "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": os.environ.get("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", ""),
+    "CARGO_PROFILE_RELEASE_STRIP": os.environ.get("CARGO_PROFILE_RELEASE_STRIP", ""),
+    "PKG_CONFIG_ALLOW_CROSS": os.environ.get("PKG_CONFIG_ALLOW_CROSS", ""),
+    "PKG_CONFIG_SYSROOT_DIR": os.environ.get("PKG_CONFIG_SYSROOT_DIR", ""),
+    "PKG_CONFIG_LIBDIR": os.environ.get("PKG_CONFIG_LIBDIR", ""),
+    "NO_PROXY": os.environ.get("NO_PROXY", ""),
+    "RUSTFLAGS": os.environ.get("RUSTFLAGS", ""),
+    "CFLAGS_x86_64_unknown_linux_gnu": os.environ.get("CFLAGS_x86_64_unknown_linux_gnu", ""),
+    "CXXFLAGS_x86_64_unknown_linux_gnu": os.environ.get("CXXFLAGS_x86_64_unknown_linux_gnu", ""),
+    "CC_x86_64_unknown_linux_gnu": os.environ.get("CC_x86_64_unknown_linux_gnu", ""),
+    "CXX_x86_64_unknown_linux_gnu": os.environ.get("CXX_x86_64_unknown_linux_gnu", ""),
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": os.environ.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", ""),
   },
 }
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(manifest, f, indent=2, sort_keys=True)
     f.write("\n")
 PY
+rm -f "${SYSROOT_SUMMARY_JSON}" "${GLIBC_INFO_JSON}"
 
 echo "[lsb-build] OK"
 echo "  artifact: ${OUT_SO}"
 echo "  sha256:   ${SO_SHA256}"
 echo "  bytes:    ${SO_BYTES}"
 echo "  git:      ${EMBEDDED_GIT_VERSION}"
+echo "  agave:    ${A_GIT_SHA}"
 echo "  glibc:    <= ${HIGHEST_GLIBC} (cap ${MAX_GLIBC})"
+echo "  sysroot:  ${OUT_DIR}/${SYSROOT_MANIFEST_NAME}"
 echo "  manifest: ${OUT_DIR}/build-manifest.json"

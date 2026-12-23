@@ -5771,3 +5771,373 @@ fn p1_10_ipc_reader_quota_lifecycle_ack_eligibility_epoch_isolation_and_frame_ca
         assert_eq!(code, IpcErrorCode::InvalidRequest);
     }
 }
+
+#[test]
+fn p2_05_build_script_fails_on_dirty_deps_sysroot_and_readelf_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    let td = TestDir::new("p2-05-build");
+    let td_abs = fs::canonicalize(&td.root).expect("canonicalize td.root");
+    let real_y_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("Y_ROOT")
+        .to_path_buf();
+    let real_script = real_y_root.join("scripts/build-lsb-tsw.sh");
+    assert!(real_script.is_file(), "real build script must exist");
+
+    // Build an isolated synthetic A-LS + nested Y-LS repo layout inside target/test-data/publication-v2
+    // so we exercise the real build-lsb-tsw.sh failure and manifest gates without touching real A-LS.
+    let fake_a = td_abs.join("fake-agave");
+    let fake_y = fake_a.join("geyser-plugin/yellowstone-grpc-lsb");
+    let fake_shm = fake_a.join("geyser-plugin/solana-shm-accounts");
+    let fake_iface = fake_a.join("geyser-plugin-interface");
+    let fake_sysroot = td_abs.join("fake-sysroot");
+    let stub_bin = td_abs.join("stub-bin");
+
+    fs::create_dir_all(fake_y.join("scripts/cross")).expect("mkdir fake_y scripts/cross");
+    fs::create_dir_all(fake_y.join("yellowstone-grpc-geyser")).expect("mkdir fake_y geyser");
+    fs::create_dir_all(&fake_shm).expect("mkdir fake_shm");
+    fs::create_dir_all(&fake_iface).expect("mkdir fake_iface");
+    fs::create_dir_all(fake_sysroot.join("usr/include")).expect("mkdir sysroot include");
+    fs::create_dir_all(fake_sysroot.join("lib/x86_64-linux-gnu")).expect("mkdir sysroot lib");
+    fs::create_dir_all(&stub_bin).expect("mkdir stub_bin");
+
+    // Copy real build script and cross wrappers into synthetic Y-LS.
+    fs::copy(&real_script, fake_y.join("scripts/build-lsb-tsw.sh")).expect("copy build script");
+    for name in ["cc.sh", "cxx.sh", "linker.sh"] {
+        fs::copy(
+            real_y_root.join("scripts/cross").join(name),
+            fake_y.join("scripts/cross").join(name),
+        )
+        .expect("copy cross wrapper");
+    }
+    fs::write(fake_y.join("Cargo.toml"), "[workspace]\n").expect("write y Cargo.toml");
+    fs::write(fake_y.join("Cargo.lock"), "version = 4\n").expect("write y Cargo.lock");
+    fs::write(
+        fake_y.join("yellowstone-grpc-geyser/Cargo.toml"),
+        "[package]\nname = \"yellowstone-grpc-geyser\"\n",
+    )
+    .expect("write geyser Cargo.toml");
+    fs::write(
+        fake_y.join("yellowstone-grpc-geyser/build.rs"),
+        "fn main() {}\n",
+    )
+    .expect("write build.rs");
+    fs::write(
+        fake_y.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.98.1\"\n",
+    )
+    .expect("write rust-toolchain.toml");
+    fs::write(fake_y.join(".gitignore"), "/target\n").expect("write y gitignore");
+
+    fs::write(
+        fake_shm.join("Cargo.toml"),
+        "[package]\nname = \"solana-shm-accounts\"\n",
+    )
+    .expect("write shm Cargo.toml");
+    fs::write(fake_shm.join("Cargo.lock"), "version = 4\n").expect("write shm Cargo.lock");
+    fs::write(
+        fake_iface.join("Cargo.toml"),
+        "[package]\nname = \"agave-geyser-plugin-interface\"\n",
+    )
+    .expect("write iface Cargo.toml");
+
+    // Minimal valid sysroot files.
+    fs::write(fake_sysroot.join("usr/include/stdio.h"), "/* stub */\n").expect("write stdio.h");
+    fs::write(
+        fake_sysroot.join("lib/x86_64-linux-gnu/libc.so.6"),
+        b"\x7fELFstub-libc",
+    )
+    .expect("write libc.so.6");
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} in {:?} failed: {}",
+            args,
+            dir,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Init A-LS repo first (excluding nested fake_y), then init nested Y-LS repo.
+    run_git(&fake_a, &["init", "-q"]);
+    run_git(
+        &fake_a,
+        &[
+            "add",
+            "geyser-plugin/solana-shm-accounts",
+            "geyser-plugin-interface",
+        ],
+    );
+    run_git(
+        &fake_a,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@local",
+            "commit",
+            "-q",
+            "-m",
+            "init fake A-LS",
+        ],
+    );
+    let fake_a_sha = run_git(&fake_a, &["rev-parse", "HEAD"]);
+
+    run_git(&fake_y, &["init", "-q"]);
+    run_git(&fake_y, &["add", "."]);
+    run_git(
+        &fake_y,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@local",
+            "commit",
+            "-q",
+            "-m",
+            "init fake Y-LS",
+        ],
+    );
+    let fake_y_sha = run_git(&fake_y, &["rev-parse", "HEAD"]);
+    let fake_y_desc = run_git(&fake_y, &["describe", "--always", "--dirty=-modified"]);
+
+    // Helper to install executable shell stub.
+    let write_exe = |path: &Path, body: &str| {
+        fs::write(path, body).expect("write stub");
+        let mut perms = fs::metadata(path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).expect("chmod");
+    };
+
+    // Stub cargo: handles `--version` cleanly and on `build` emits a stub .so file containing
+    // the expected GIT_VERSION and 40-char GIT_SHA.
+    let stub_cargo = stub_bin.join("cargo");
+    write_exe(
+        &stub_cargo,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+  if [[ "$arg" == "--version" ]]; then
+    echo "cargo 1.98.1-stub"
+    exit 0
+  fi
+done
+mkdir -p "${{CARGO_TARGET_DIR}}/x86_64-unknown-linux-gnu/release"
+printf '\177ELF-stub-so\n{desc}\n{sha}\n' > "${{CARGO_TARGET_DIR}}/x86_64-unknown-linux-gnu/release/libyellowstone_grpc_geyser.so"
+"#,
+            desc = fake_y_desc,
+            sha = fake_y_sha
+        ),
+    );
+
+    // Stub readelf: mode controlled by STUB_READELF_MODE env var:
+    //   "fail_ver"  -> fails with exit 1 on --version-info
+    //   "empty_ver" -> returns 0 with empty GLIBC versions despite libc.so.6 in NEEDED
+    //   "ok"        -> returns GLIBC_2.39
+    let stub_readelf = stub_bin.join("llvm-readelf");
+    write_exe(
+        &stub_readelf,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  --version) echo "LLVM readelf stub 20.0" ;;
+  -h)
+    printf 'ELF Header:\n  Class: ELF64\n  Type: DYN (Shared object file)\n  Machine: Advanced Micro Devices X86-64\n'
+    ;;
+  --dyn-syms)
+    printf '0000000000001000 100 FUNC GLOBAL DEFAULT 12 _create_plugin\n'
+    ;;
+  -d)
+    printf ' 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n'
+    ;;
+  --version-info)
+    case "${STUB_READELF_MODE:-ok}" in
+      fail_ver)
+        echo "readelf: simulated --version-info failure" >&2
+        exit 1
+        ;;
+      empty_ver)
+        echo "Version symbols section '.gnu.version' contains 0 entries:"
+        ;;
+      ok)
+        echo "0x0010:   Name: GLIBC_2.39  Flags: none  Version: 2"
+        echo "0x0020:   Name: GLIBC_2.17  Flags: none  Version: 3"
+        ;;
+    esac
+    ;;
+  *)
+    echo "unexpected stub readelf args: $*" >&2
+    exit 2
+    ;;
+esac
+"#,
+    );
+
+    let stub_strings = stub_bin.join("llvm-strings");
+    write_exe(
+        &stub_strings,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "--version" ]]; then
+  echo "LLVM strings stub 20.0"
+  exit 0
+fi
+cat "$1"
+"#,
+    );
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{}", stub_bin.display(), orig_path);
+    let script_in_fake_y = fake_y.join("scripts/build-lsb-tsw.sh");
+
+    let run_build = |sysroot: &Path, out_dir: &Path, readelf_mode: &str| {
+        Command::new("bash")
+            .arg(&script_in_fake_y)
+            .arg("--sysroot")
+            .arg(sysroot)
+            .arg("--out")
+            .arg(out_dir)
+            .env("PATH", &test_path)
+            .env("LSB_CROSS_READELF", &stub_readelf)
+            .env("LSB_CROSS_STRINGS", &stub_strings)
+            .env("STUB_READELF_MODE", readelf_mode)
+            .output()
+            .expect("spawn build-lsb-tsw.sh")
+    };
+
+    // Case 1: Dirty Y-LS tree MUST fail.
+    let dirty_y_file = fake_y.join("untracked-dirty.txt");
+    fs::write(&dirty_y_file, "dirty\n").expect("write dirty y");
+    let out1 = run_build(&fake_sysroot, &td_abs.join("out-1"), "ok");
+    assert!(
+        !out1.status.success(),
+        "dirty Y-LS tree must fail build-lsb-tsw.sh"
+    );
+    let err1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        err1.contains("dirty Y-LS tree"),
+        "expected dirty Y-LS error, got: {err1}"
+    );
+    fs::remove_file(&dirty_y_file).expect("clean dirty y");
+
+    // Case 2: Dirty A-LS path dependency (solana-shm-accounts) MUST fail.
+    let dirty_dep_file = fake_shm.join("dirty-dep.rs");
+    fs::write(&dirty_dep_file, "// dirty path dep\n").expect("write dirty dep");
+    let out2 = run_build(&fake_sysroot, &td_abs.join("out-2"), "ok");
+    assert!(
+        !out2.status.success(),
+        "dirty A-LS path dependency must fail build-lsb-tsw.sh"
+    );
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        err2.contains("dirty A-LS tree or path dependencies"),
+        "expected dirty A-LS path dep error, got: {err2}"
+    );
+    fs::remove_file(&dirty_dep_file).expect("clean dirty dep");
+
+    // Case 3: Missing / incomplete sysroot MUST fail (cannot produce sysroot digest manifest).
+    let missing_sysroot = td_abs.join("does-not-exist-sysroot");
+    let out3a = run_build(&missing_sysroot, &td_abs.join("out-3a"), "ok");
+    assert!(!out3a.status.success(), "missing sysroot must fail");
+    let empty_sysroot = td_abs.join("incomplete-sysroot");
+    fs::create_dir_all(empty_sysroot.join("usr/include")).expect("mkdir incomplete");
+    let out3b = run_build(&empty_sysroot, &td_abs.join("out-3b"), "ok");
+    assert!(
+        !out3b.status.success(),
+        "sysroot missing libc.so.6 must fail"
+    );
+
+    // Case 4: readelf --version-info non-zero exit MUST fail (no `|| true`).
+    let out4 = run_build(&fake_sysroot, &td_abs.join("out-4"), "fail_ver");
+    assert!(
+        !out4.status.success(),
+        "symbol-version read failure must terminate build"
+    );
+
+    // Case 5: readelf --version-info returning 0 with no GLIBC_* while libc.so.6 is NEEDED MUST fail.
+    let out5 = run_build(&fake_sysroot, &td_abs.join("out-5"), "empty_ver");
+    assert!(
+        !out5.status.success(),
+        "empty GLIBC symbol versions with libc.so.6 NEEDED must terminate build"
+    );
+    let err5 = String::from_utf8_lossy(&out5.stderr);
+    assert!(
+        err5.contains("no GLIBC_* symbol versions"),
+        "expected missing GLIBC error, got: {err5}"
+    );
+
+    // Case 6: Clean Y-LS + clean A-LS + valid sysroot + readable GLIBC_2.39 succeeds and writes
+    // complete frozen provenance manifest and file-level sysroot digest manifest.
+    let out6_dir = td_abs.join("out-6");
+    let out6 = run_build(&fake_sysroot, &out6_dir, "ok");
+    assert!(
+        out6.status.success(),
+        "clean build with valid stubs must succeed; stderr={}",
+        String::from_utf8_lossy(&out6.stderr)
+    );
+    let sysroot_manifest_path = out6_dir.join("sysroot-manifest.sha256");
+    assert!(
+        sysroot_manifest_path.is_file(),
+        "sysroot-manifest.sha256 must be emitted"
+    );
+    let sysroot_manifest_text =
+        fs::read_to_string(&sysroot_manifest_path).expect("read sysroot-manifest.sha256");
+    assert!(sysroot_manifest_text.contains("usr/include/stdio.h"));
+    assert!(sysroot_manifest_text.contains("lib/x86_64-linux-gnu/libc.so.6"));
+
+    let manifest_text =
+        fs::read_to_string(out6_dir.join("build-manifest.json")).expect("read build-manifest.json");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest_text).expect("parse build-manifest.json");
+    assert_eq!(manifest["schema"], "lsb-u2-build-manifest-v2");
+    assert_eq!(manifest["git_sha"], fake_y_sha);
+    assert_eq!(manifest["git_dirty"], false);
+    assert_eq!(manifest["agave_git_sha"], fake_a_sha);
+    assert_eq!(manifest["agave_git_dirty"], false);
+    assert_eq!(
+        manifest["path_dependencies"]["solana-shm-accounts"]["clean"],
+        true
+    );
+    assert_eq!(
+        manifest["path_dependencies"]["agave-geyser-plugin-interface"]["clean"],
+        true
+    );
+    assert_eq!(manifest["sysroot"]["regular_file_count"], 2);
+    assert_eq!(
+        manifest["sysroot"]["manifest_file"],
+        "sysroot-manifest.sha256"
+    );
+    assert_eq!(
+        manifest["sysroot"]["manifest_sha256"]
+            .as_str()
+            .expect("manifest_sha256")
+            .len(),
+        64
+    );
+    assert_eq!(manifest["abi"]["highest_glibc"], "2.39");
+    assert_eq!(
+        manifest["build_input_sha256"]["build_script"]
+            .as_str()
+            .expect("build_script sha")
+            .len(),
+        64
+    );
+    assert_eq!(
+        manifest["build_input_sha256"]["dep_solana_shm_accounts_cargo_lock"]
+            .as_str()
+            .expect("dep shm lock sha")
+            .len(),
+        64
+    );
+}
