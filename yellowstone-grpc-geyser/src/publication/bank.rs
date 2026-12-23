@@ -177,7 +177,7 @@ impl BankAccumulator {
         }
     }
 
-    fn record_observed_mono_ns(&mut self, mono_ns: u64) {
+    const fn record_observed_mono_ns(&mut self, mono_ns: u64) {
         if mono_ns > 0
             && (self.first_observed_mono_ns == 0 || mono_ns < self.first_observed_mono_ns)
         {

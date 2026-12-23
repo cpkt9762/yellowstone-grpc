@@ -3192,7 +3192,7 @@ fn ls_off_on_and_failed_preserve_shm_grpc_and_b_projection() {
                             .clone(),
                         capabilities: a.capabilities.clone(),
                         switch_slot: a.switch_slot,
-                        source_limits: a.source_limits.clone(),
+                        source_limits: a.source_limits,
                         canonical_wire_bytes: canonical_upd.encode_to_vec(),
                     });
                 }
@@ -4404,7 +4404,7 @@ fn p1_04_competing_banks_revoke_whole_published_chain_before_confirmed_and_check
             2
         );
         // Competing child 102B also directly has parent 100 -> unconfirmed fork off published chain!
-        let _ = complete_bank_events(
+        complete_bank_events(
             &producer,
             102,
             1021,
@@ -5741,7 +5741,7 @@ fn p1_10_ipc_reader_quota_lifecycle_ack_eligibility_epoch_isolation_and_frame_ca
         // Send a huge payload (> FIXED_CONTROL_QUEUE_BYTES = 1 MiB, within 16 MiB server frame limit)
         // on an unassigned connection.
         let oversized_ctrl =
-            (yellowstone_grpc_geyser::publication::budget::FIXED_CONTROL_QUEUE_BYTES + 1024) as u64;
+            yellowstone_grpc_geyser::publication::budget::FIXED_CONTROL_QUEUE_BYTES + 1024;
         let hdr = make_ipc_header(IpcOpcode::Hello.as_u16(), 1, oversized_ctrl, 0);
         let (resp_hdr, resp_payload) = rogue.send_raw_frame(&hdr, &[]).expect("rogue error frame");
         assert_eq!(resp_hdr.opcode, 0xffff);
