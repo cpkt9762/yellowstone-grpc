@@ -791,9 +791,13 @@ fn run_producer_worker(
                     }
                 }
                 Ok(idx) if idx == idx_ctrl => {
+                    // P1-05: always drain all already-enqueued intake events (including Dead/Cleared)
+                    // BEFORE consuming a ReconstructionReceipt and attempting publication.
+                    drain_intake_only(st);
                     if let Ok(ev) = st.control_rx.try_recv() {
                         if let Some(now) = read_monotonic_or_fail(&st.epoch) {
                             let _ = st.bank_mgr.handle_control_event(ev, now);
+                            drain_intake_only(st);
                             try_publish_descendants(&registry, st);
                         }
                     }
@@ -802,6 +806,7 @@ fn run_producer_worker(
                     if let Ok(ev) = st.intake_rx.try_recv() {
                         if let Some(now) = read_monotonic_or_fail(&st.epoch) {
                             let _ = st.bank_mgr.handle_intake_event(ev, now);
+                            drain_intake_only(st);
                             try_publish_descendants(&registry, st);
                         }
                     }
@@ -821,19 +826,27 @@ fn run_producer_worker(
     }
 }
 
-fn drain_epoch_queues(registry: &PublicationRegistry, st: &mut WorkerEpochState) {
+/// Drains all currently queued data-plane intake events (including Dead/Cleared/Confirmed/Rooted)
+/// using a fresh monotonic timestamp per event (P1-05 / P1-06).
+fn drain_intake_only(st: &mut WorkerEpochState) {
     while let Ok(ev) = st.intake_rx.try_recv() {
         let Some(now) = read_monotonic_or_fail(&st.epoch) else {
             return;
         };
         let _ = st.bank_mgr.handle_intake_event(ev, now);
     }
+}
+
+fn drain_epoch_queues(registry: &PublicationRegistry, st: &mut WorkerEpochState) {
+    drain_intake_only(st);
     while let Ok(ev) = st.control_rx.try_recv() {
+        drain_intake_only(st);
         let Some(now) = read_monotonic_or_fail(&st.epoch) else {
             return;
         };
         let _ = st.bank_mgr.handle_control_event(ev, now);
     }
+    drain_intake_only(st);
     let Some(now) = read_monotonic_or_fail(&st.epoch) else {
         return;
     };
@@ -1103,6 +1116,7 @@ fn finish_baseline_in_worker(
 
     let NormalizedBootstrap {
         anchor_key: f_key,
+        full_chain,
         verified,
         accounts: normalized_accounts,
         baselines: owned_batches,
@@ -1116,12 +1130,32 @@ fn finish_baseline_in_worker(
         publish_seq,
     )?;
 
+    // P1-05: process any newly admitted revocation obligations before publishing BootstrapRoot.
+    drain_intake_only(st);
+    if st.epoch.is_revoked() {
+        let reason = st
+            .epoch
+            .fatal_reason()
+            .unwrap_or(Invalidation::SourceChanged);
+        return Err((
+            IpcErrorCode::from(reason),
+            "epoch revoked before publish".to_owned(),
+        ));
+    }
+    if st.bank_mgr.intake().in_flight_revocations() > 0 {
+        return Err((
+            IpcErrorCode::NotReady,
+            "pending revocation obligations must be processed before publication".to_owned(),
+        ));
+    }
+
     let coverage = *verified.validated().coverage();
     let identity = st
         .epoch
         .publish_verified(verified)
         .map_err(map_pub_err_to_ipc)?;
 
+    st.bank_mgr.mark_normalization_chain(&full_chain);
     st.bank_mgr.mark_published_bank(f_key);
     let ready_ack = ReadyAck {
         coverage,
@@ -1146,10 +1180,15 @@ fn finish_baseline_in_worker(
 }
 
 fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochState) {
-    if st.epoch.is_revoked() || !st.epoch.is_ready() {
-        return;
-    }
     loop {
+        // P1-05: always drain admitted intake/revocation events before attempting any publication.
+        drain_intake_only(st);
+        if st.epoch.is_revoked() || !st.epoch.is_ready() {
+            return;
+        }
+        if st.bank_mgr.intake().in_flight_revocations() > 0 {
+            return;
+        }
         let Some(ref head) = st.published else {
             return;
         };

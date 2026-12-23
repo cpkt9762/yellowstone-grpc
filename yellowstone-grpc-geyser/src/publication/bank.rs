@@ -177,6 +177,22 @@ impl BankAccumulator {
         }
     }
 
+    fn record_observed_mono_ns(&mut self, mono_ns: u64) {
+        if mono_ns > 0
+            && (self.first_observed_mono_ns == 0 || mono_ns < self.first_observed_mono_ns)
+        {
+            self.first_observed_mono_ns = mono_ns;
+        }
+    }
+
+    fn declared_parent_slot(&self) -> Option<u64> {
+        self.blockmeta
+            .map(|(m, _)| m.parent_slot)
+            .or_else(|| self.receipt.map(|r| r.parent_slot))
+            .or_else(|| self.created_bank.and_then(|(p, _, _)| p))
+            .or_else(|| self.processed.and_then(|(p, _, _)| p))
+    }
+
     fn charge_delta(&mut self, bytes: u64, per_bank_cap: u64) -> Result<(), PublicationError> {
         let Some(next) = self.bank_delta_bytes.checked_add(bytes) else {
             return Err(PublicationError::ArithmeticOverflow {
@@ -209,8 +225,12 @@ pub struct BankManager {
     retired: BTreeMap<BankKey, RetiredEntry>,
     dead_slots: BTreeSet<u64>,
     published_chain: BTreeSet<BankKey>,
+    published_by_slot: BTreeMap<u64, (u64, [u8; 32])>,
+    published_children_by_parent: BTreeMap<BankKey, BankKey>,
     published_head: Option<BankKey>,
     baseline_anchors: BTreeSet<BankKey>,
+    normalization_chain: BTreeSet<BankKey>,
+    lineage_parents: BTreeMap<BankKey, BankKey>,
     gc_floor_slot: u64,
     completion_deadline_ns: u64,
     fence_drain_deadline_ns: u64,
@@ -235,8 +255,12 @@ impl BankManager {
             retired: BTreeMap::new(),
             dead_slots: BTreeSet::new(),
             published_chain: BTreeSet::new(),
+            published_by_slot: BTreeMap::new(),
+            published_children_by_parent: BTreeMap::new(),
             published_head: None,
             baseline_anchors: BTreeSet::new(),
+            normalization_chain: BTreeSet::new(),
+            lineage_parents: BTreeMap::new(),
             gc_floor_slot: 0,
             completion_deadline_ns,
             fence_drain_deadline_ns,
@@ -246,6 +270,11 @@ impl BankManager {
     #[must_use]
     pub const fn epoch(&self) -> &Arc<ActiveEpoch> {
         &self.epoch
+    }
+
+    #[must_use]
+    pub const fn intake(&self) -> &Arc<EpochIntake> {
+        &self.intake
     }
 
     #[must_use]
@@ -282,8 +311,29 @@ impl BankManager {
         self.baseline_anchors.insert(key);
     }
 
+    /// Records every ancestor bank along the verified BootstrapRoot normalization chain so
+    /// multi-level ancestor revocations (`Dead` / `ClearedBank`) and competing banks are caught
+    /// (P1-04 / P1-05).
+    pub fn mark_normalization_chain(&mut self, full_chain: &[BankKey]) {
+        for &k in full_chain {
+            self.normalization_chain.insert(k);
+        }
+        for pair in full_chain.windows(2) {
+            self.lineage_parents.insert(pair[1], pair[0]);
+        }
+    }
+
     pub fn mark_published_bank(&mut self, key: BankKey) {
         self.published_chain.insert(key);
+        if let Some(delta) = self.completed.get(&key) {
+            self.published_by_slot
+                .insert(key.0, (key.1, delta.bank.last_blockhash));
+            if (delta.bank.flags & BANK_FLAG_PARENT_ID_PRESENT) != 0 {
+                let parent = (delta.bank.parent_slot, delta.bank.parent_bank_id);
+                self.published_children_by_parent.insert(parent, key);
+                self.lineage_parents.insert(key, parent);
+            }
+        }
         self.published_head = Some(key);
     }
 
@@ -324,7 +374,14 @@ impl BankManager {
         event: IntakeEvent,
         now_mono_ns: u64,
     ) -> Result<Vec<BankKey>, PublicationError> {
+        let is_revocation = matches!(
+            event,
+            IntakeEvent::DeadSlot { .. } | IntakeEvent::ClearedBank { .. }
+        );
         if self.epoch.is_revoked() {
+            if is_revocation {
+                self.intake.complete_revocation_obligation();
+            }
             return Ok(Vec::new());
         }
         match event {
@@ -436,7 +493,9 @@ impl BankManager {
                 now_mono_ns,
             ),
             IntakeEvent::DeadSlot { slot, .. } => {
-                self.on_dead_slot(slot)?;
+                let res = self.on_dead_slot(slot);
+                self.intake.complete_revocation_obligation();
+                res?;
                 Ok(Vec::new())
             }
             IntakeEvent::ClearedBank {
@@ -444,7 +503,9 @@ impl BankManager {
                 cleared_bank_id,
                 ..
             } => {
-                self.on_cleared_bank(slot, cleared_bank_id)?;
+                let res = self.on_cleared_bank(slot, cleared_bank_id);
+                self.intake.complete_revocation_obligation();
+                res?;
                 Ok(Vec::new())
             }
             IntakeEvent::ReconstructionGc { cutoff_slot, .. } => {
@@ -471,7 +532,8 @@ impl BankManager {
     }
 
     /// Sweeps pending banks against fixed completion (15s) and fence-drain (1s) deadlines.
-    /// Partial progress NEVER extends `first_observed_mono_ns` (§2.2.5).
+    /// Checks fixed deadlines BEFORE attempting completion so a late item arriving at or after
+    /// the deadline can never bypass timeout (P1-06 / §2.2.5).
     pub fn poll_pending_and_deadlines(
         &mut self,
         now_mono_ns: u64,
@@ -485,27 +547,49 @@ impl BankManager {
             if !self.pending.contains_key(&key) {
                 continue;
             }
+            self.check_bank_deadlines(key, now_mono_ns)?;
             if let Some(done) = self.try_complete_bank(key, now_mono_ns)? {
                 newly_completed.extend(done);
-                continue;
             }
-            if let Some(acc) = self.pending.get(&key) {
-                let elapsed = now_mono_ns.saturating_sub(acc.first_observed_mono_ns);
-                if elapsed >= self.completion_deadline_ns {
-                    return Err(self.fail_epoch(Invalidation::CompletionTimeout));
-                }
-                if let Some(gate) = self.intake.get_gate(key.0, key.1) {
-                    let fenced_at = gate.fenced_mono_ns();
-                    if fenced_at > 0
-                        && gate.active_guards() > 0
-                        && now_mono_ns.saturating_sub(fenced_at) >= self.fence_drain_deadline_ns
+        }
+        Ok(newly_completed)
+    }
+
+    /// Checks fixed 15s bank completion deadline and 1s fence-drain deadline for `key` (P1-06).
+    fn check_bank_deadlines(&self, key: BankKey, now_mono_ns: u64) -> Result<(), PublicationError> {
+        let Some(acc) = self.pending.get(&key) else {
+            return Ok(());
+        };
+        let gate = self.intake.get_gate(key.0, key.1);
+        let gate_first = gate.as_ref().map_or(0, |g| g.first_observed_mono_ns());
+        let earliest_obs = match (acc.first_observed_mono_ns, gate_first) {
+            (0, g) => g,
+            (a, 0) => a,
+            (a, g) => a.min(g),
+        };
+        if earliest_obs > 0
+            && now_mono_ns.saturating_sub(earliest_obs) >= self.completion_deadline_ns
+        {
+            return Err(self.fail_epoch(Invalidation::CompletionTimeout));
+        }
+        if let Some(gate) = gate {
+            let fenced_at = gate.fenced_mono_ns();
+            if fenced_at > 0 {
+                if gate.active_guards() > 0 {
+                    if now_mono_ns.saturating_sub(fenced_at) >= self.fence_drain_deadline_ns {
+                        return Err(self.fail_epoch(Invalidation::CompletionTimeout));
+                    }
+                } else {
+                    let drained_at = gate.drained_mono_ns();
+                    if drained_at > 0
+                        && drained_at.saturating_sub(fenced_at) >= self.fence_drain_deadline_ns
                     {
                         return Err(self.fail_epoch(Invalidation::CompletionTimeout));
                     }
                 }
             }
         }
-        Ok(newly_completed)
+        Ok(())
     }
 
     fn fail_epoch(&self, reason: Invalidation) -> PublicationError {
@@ -526,6 +610,13 @@ impl BankManager {
         if self.retired.contains_key(&key) || self.dead_slots.contains(&key.0) {
             return Ok(false);
         }
+        // Check known authoritative winner on admission of late data (P1-04).
+        if let Some(&winner_bid) = self.authoritative_by_slot.get(&key.0) {
+            if winner_bid != key.1 {
+                self.retire_bank(key, RetiredReason::Abandoned)?;
+                return Ok(false);
+            }
+        }
         if is_abandoned(&self.roots, key) {
             self.retire_bank(key, RetiredReason::Abandoned)?;
             return Ok(false);
@@ -540,7 +631,11 @@ impl BankManager {
     ) -> Result<&mut BankAccumulator, PublicationError> {
         use std::collections::btree_map::Entry;
         match self.pending.entry(key) {
-            Entry::Occupied(occ) => Ok(occ.into_mut()),
+            Entry::Occupied(occ) => {
+                let acc = occ.into_mut();
+                acc.record_observed_mono_ns(observed_mono_ns);
+                Ok(acc)
+            }
             Entry::Vacant(vac) => {
                 let pending_ticket = match self.epoch.budgets.pending_banks.reserve(1) {
                     Ok(t) => t,
@@ -572,12 +667,15 @@ impl BankManager {
                         revocation_epoch: rev,
                     });
                 }
-                let first_obs = self
+                let gate_first = self
                     .intake
                     .get_gate(key.0, key.1)
-                    .map(|g| g.first_observed_mono_ns())
-                    .filter(|&t| t > 0)
-                    .unwrap_or(observed_mono_ns);
+                    .map_or(0, |g| g.first_observed_mono_ns());
+                let first_obs = match (observed_mono_ns, gate_first) {
+                    (0, g) => g,
+                    (o, 0) => o,
+                    (o, g) => o.min(g),
+                };
                 let acc = BankAccumulator::new(
                     self.epoch.manifest.len(),
                     first_obs,
@@ -684,7 +782,7 @@ impl BankManager {
         if let Err(reason) = result {
             return Err(self.fail_epoch(reason));
         }
-        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(account.callback_mono_ns))
     }
 
     fn on_created_bank(
@@ -712,7 +810,7 @@ impl BankManager {
         if conflict {
             return Err(self.fail_epoch(Invalidation::SourceConflict));
         }
-        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(callback_mono_ns))
     }
 
     fn on_processed(
@@ -749,7 +847,7 @@ impl BankManager {
         if conflict {
             return Err(self.fail_epoch(Invalidation::SourceConflict));
         }
-        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(callback_mono_ns))
     }
 
     fn on_block_meta(
@@ -761,6 +859,25 @@ impl BankManager {
         let bank_key = (meta.slot, meta.bank_id);
         if !self.check_data_not_late_or_retired(bank_key)? {
             return Ok(Vec::new());
+        }
+        // P1-04: immediately revoke if a competing bank arrives for any published/normalized slot
+        // before any Confirmed disambiguation, or with a conflicting hash at the same slot.
+        if let Some(&(pub_bid, pub_hash)) = self.published_by_slot.get(&meta.slot) {
+            if pub_bid == meta.bank_id {
+                if pub_hash != meta.last_blockhash {
+                    return Err(self.fail_epoch(Invalidation::SourceConflict));
+                }
+            } else {
+                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+            }
+        }
+        if self
+            .baseline_anchors
+            .iter()
+            .chain(self.normalization_chain.iter())
+            .any(|&(s, b)| s == meta.slot && b != meta.bank_id)
+        {
+            return Err(self.fail_epoch(Invalidation::ForkUnproven));
         }
         let err = {
             let acc = self.get_or_create_pending(bank_key, meta.callback_mono_ns)?;
@@ -781,7 +898,7 @@ impl BankManager {
         if let Some(reason) = err {
             return Err(self.fail_epoch(reason));
         }
-        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(meta.callback_mono_ns))
     }
 
     fn on_block_footer(
@@ -809,7 +926,7 @@ impl BankManager {
         if conflict {
             return Err(self.fail_epoch(Invalidation::SourceConflict));
         }
-        self.try_complete_bank_or_empty(bank_key, now_mono_ns)
+        self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(callback_mono_ns))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1068,9 +1185,14 @@ impl BankManager {
 
     fn on_dead_slot(&mut self, slot: u64) -> Result<(), PublicationError> {
         self.dead_slots.insert(slot);
-        let affects_published = self.published_chain.iter().any(|&(s, _)| s == slot)
-            || self.has_published_descendant_of_slot(slot);
-        let affects_baseline = self.baseline_anchors.iter().any(|&(s, _)| s == slot);
+        let ancestors = self.collect_published_and_baseline_ancestors();
+        let affects_chain = ancestors.iter().any(|&(s, _)| s == slot)
+            || ancestors.iter().any(|bk| {
+                self.completed
+                    .get(bk)
+                    .is_some_and(|d| d.bank.parent_slot == slot)
+                    || self.lineage_parents.get(bk).is_some_and(|p| p.0 == slot)
+            });
         let affected_banks: Vec<BankKey> = self
             .pending
             .keys()
@@ -1079,12 +1201,10 @@ impl BankManager {
             .filter(|&(s, _)| s == slot)
             .collect();
 
-        // Conservative §2.2.5 rule: Dead(slot) lacks bank_id. If it touches the published chain,
-        // baseline chain, or cannot be proven unrelated (i.e. a published head exists at or after
-        // `slot` without a verified rooted ancestor skipping `slot`), invalidate the epoch.
-        let proven_unrelated = !affects_published
-            && !affects_baseline
-            && self.is_slot_proven_unrelated_to_published(slot);
+        // Conservative §2.2.5 rule: Dead(slot) lacks bank_id. If it touches any published,
+        // normalized, or baseline ancestor (at any depth), or cannot be proven unrelated,
+        // invalidate the epoch immediately (P1-05).
+        let proven_unrelated = !affects_chain && self.is_slot_proven_unrelated_to_published(slot);
         if !proven_unrelated {
             return Err(self.fail_epoch(Invalidation::DeadFork));
         }
@@ -1097,14 +1217,39 @@ impl BankManager {
 
     fn on_cleared_bank(&mut self, slot: u64, cleared_bank_id: u64) -> Result<(), PublicationError> {
         let target = (slot, cleared_bank_id);
-        let affects_published =
-            self.published_chain.contains(&target) || self.has_published_descendant_of_bank(target);
-        let affects_baseline = self.baseline_anchors.contains(&target);
-        if affects_published || affects_baseline {
+        let ancestors = self.collect_published_and_baseline_ancestors();
+        if ancestors.contains(&target) {
             return Err(self.fail_epoch(Invalidation::ClearedBank));
         }
         self.retire_bank_and_descendants(target, RetiredReason::Cleared)?;
         Ok(())
+    }
+
+    /// Collects the full multi-level ancestor closure of `published_chain`, `baseline_anchors`,
+    /// and `normalization_chain` via `lineage_parents` and `completed` (P1-05).
+    fn collect_published_and_baseline_ancestors(&self) -> BTreeSet<BankKey> {
+        let mut closure = BTreeSet::new();
+        let mut stack: Vec<BankKey> = self
+            .published_chain
+            .iter()
+            .chain(self.baseline_anchors.iter())
+            .chain(self.normalization_chain.iter())
+            .copied()
+            .collect();
+        while let Some(cur) = stack.pop() {
+            if !closure.insert(cur) {
+                continue;
+            }
+            if let Some(&parent) = self.lineage_parents.get(&cur) {
+                stack.push(parent);
+            }
+            if let Some(delta) = self.completed.get(&cur) {
+                if (delta.bank.flags & BANK_FLAG_PARENT_ID_PRESENT) != 0 {
+                    stack.push((delta.bank.parent_slot, delta.bank.parent_bank_id));
+                }
+            }
+        }
+        closure
     }
 
     fn is_slot_proven_unrelated_to_published(&self, slot: u64) -> bool {
@@ -1120,32 +1265,23 @@ impl BankManager {
                 });
         };
         if slot > head.0 {
-            // Future slot relative to published head; check whether any pending bank we depend on is affected.
-            return !self.pending.keys().any(|&(s, _)| s == slot);
+            // Future slot relative to published head; unrelated only if no pending bank depends on it.
+            return !self
+                .pending
+                .iter()
+                .any(|(&(s, _), acc)| s == slot || acc.declared_parent_slot() == Some(slot));
         }
-        // `slot <= head.0`: proven unrelated only if published chain has an edge jumping strictly over `slot`.
-        self.published_chain.iter().any(|&bk| {
+        // `slot <= head.0`: proven unrelated only if published/normalized chain has a verified edge
+        // jumping strictly over `slot`.
+        let ancestors = self.collect_published_and_baseline_ancestors();
+        ancestors.iter().any(|&bk| {
             self.completed
                 .get(&bk)
                 .is_some_and(|d| d.bank.parent_slot < slot && d.bank.slot > slot)
-        })
-    }
-
-    fn has_published_descendant_of_slot(&self, slot: u64) -> bool {
-        self.published_chain.iter().any(|&bk| {
-            self.completed
-                .get(&bk)
-                .is_some_and(|d| d.bank.parent_slot == slot)
-        })
-    }
-
-    fn has_published_descendant_of_bank(&self, target: BankKey) -> bool {
-        self.published_chain.iter().any(|&bk| {
-            self.completed.get(&bk).is_some_and(|d| {
-                (d.bank.flags & BANK_FLAG_PARENT_ID_PRESENT) != 0
-                    && d.bank.parent_slot == target.0
-                    && d.bank.parent_bank_id == target.1
-            })
+                || self
+                    .lineage_parents
+                    .get(&bk)
+                    .is_some_and(|p| p.0 < slot && bk.0 > slot)
         })
     }
 
@@ -1169,6 +1305,7 @@ impl BankManager {
         Ok(())
     }
 
+    /// Retires `root_target` and all of its completed AND pending descendants (P1-05).
     fn retire_bank_and_descendants(
         &mut self,
         root_target: BankKey,
@@ -1180,8 +1317,23 @@ impl BankManager {
             if !visited.insert(cur) {
                 continue;
             }
-            // Find completed descendants that explicitly link to `cur`.
-            let children: Vec<BankKey> = self
+            let cur_hash = self
+                .completed
+                .get(&cur)
+                .map(|d| d.bank.last_blockhash)
+                .or_else(|| {
+                    self.pending
+                        .get(&cur)
+                        .and_then(|acc| acc.blockmeta.map(|(m, _)| m.last_blockhash))
+                });
+            let other_live_at_cur_slot = self
+                .completed
+                .keys()
+                .chain(self.pending.keys())
+                .any(|&(s, b)| s == cur.0 && b != cur.1);
+
+            // 1. Completed descendants that explicitly link to `cur`.
+            let completed_children: Vec<BankKey> = self
                 .completed
                 .iter()
                 .filter_map(|(&k, d)| {
@@ -1191,7 +1343,43 @@ impl BankManager {
                         .then_some(k)
                 })
                 .collect();
-            queue.extend(children);
+            queue.extend(completed_children);
+
+            // 2. Lineage descendants recorded via `lineage_parents`.
+            let lineage_children: Vec<BankKey> = self
+                .lineage_parents
+                .iter()
+                .filter_map(|(&child, &parent)| (parent == cur).then_some(child))
+                .collect();
+            queue.extend(lineage_children);
+
+            // 3. Pending descendants (P1-05): cover pending children whose parent is `cur`.
+            let pending_children: Vec<BankKey> = self
+                .pending
+                .iter()
+                .filter_map(|(&pk, acc)| {
+                    if pk == cur {
+                        return None;
+                    }
+                    if acc.declared_parent_slot() != Some(cur.0) {
+                        return None;
+                    }
+                    if reason == RetiredReason::Dead {
+                        return Some(pk);
+                    }
+                    match (
+                        acc.blockmeta.map(|(m, _)| m.parent_last_blockhash),
+                        cur_hash,
+                    ) {
+                        (Some(child_parent_hash), Some(target_hash)) => {
+                            (child_parent_hash == target_hash).then_some(pk)
+                        }
+                        _ => (!other_live_at_cur_slot).then_some(pk),
+                    }
+                })
+                .collect();
+            queue.extend(pending_children);
+
             self.retire_bank(cur, reason)?;
         }
         Ok(())
@@ -1212,6 +1400,25 @@ impl BankManager {
         key: BankKey,
         now_mono_ns: u64,
     ) -> Result<Option<Vec<BankKey>>, PublicationError> {
+        if !self.pending.contains_key(&key) {
+            return Ok(None);
+        }
+
+        // P1-04: re-check known authoritative winner on completion path of late data.
+        if let Some(&winner_bid) = self.authoritative_by_slot.get(&key.0) {
+            if winner_bid != key.1 {
+                self.retire_bank_and_descendants(key, RetiredReason::Abandoned)?;
+                return Ok(None);
+            }
+        }
+        if is_abandoned(&self.roots, key) {
+            self.retire_bank_and_descendants(key, RetiredReason::Abandoned)?;
+            return Ok(None);
+        }
+
+        // P1-06: check fixed bank (15s) and fence-drain (1s) deadlines BEFORE any completion.
+        self.check_bank_deadlines(key, now_mono_ns)?;
+
         let Some(acc) = self.pending.get(&key) else {
             return Ok(None);
         };
@@ -1575,10 +1782,47 @@ impl BankManager {
             Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
         };
 
+        // P1-04: fork checks cover the whole published chain's identity set (not only direct
+        // children of head) and revoke immediately before any Confirmed.
+        if let Some(&(pub_bid, pub_hash)) = self.published_by_slot.get(&key.0) {
+            if pub_bid != key.1 || pub_hash != bank.last_blockhash {
+                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+            }
+        }
+        if self
+            .baseline_anchors
+            .iter()
+            .chain(self.normalization_chain.iter())
+            .any(|&(s, b)| s == key.0 && b != key.1)
+        {
+            return Err(self.fail_epoch(Invalidation::ForkUnproven));
+        }
+        if parent_id_present {
+            let parent_key = (meta.parent_slot, parent_bank_id);
+            if let Some(&pub_child) = self.published_children_by_parent.get(&parent_key) {
+                if pub_child != key {
+                    return Err(self.fail_epoch(Invalidation::ForkUnproven));
+                }
+            }
+        }
+        // Any competing completed bank at the same slot with a different bank_id (or different
+        // hash) when Ready/extending the published chain revokes immediately before any Confirmed.
+        if self.published_head.is_some()
+            && self.completed.iter().any(|(&(s, b), other)| {
+                s == key.0 && (b != key.1 || other.bank.last_blockhash != bank.last_blockhash)
+            })
+        {
+            return Err(self.fail_epoch(Invalidation::ForkUnproven));
+        }
+
         // Move bank from pending -> completed & mark sealed.
         let removed = self.pending.remove(&key);
         drop(removed);
         self.sealed_banks.insert(key);
+        if parent_id_present {
+            self.lineage_parents
+                .insert(key, (meta.parent_slot, parent_bank_id));
+        }
         self.completed.insert(
             key,
             CompletedDelta {

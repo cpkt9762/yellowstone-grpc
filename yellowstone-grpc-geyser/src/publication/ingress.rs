@@ -140,6 +140,7 @@ pub struct BankGate {
     footer_required: AtomicBool,
     fenced_seq: AtomicU64,
     fenced_mono_ns: AtomicU64,
+    drained_mono_ns: AtomicU64,
     first_observed_mono_ns: AtomicU64,
     late_account: AtomicBool,
     // Ticket drops last, after per_key_admitted Vec is freed.
@@ -160,6 +161,7 @@ impl BankGate {
             footer_required: AtomicBool::new(false),
             fenced_seq: AtomicU64::new(0),
             fenced_mono_ns: AtomicU64::new(0),
+            drained_mono_ns: AtomicU64::new(0),
             first_observed_mono_ns: AtomicU64::new(first_observed_mono_ns),
             late_account: AtomicBool::new(false),
             _meta_ticket: meta_ticket,
@@ -214,8 +216,29 @@ impl BankGate {
     }
 
     #[must_use]
+    pub fn drained_mono_ns(&self) -> u64 {
+        self.drained_mono_ns.load(Ordering::Acquire)
+    }
+
+    #[must_use]
     pub fn first_observed_mono_ns(&self) -> u64 {
         self.first_observed_mono_ns.load(Ordering::Acquire)
+    }
+
+    /// Preserves the earliest non-zero observation timestamp (P1-06).
+    pub fn record_observed_mono_ns(&self, mono_ns: u64) {
+        if mono_ns == 0 {
+            return;
+        }
+        let _ =
+            self.first_observed_mono_ns
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    if cur == 0 || mono_ns < cur {
+                        Some(mono_ns)
+                    } else {
+                        None
+                    }
+                });
     }
 
     #[must_use]
@@ -243,12 +266,21 @@ impl BankGate {
             .is_ok()
     }
 
-    fn exit_account(&self) {
-        self.gate.fetch_sub(1, Ordering::AcqRel);
+    fn exit_account(&self, exit_mono_ns: Option<u64>) {
+        let prev = self.gate.fetch_sub(1, Ordering::AcqRel);
+        if prev == ACCOUNT_GATE_CLOSED + 1 {
+            if let Some(ts) = exit_mono_ns {
+                let _ = self.drained_mono_ns.compare_exchange(
+                    0,
+                    ts,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
     }
 
     fn close(&self, fence_seq: u64, fence_mono_ns: u64) -> bool {
-        let prev = self.gate.fetch_or(ACCOUNT_GATE_CLOSED, Ordering::AcqRel);
         let _ = self
             .fenced_seq
             .compare_exchange(0, fence_seq, Ordering::AcqRel, Ordering::Acquire);
@@ -258,6 +290,15 @@ impl BankGate {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+        let prev = self.gate.fetch_or(ACCOUNT_GATE_CLOSED, Ordering::AcqRel);
+        if prev == 0 {
+            let _ = self.drained_mono_ns.compare_exchange(
+                0,
+                fence_mono_ns,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         (prev & ACCOUNT_GATE_CLOSED) == 0
     }
 
@@ -389,6 +430,7 @@ struct ActiveAccountGuard {
     key: [u8; 32],
     ingress_seq: u64,
     callback_mono_ns: u64,
+    commit_mono_ns: Option<u64>,
     committed: bool,
     job_ticket: Option<BudgetTicket>,
     byte_ticket: Option<BudgetTicket>,
@@ -457,6 +499,17 @@ impl AccountIngress {
                 revocation_epoch: guard.epoch.control_snapshot().revocation_epoch,
             });
         };
+        let exit_ts = match monotonic_now_ns() {
+            Ok(now) => now.max(owned.callback_mono_ns),
+            Err(_) => {
+                let rev = guard.epoch.invalidate(Invalidation::SourceUnhealthy);
+                guard.committed = true;
+                return Err(PublicationError::Revoked {
+                    reason: Invalidation::SourceUnhealthy,
+                    revocation_epoch: rev,
+                });
+            }
+        };
         let event = IntakeEvent::Account {
             account: owned,
             _job_ticket: job_ticket,
@@ -464,6 +517,7 @@ impl AccountIngress {
         };
         match guard.intake_tx.try_send(event) {
             Ok(()) => {
+                guard.commit_mono_ns = Some(exit_ts);
                 guard.committed = true;
                 Ok(())
             }
@@ -493,7 +547,12 @@ impl Drop for AccountIngress {
             if !guard.committed {
                 guard.epoch.invalidate(Invalidation::SourceGap);
             }
-            guard.gate.exit_account();
+            let exit_ts = guard.commit_mono_ns.or_else(|| {
+                monotonic_now_ns()
+                    .ok()
+                    .map(|n| n.max(guard.callback_mono_ns))
+            });
+            guard.gate.exit_account(exit_ts);
         }
     }
 }
@@ -505,6 +564,9 @@ pub struct EpochIntake {
     gates: Mutex<HashMap<(u64, u64), Arc<BankGate>>>,
     intake_tx: Sender<IntakeEvent>,
     control_tx: Sender<ControlEvent>,
+    /// Count of admitted revocation obligations (`DeadSlot` / `ClearedBank`) not yet consumed by
+    /// the publisher worker (P1-05).
+    in_flight_revocations: AtomicU64,
 }
 
 /// Pair of bounded receivers created alongside [`EpochIntake`].
@@ -525,7 +587,19 @@ impl EpochIntake {
             gates: Mutex::new(HashMap::new()),
             intake_tx,
             control_tx,
+            in_flight_revocations: AtomicU64::new(0),
         })
+    }
+
+    /// Returns the number of admitted revocation events (`DeadSlot` / `ClearedBank`) not yet
+    /// processed by the worker (P1-05).
+    #[must_use]
+    pub fn in_flight_revocations(&self) -> u64 {
+        self.in_flight_revocations.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn complete_revocation_obligation(&self) {
+        self.in_flight_revocations.fetch_sub(1, Ordering::AcqRel);
     }
 
     pub fn create(epoch: Arc<ActiveEpoch>) -> Result<EpochIntakeChannels, PublicationError> {
@@ -583,6 +657,7 @@ impl EpochIntake {
             }
         })?;
         if let Some(existing) = map.get(&(slot, bank_id)) {
+            existing.record_observed_mono_ns(now_mono_ns);
             return Ok(Arc::clone(existing));
         }
         let max_gates = self.epoch.limits.pending_banks.saturating_mul(2);
@@ -690,14 +765,14 @@ impl EpochIntake {
                 .map(|n| n + 1);
             let Ok(new_total) = new_total else {
                 intake.epoch.invalidate(Invalidation::ResourceLimit);
-                gate.exit_account();
+                gate.exit_account(None);
                 return Err(PublicationError::ArithmeticOverflow {
                     context: "bank_account_callbacks",
                 });
             };
             if new_total > intake.epoch.limits.bank_account_callbacks {
                 intake.epoch.invalidate(Invalidation::ResourceLimit);
-                gate.exit_account();
+                gate.exit_account(None);
                 return Err(PublicationError::ResourceLimit {
                     resource: "bank_account_callbacks",
                     current: new_total,
@@ -709,7 +784,7 @@ impl EpochIntake {
                 .is_err()
             {
                 intake.epoch.invalidate(Invalidation::ResourceLimit);
-                gate.exit_account();
+                gate.exit_account(None);
                 return Err(PublicationError::ArithmeticOverflow {
                     context: "per_key_admitted",
                 });
@@ -730,7 +805,7 @@ impl EpochIntake {
             Ok(t) => t,
             Err(err) => {
                 intake.epoch.invalidate(Invalidation::ResourceLimit);
-                gate.exit_account();
+                gate.exit_account(None);
                 return Err(err);
             }
         };
@@ -739,7 +814,7 @@ impl EpochIntake {
             Err(err) => {
                 drop(job_ticket);
                 intake.epoch.invalidate(Invalidation::ResourceLimit);
-                gate.exit_account();
+                gate.exit_account(None);
                 return Err(err);
             }
         };
@@ -748,7 +823,7 @@ impl EpochIntake {
             Err(err) => {
                 drop(job_ticket);
                 intake.epoch.invalidate(Invalidation::ResourceLimit);
-                gate.exit_account();
+                gate.exit_account(None);
                 return Err(err);
             }
         };
@@ -759,7 +834,7 @@ impl EpochIntake {
             drop(byte_ticket);
             drop(job_ticket);
             intake.epoch.invalidate(Invalidation::SourceGap);
-            gate.exit_account();
+            gate.exit_account(None);
             return Err(err);
         }
 
@@ -773,6 +848,7 @@ impl EpochIntake {
                 key: input.key,
                 ingress_seq: seq,
                 callback_mono_ns: input.callback_mono_ns,
+                commit_mono_ns: None,
                 committed: false,
                 job_ticket: Some(job_ticket),
                 byte_ticket: Some(byte_ticket),
@@ -1104,16 +1180,47 @@ impl EpochIntake {
         registry: &PublicationRegistry,
         slot: u64,
     ) -> Result<(), PublicationError> {
-        let Some((intake, seq)) = Self::sequence_covered_intake(registry, slot)? else {
+        let admitted = registry.with_linearized_intake(slot, |seq, opt_intake| {
+            let Some(intake) = opt_intake else {
+                return Ok(None);
+            };
+            if intake.epoch.is_revoked() {
+                return Err(PublicationError::Revoked {
+                    reason: intake
+                        .epoch
+                        .fatal_reason()
+                        .unwrap_or(Invalidation::SourceChanged),
+                    revocation_epoch: intake.epoch.control_snapshot().revocation_epoch,
+                });
+            }
+            if slot <= intake.epoch.activation_slot_exclusive {
+                return Ok(None);
+            }
+            // Record revocation obligation atomically inside linearization before enqueue (P1-05).
+            intake.in_flight_revocations.fetch_add(1, Ordering::AcqRel);
+            Ok(Some((Arc::clone(intake), seq)))
+        })?;
+        let Some((intake, seq)) = admitted else {
             return Ok(());
         };
-        let (job_ticket, byte_ticket) = intake.reserve_intake_item(FIXED_ENTRY_OVERHEAD_BYTES)?;
-        intake.try_send_intake(IntakeEvent::DeadSlot {
+        let (job_ticket, byte_ticket) = match intake.reserve_intake_item(FIXED_ENTRY_OVERHEAD_BYTES)
+        {
+            Ok(t) => t,
+            Err(err) => {
+                intake.in_flight_revocations.fetch_sub(1, Ordering::AcqRel);
+                return Err(err);
+            }
+        };
+        let res = intake.try_send_intake(IntakeEvent::DeadSlot {
             slot,
             ingress_seq: seq,
             _job_ticket: job_ticket,
             _byte_ticket: byte_ticket,
-        })
+        });
+        if res.is_err() {
+            intake.in_flight_revocations.fetch_sub(1, Ordering::AcqRel);
+        }
+        res
     }
 
     pub fn enqueue_cleared_bank_linearized(
@@ -1121,17 +1228,48 @@ impl EpochIntake {
         slot: u64,
         cleared_bank_id: u64,
     ) -> Result<(), PublicationError> {
-        let Some((intake, seq)) = Self::sequence_covered_intake(registry, slot)? else {
+        let admitted = registry.with_linearized_intake(slot, |seq, opt_intake| {
+            let Some(intake) = opt_intake else {
+                return Ok(None);
+            };
+            if intake.epoch.is_revoked() {
+                return Err(PublicationError::Revoked {
+                    reason: intake
+                        .epoch
+                        .fatal_reason()
+                        .unwrap_or(Invalidation::SourceChanged),
+                    revocation_epoch: intake.epoch.control_snapshot().revocation_epoch,
+                });
+            }
+            if slot <= intake.epoch.activation_slot_exclusive {
+                return Ok(None);
+            }
+            // Record revocation obligation atomically inside linearization before enqueue (P1-05).
+            intake.in_flight_revocations.fetch_add(1, Ordering::AcqRel);
+            Ok(Some((Arc::clone(intake), seq)))
+        })?;
+        let Some((intake, seq)) = admitted else {
             return Ok(());
         };
-        let (job_ticket, byte_ticket) = intake.reserve_intake_item(FIXED_ENTRY_OVERHEAD_BYTES)?;
-        intake.try_send_intake(IntakeEvent::ClearedBank {
+        let (job_ticket, byte_ticket) = match intake.reserve_intake_item(FIXED_ENTRY_OVERHEAD_BYTES)
+        {
+            Ok(t) => t,
+            Err(err) => {
+                intake.in_flight_revocations.fetch_sub(1, Ordering::AcqRel);
+                return Err(err);
+            }
+        };
+        let res = intake.try_send_intake(IntakeEvent::ClearedBank {
             slot,
             cleared_bank_id,
             ingress_seq: seq,
             _job_ticket: job_ticket,
             _byte_ticket: byte_ticket,
-        })
+        });
+        if res.is_err() {
+            intake.in_flight_revocations.fetch_sub(1, Ordering::AcqRel);
+        }
+        res
     }
 
     pub fn enqueue_reconstruction_gc(&self, cutoff_slot: u64) -> Result<(), PublicationError> {

@@ -2238,22 +2238,15 @@ fn competing_bank_requires_unique_parent_and_winner() {
     }
     producer.flush().expect("flush");
 
-    // If bank 1010 published before 1011 arrived, confirming 1011 supersedes it with ForkSuperseded;
-    // if both arrived together, ForkUnproven triggers. Either way, competing bank cannot silently win!
+    // P1-04: competing bank at the same slot MUST revoke immediately with ForkUnproven
+    // BEFORE any Confirmed event arrives!
     let snap = producer.control_snapshot().expect("ctrl");
-    if snap.state != Some(ControlState::Invalid) {
-        // 1010 won the race as gen 2, now 1011 is confirmed as winner -> ForkSuperseded!
-        producer
-            .on_confirmed(101, 1011, Some(100), now_ns() + 41_000)
-            .expect("confirm 1011");
-        producer.flush().expect("flush confirm");
-    }
-    let snap2 = producer.control_snapshot().expect("ctrl2");
-    assert_eq!(snap2.state, Some(ControlState::Invalid));
-    assert!(
-        snap2.fatal_code == Invalidation::ForkUnproven.code()
-            || snap2.fatal_code == Invalidation::ForkSuperseded.code()
+    assert_eq!(
+        snap.state,
+        Some(ControlState::Invalid),
+        "competing bank must revoke immediately without waiting for Confirmed"
     );
+    assert_eq!(snap.fatal_code, Invalidation::ForkUnproven.code());
 
     // Ambiguous parent hash: two completed banks at slot 200 with IDENTICAL blockhash -> child 201 fails ForkUnproven.
     let td2 = TestDir::new("ambig-parent");
@@ -3842,4 +3835,571 @@ fn p1_03_linearization_and_nonblocking_invalidation_with_single_first_rejection(
 
     release_pin_lock.wait();
     pin_lock_thread.join().expect("pin lock holder join");
+}
+
+#[test]
+fn p1_04_competing_banks_revoke_whole_published_chain_before_confirmed_and_check_winner() {
+    // Case A: B completes after A was already published (and head has advanced past A to 102).
+    // Revocation must happen immediately without any Confirmed event.
+    {
+        let td = TestDir::new("p104-after-pub");
+        let producer = start_producer(
+            &td,
+            76,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        // Publish 101A -> gen 2, then 102A -> gen 3 (head is now 102, not 100!).
+        complete_bank_events(
+            &producer,
+            101,
+            1010,
+            100,
+            [0xa1; 32],
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            now_ns() + 30_000,
+        );
+        complete_bank_events(
+            &producer,
+            102,
+            1020,
+            101,
+            [0xa2; 32],
+            [0xa1; 32],
+            &[],
+            0,
+            0,
+            false,
+            now_ns() + 35_000,
+        );
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").latest_generation,
+            3
+        );
+
+        // Now competing bank 101B arrives for already-published non-head slot 101.
+        let _ = producer.on_created_bank(101, 1011, Some(100), now_ns() + 40_000);
+        feed_four_sysvars(&producer, 101, 1011, now_ns() + 40_010);
+        let _ = producer.close_accounts(BankMeta {
+            slot: 101,
+            bank_id: 1011,
+            parent_slot: 100,
+            last_blockhash: [0xb1; 32],
+            parent_last_blockhash: [100u8; 32],
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: now_ns() + 40_020,
+        });
+        let _ = producer.on_processed(101, 1011, Some(100), now_ns() + 40_030);
+        let _ = producer.on_reconstructed(ReconstructionReceipt {
+            slot: 101,
+            bank_id: 1011,
+            parent_slot: 100,
+            sysvar_mask: 0x0f,
+            footer_required: false,
+            footer_present: false,
+            tx_count: 0,
+            entry_count: 0,
+            blockmeta_digest: hash_block_meta_fields(101, 1011, 100, [0xb1; 32], [100u8; 32], 0, 0),
+            footer_digest: [0u8; 32],
+        });
+        producer.flush().expect("flush competing B");
+
+        let snap = producer.control_snapshot().expect("ctrl after B");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::ForkUnproven.code());
+        assert_eq!(snap.latest_generation, 3);
+    }
+
+    // Case B1: Winner arrives first & publishes (before any Confirmed), then loser arrives later ->
+    // MUST revoke immediately before Confirmed.
+    {
+        let td = TestDir::new("p104-win-then-lose-unconfirmed");
+        let producer = start_producer(
+            &td,
+            77,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        complete_bank_events(
+            &producer,
+            101,
+            1010,
+            100,
+            [0xc1; 32],
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            now_ns() + 30_000,
+        );
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").latest_generation,
+            2
+        );
+
+        // Loser 1011 with different hash arrives at slot 101 with NO Confirmed yet.
+        let _ = producer.on_created_bank(101, 1011, Some(100), now_ns() + 35_000);
+        let _ = producer.close_accounts(BankMeta {
+            slot: 101,
+            bank_id: 1011,
+            parent_slot: 100,
+            last_blockhash: [0xc2; 32],
+            parent_last_blockhash: [100u8; 32],
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: now_ns() + 35_010,
+        });
+        producer.flush().expect("flush loser");
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::ForkUnproven.code());
+    }
+
+    // Case B2: Winner is Confirmed first, then loser's late data arrives -> authoritative_by_slot
+    // retires the known loser on admission & completion without revoking the proven winner!
+    {
+        let td = TestDir::new("p104-confirmed-winner-late-loser");
+        let producer = start_producer(
+            &td,
+            78,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        complete_bank_events(
+            &producer,
+            101,
+            1010,
+            100,
+            [0xd1; 32],
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            now_ns() + 30_000,
+        );
+        producer
+            .on_confirmed(101, 1010, Some(100), now_ns() + 31_000)
+            .expect("confirm winner 1010");
+        producer.flush().expect("flush confirm");
+
+        // Now late data for loser 1011 arrives at slot 101.
+        producer
+            .on_created_bank(101, 1011, Some(100), now_ns() + 32_000)
+            .expect("late loser cb");
+        producer
+            .close_accounts(BankMeta {
+                slot: 101,
+                bank_id: 1011,
+                parent_slot: 100,
+                last_blockhash: [0xd2; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: now_ns() + 32_010,
+            })
+            .expect("late loser meta");
+        producer.flush().expect("flush late loser");
+
+        let st_loser = producer
+            .query_bank_status((101, 1011))
+            .expect("query loser")
+            .expect("epoch");
+        assert!(st_loser.target_retired, "known loser must be retired");
+        assert!(!st_loser.target_completed);
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Ready));
+        assert_eq!(snap.latest_generation, 2);
+    }
+
+    // Case C: Same slot with a different hash on an alternate fork branching from published head
+    // (100 -> 101A published, then 100 -> 102B skipped-slot competing child) revokes before Confirmed.
+    {
+        let td = TestDir::new("p104-skipped-competing-child");
+        let producer = start_producer(
+            &td,
+            79,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        complete_bank_events(
+            &producer,
+            101,
+            1010,
+            100,
+            [0xe1; 32],
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            now_ns() + 30_000,
+        );
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").latest_generation,
+            2
+        );
+        // Competing child 102B also directly has parent 100 -> unconfirmed fork off published chain!
+        let _ = complete_bank_events(
+            &producer,
+            102,
+            1021,
+            100,
+            [0xe2; 32],
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            now_ns() + 35_000,
+        );
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::ForkUnproven.code());
+        assert_eq!(snap.latest_generation, 2);
+    }
+}
+
+#[test]
+fn p1_05_revocation_ordering_pending_descendants_and_multilevel_ancestor() {
+    // Case A: Dead(101) already enqueued while ReconstructionReceipt(101) arrives on control queue.
+    // Bank 101 must NEVER be published before processing the admitted Dead obligation.
+    {
+        let td = TestDir::new("p105-dead-vs-receipt");
+        let producer = start_producer(
+            &td,
+            80,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+        producer
+            .on_created_bank(101, 101, Some(100), now_ns() + 30_000)
+            .expect("cb 101");
+        feed_four_sysvars(&producer, 101, 101, now_ns() + 30_010);
+        producer
+            .close_accounts(BankMeta {
+                slot: 101,
+                bank_id: 101,
+                parent_slot: 100,
+                last_blockhash: [101u8; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: now_ns() + 30_020,
+            })
+            .expect("close 101");
+        producer
+            .on_processed(101, 101, Some(100), now_ns() + 30_030)
+            .expect("proc 101");
+        producer.flush().expect("flush pre-receipt");
+
+        // Enqueue Dead(101) to intake AND immediately enqueue ReconstructionReceipt(101) to control.
+        let _ = producer.on_dead_slot(101);
+        let _ = producer.on_reconstructed(ReconstructionReceipt {
+            slot: 101,
+            bank_id: 101,
+            parent_slot: 100,
+            sysvar_mask: 0x0f,
+            footer_required: false,
+            footer_present: false,
+            tx_count: 0,
+            entry_count: 0,
+            blockmeta_digest: hash_block_meta_fields(101, 101, 100, [101u8; 32], [100u8; 32], 0, 0),
+            footer_digest: [0u8; 32],
+        });
+        producer.flush().expect("flush race");
+
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::DeadFork.code());
+        assert_eq!(
+            snap.latest_generation, 1,
+            "Dead(101) must prevent bank 101 from ever publishing as generation 2"
+        );
+    }
+
+    // Case B: ClearedBank retires not only completed banks but ALL pending descendants.
+    {
+        let td = TestDir::new("p105-pending-descendants");
+        let producer = start_producer(
+            &td,
+            81,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+        // Build an unpublished pending chain: 101 (pending) -> 102 (pending) -> 103 (pending).
+        producer
+            .on_created_bank(101, 501, Some(100), now_ns() + 30_000)
+            .expect("cb 101");
+        producer
+            .on_created_bank(102, 502, Some(101), now_ns() + 30_010)
+            .expect("cb 102");
+        producer
+            .on_created_bank(103, 503, Some(102), now_ns() + 30_020)
+            .expect("cb 103");
+        producer.flush().expect("flush pending chain");
+
+        // Clear root of unpublished chain (101, 501) -> all pending descendants 502 and 503 must retire!
+        producer.on_cleared_bank(101, 501).expect("clear 501");
+        producer.flush().expect("flush clear");
+
+        for key in [(101, 501), (102, 502), (103, 503)] {
+            let st = producer
+                .query_bank_status(key)
+                .expect("query")
+                .expect("epoch");
+            assert!(
+                st.target_retired,
+                "pending descendant {key:?} must be retired when ancestor is cleared"
+            );
+            assert_eq!(st.pending_count, 0);
+        }
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").state,
+            Some(ControlState::Ready)
+        );
+    }
+
+    // Case C: Revocation of a normalised ancestor several levels up (slot 98 is 4 levels below head 102).
+    {
+        let td = TestDir::new("p105-multilevel-ancestor");
+        let producer = start_producer(
+            &td,
+            82,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        complete_bank_events(
+            &producer,
+            101,
+            101,
+            100,
+            [101u8; 32],
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            now_ns() + 30_000,
+        );
+        complete_bank_events(
+            &producer,
+            102,
+            102,
+            101,
+            [102u8; 32],
+            [101u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            now_ns() + 35_000,
+        );
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").latest_generation,
+            3
+        );
+
+        // ClearedBank on normalized ancestor 99 (3 levels below head 102, not a direct parent of 102)
+        // must immediately revoke the epoch with ClearedBank!
+        producer.on_cleared_bank(99, 99).expect("clear ancestor 99");
+        producer.flush().expect("flush clear ancestor");
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::ClearedBank.code());
+    }
+}
+
+#[test]
+fn p1_06_fixed_deadlines_reject_last_item_at_and_after_deadline() {
+    // Case A: Last missing item (own Processed) arrives EXACTLY AT and AFTER the fixed 15s (50ms) deadline.
+    for (tag, delta_ns) in [("exact", 50_000_000u64), ("after", 50_000_001u64)] {
+        let td = TestDir::new(&format!("p106-bank-{tag}"));
+        let timing = ProducerTimingConfig {
+            completion_deadline_ns: 50_000_000, // 50ms fixed deadline
+            fence_drain_deadline_ns: 1_000_000_000,
+            heartbeat_interval_ns: 100_000_000,
+        };
+        let producer = start_producer(
+            &td,
+            83,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            timing,
+            false,
+        );
+        let _ack = register_epoch(&producer, standard_manifest(), 0, Limits::hard_limits());
+
+        let t0 = now_ns();
+        // Start bank 10 with CreatedBank at t0, then deliver an earlier-timestamped sysvar (t0 - 10_000)
+        // to verify earliest observation time is preserved.
+        let earliest = t0 - 10_000;
+        producer
+            .on_created_bank(10, 10, Some(9), t0)
+            .expect("cb at t0");
+        feed_four_sysvars(&producer, 10, 10, earliest);
+        producer
+            .close_accounts(BankMeta {
+                slot: 10,
+                bank_id: 10,
+                parent_slot: 9,
+                last_blockhash: [10u8; 32],
+                parent_last_blockhash: [9u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 1_000,
+            })
+            .expect("close 10");
+        producer
+            .on_reconstructed(ReconstructionReceipt {
+                slot: 10,
+                bank_id: 10,
+                parent_slot: 9,
+                sysvar_mask: 0x0f,
+                footer_required: false,
+                footer_present: false,
+                tx_count: 0,
+                entry_count: 0,
+                blockmeta_digest: hash_block_meta_fields(10, 10, 9, [10u8; 32], [9u8; 32], 0, 0),
+                footer_digest: [0u8; 32],
+            })
+            .expect("receipt 10");
+        producer.flush().expect("flush before last item");
+
+        // Deliver the last missing item (own Processed) at `earliest + delta_ns` (at/after deadline).
+        let _ = producer.on_processed(10, 10, Some(9), earliest + delta_ns);
+        producer.flush().expect("flush last item");
+
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(
+            snap.state,
+            Some(ControlState::Invalid),
+            "last item arriving {tag} bank deadline must fail with CompletionTimeout"
+        );
+        assert_eq!(snap.fatal_code, Invalidation::CompletionTimeout.code());
+        let st = producer
+            .query_bank_status((10, 10))
+            .expect("query")
+            .expect("epoch");
+        assert!(
+            !st.target_completed,
+            "bank must NOT complete when last item arrives {tag} deadline"
+        );
+    }
+
+    // Case B: Fence drain deadline (1s, shortened to 40ms here): admitted account guard exits
+    // AFTER fence + deadline; bank must fail with CompletionTimeout even after guard commits!
+    {
+        let td = TestDir::new("p106-fence-drain");
+        let timing = ProducerTimingConfig {
+            completion_deadline_ns: 15_000_000_000,
+            fence_drain_deadline_ns: 40_000_000, // 40ms fence drain deadline
+            heartbeat_interval_ns: 100_000_000,
+        };
+        let producer = start_producer(
+            &td,
+            84,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            timing,
+            false,
+        );
+        let _ack = register_epoch(&producer, standard_manifest(), 0, Limits::hard_limits());
+
+        let t0 = now_ns();
+        producer
+            .on_created_bank(10, 10, Some(9), t0)
+            .expect("cb 10");
+        feed_four_sysvars(&producer, 10, 10, t0 + 1_000);
+        let borrowed = BorrowedAccount {
+            slot: 10,
+            bank_id: 10,
+            key: [0x01; 32],
+            owner: [0x02; 32],
+            lamports: 100,
+            executable: false,
+            rent_epoch: 0,
+            data: &[1, 2, 3],
+            write_version: 1,
+            signature: None,
+            callback_mono_ns: t0 + 2_000,
+        };
+        let guard = producer.admit_account(borrowed).expect("admit 10");
+        let seq = guard.ingress_seq().expect("seq");
+
+        // BlockMeta closes the gate at t0 + 3_000 while `guard` is still active.
+        producer
+            .close_accounts(BankMeta {
+                slot: 10,
+                bank_id: 10,
+                parent_slot: 9,
+                last_blockhash: [10u8; 32],
+                parent_last_blockhash: [9u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 3_000,
+            })
+            .expect("close 10");
+        producer
+            .on_processed(10, 10, Some(9), t0 + 4_000)
+            .expect("proc 10");
+        producer
+            .on_reconstructed(ReconstructionReceipt {
+                slot: 10,
+                bank_id: 10,
+                parent_slot: 9,
+                sysvar_mask: 0x0f,
+                footer_required: false,
+                footer_present: false,
+                tx_count: 0,
+                entry_count: 0,
+                blockmeta_digest: hash_block_meta_fields(10, 10, 9, [10u8; 32], [9u8; 32], 0, 0),
+                footer_digest: [0u8; 32],
+            })
+            .expect("receipt 10");
+
+        // Hold guard past the 40ms fence-drain deadline, then commit.
+        std::thread::sleep(Duration::from_millis(55));
+        let owned = OwnedAccount::from_borrowed(borrowed, seq).expect("owned");
+        let _ = guard.commit(owned);
+        producer.flush().expect("flush late guard");
+
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::CompletionTimeout.code());
+        let st = producer
+            .query_bank_status((10, 10))
+            .expect("query")
+            .expect("epoch");
+        assert!(!st.target_completed);
+    }
 }

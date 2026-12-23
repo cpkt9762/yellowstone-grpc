@@ -47,6 +47,7 @@ pub struct BaselineStore {
 /// Normalized bootstrap output returned by [`BaselineStore::build_bootstrap_publication`].
 pub struct NormalizedBootstrap {
     pub anchor_key: BankKey,
+    pub full_chain: Vec<BankKey>,
     pub verified: VerifiedPublication,
     pub accounts: Vec<OwnedAccountRecord>,
     pub baselines: Vec<OwnedBaselineBatch>,
@@ -530,6 +531,7 @@ impl BaselineStore {
 
         Ok(NormalizedBootstrap {
             anchor_key: f_key,
+            full_chain,
             verified,
             accounts: normalized_accounts,
             baselines: owned_batches,
