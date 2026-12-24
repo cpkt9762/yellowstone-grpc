@@ -20,6 +20,7 @@ pub use protocol::{BankAnchorAck, BaselineBatch, IpcControlClient, ReadyAck};
 pub use registry::{
     ActiveEpoch, PublicationRegistry, PublicationRegistryConfig, RegisterManifest, RegistrationAck,
 };
+pub use revocation_log::{BankFailureContext, ParentCompletionState};
 
 #[cfg(not(target_os = "linux"))]
 use std::sync::LazyLock;

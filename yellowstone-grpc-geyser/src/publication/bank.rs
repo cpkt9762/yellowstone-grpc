@@ -26,6 +26,7 @@ use crate::publication::ingress::{
     BankMeta, ControlEvent, EpochIntake, IntakeEvent, OwnedAccount, ReconstructionReceipt,
 };
 use crate::publication::registry::ActiveEpoch;
+use crate::publication::revocation_log::{BankFailureContext, ParentCompletionState};
 
 /// Default bank completion deadline: 15 seconds from first observation (§2.1.6 / §2.2.5).
 pub const DEFAULT_COMPLETION_DEADLINE_NS: u64 = 15_000_000_000;
@@ -573,9 +574,11 @@ impl BankManager {
         if earliest_obs > 0
             && now_mono_ns.saturating_sub(earliest_obs) >= self.completion_deadline_ns
         {
-            return Err(self.fail_epoch(
+            return Err(self.fail_epoch_with_bank_context(
                 Invalidation::CompletionTimeout,
                 "bank_completion_deadline_exceeded",
+                key,
+                now_mono_ns,
             ));
         }
         if let Some(gate) = gate {
@@ -583,9 +586,11 @@ impl BankManager {
             if fenced_at > 0 {
                 if gate.active_guards() > 0 {
                     if now_mono_ns.saturating_sub(fenced_at) >= self.fence_drain_deadline_ns {
-                        return Err(self.fail_epoch(
+                        return Err(self.fail_epoch_with_bank_context(
                             Invalidation::CompletionTimeout,
                             "bank_fence_drain_active_deadline_exceeded",
+                            key,
+                            now_mono_ns,
                         ));
                     }
                 } else {
@@ -593,9 +598,11 @@ impl BankManager {
                     if drained_at > 0
                         && drained_at.saturating_sub(fenced_at) >= self.fence_drain_deadline_ns
                     {
-                        return Err(self.fail_epoch(
+                        return Err(self.fail_epoch_with_bank_context(
                             Invalidation::CompletionTimeout,
                             "bank_fence_drain_elapsed_deadline_exceeded",
+                            key,
+                            now_mono_ns,
                         ));
                     }
                 }
@@ -610,6 +617,155 @@ impl BankManager {
             reason,
             revocation_epoch: rev,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_epoch_with_bank_context(
+        &self,
+        reason: Invalidation,
+        trigger: &'static str,
+        key: BankKey,
+        now_mono_ns: u64,
+    ) -> PublicationError {
+        let ctx = self.build_bank_failure_context(key, now_mono_ns);
+        let rev = self
+            .epoch
+            .invalidate_with_bank_context(reason, trigger, ctx);
+        PublicationError::Revoked {
+            reason,
+            revocation_epoch: rev,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_bank_failure_context(
+        &self,
+        key: BankKey,
+        now_mono_ns: u64,
+    ) -> Option<BankFailureContext> {
+        const ALL_FOUR_SYSVARS: u8 = 0x0f;
+        let acc = self.pending.get(&key)?;
+        let gate = self.intake.get_gate(key.0, key.1);
+        let gate_first = gate.as_ref().map_or(0, |g| g.first_observed_mono_ns());
+        let earliest_obs = match (acc.first_observed_mono_ns, gate_first) {
+            (0, g) => g,
+            (a, 0) => a,
+            (a, g) => a.min(g),
+        };
+        let pending_age_ms = if earliest_obs > 0 {
+            now_mono_ns.saturating_sub(earliest_obs) / 1_000_000
+        } else {
+            0
+        };
+
+        let gate_present = gate.is_some();
+        let gate_closed = gate.as_ref().is_some_and(|g| g.is_closed());
+        let gate_drained = gate.as_ref().is_some_and(|g| g.is_drained());
+        let active_guards = gate.as_ref().map_or(0, |g| g.active_guards());
+        let admitted_accounts = gate.as_ref().map_or(0, |g| g.admitted_total());
+        let retained_accounts = acc.account_events.len() as u64;
+        let ls_sysvar_mask = gate.as_ref().map_or(0, |g| g.sysvar_mask());
+        let receipt_sysvar_mask = acc.receipt.map(|r| r.sysvar_mask);
+        let footer_required = gate.as_ref().is_some_and(|g| g.footer_required())
+            || acc.receipt.is_some_and(|r| r.footer_required);
+        let footer_seen = acc.footer.is_some();
+        let receipt_footer_present = acc.receipt.map(|r| r.footer_present);
+
+        let accounts_counts_ok = gate.as_ref().is_some_and(|g| {
+            if admitted_accounts != retained_accounts {
+                return false;
+            }
+            let mut per_key_sum: u64 = 0;
+            for i in 0..self.epoch.manifest.len() {
+                let ret = acc.per_key_retained[i];
+                if g.per_key_admitted(i) != ret {
+                    return false;
+                }
+                let Some(next) = per_key_sum.checked_add(ret) else {
+                    return false;
+                };
+                per_key_sum = next;
+            }
+            per_key_sum == retained_accounts
+                && acc
+                    .signed_callbacks
+                    .checked_add(acc.null_callbacks)
+                    .is_some_and(|s| s == retained_accounts)
+        });
+
+        let observed_tx = acc.transactions.len() as u64;
+        let expected_tx = acc.blockmeta.map(|(m, _)| m.executed_transaction_count);
+        let observed_entries = acc.entries.len() as u64;
+        let expected_entries = acc.blockmeta.map(|(m, _)| m.entries_count);
+        let tx_counts_ok = expected_tx
+            .is_some_and(|exp| observed_tx == exp && acc.receipt.is_none_or(|r| r.tx_count == exp));
+        let entry_counts_ok = expected_entries.is_some_and(|exp| {
+            observed_entries == exp && acc.receipt.is_none_or(|r| r.entry_count == exp)
+        });
+        let sysvars_ok = ls_sysvar_mask == ALL_FOUR_SYSVARS
+            && receipt_sysvar_mask.is_none_or(|m| m == ALL_FOUR_SYSVARS);
+        let footer_ok = if footer_required {
+            footer_seen && receipt_footer_present.unwrap_or(true)
+        } else {
+            !footer_seen && !receipt_footer_present.unwrap_or(false)
+        };
+        let counts_ok =
+            accounts_counts_ok && tx_counts_ok && entry_counts_ok && sysvars_ok && footer_ok;
+
+        let parent_completed = if let Some((meta, _)) = acc.blockmeta {
+            let mut matches = 0usize;
+            for (&(s, _), d) in &self.completed {
+                if s == meta.parent_slot && d.bank.last_blockhash == meta.parent_last_blockhash {
+                    matches += 1;
+                    if matches > 1 {
+                        break;
+                    }
+                }
+            }
+            match matches {
+                1 => ParentCompletionState::Completed,
+                0 if meta.parent_slot <= self.epoch.activation_slot_exclusive => {
+                    ParentCompletionState::BeforeOrAtActivation
+                }
+                0 => ParentCompletionState::Missing,
+                _ => ParentCompletionState::Ambiguous,
+            }
+        } else {
+            ParentCompletionState::NotEvaluated
+        };
+
+        Some(BankFailureContext {
+            slot: key.0,
+            bank_id: key.1,
+            parent_slot: acc.declared_parent_slot(),
+            parent_last_blockhash: acc.blockmeta.map(|(m, _)| m.parent_last_blockhash),
+            pending_age_ms,
+            created_seen: acc.created_bank.is_some(),
+            processed_seen: acc.processed.is_some(),
+            blockmeta_seen: acc.blockmeta.is_some(),
+            receipt_seen: acc.receipt.is_some(),
+            gate_present,
+            gate_closed,
+            gate_drained,
+            active_guards,
+            counts_ok,
+            admitted_accounts,
+            retained_accounts,
+            observed_tx,
+            expected_tx,
+            observed_entries,
+            expected_entries,
+            ls_sysvar_mask,
+            receipt_sysvar_mask,
+            footer_required,
+            footer_seen,
+            receipt_footer_present,
+            parent_completed,
+            head: self.published_head,
+            pending_count: self.pending.len(),
+        })
     }
 
     fn check_data_not_late_or_retired(&mut self, key: BankKey) -> Result<bool, PublicationError> {
@@ -1619,12 +1775,20 @@ impl BankManager {
 
         // 2. Check independent account gate closure, active guard drain, and per-key counts.
         let Some(gate) = self.intake.get_gate(key.0, key.1) else {
-            return Err(self.fail_epoch(Invalidation::SourceGap, "missing_account_gate_on_seal"));
+            return Err(self.fail_epoch_with_bank_context(
+                Invalidation::SourceGap,
+                "missing_account_gate_on_seal",
+                key,
+                now_mono_ns,
+            ));
         };
         if gate.has_late_account() {
-            return Err(
-                self.fail_epoch(Invalidation::LateData, "late_account_observed_after_fence")
-            );
+            return Err(self.fail_epoch_with_bank_context(
+                Invalidation::LateData,
+                "late_account_observed_after_fence",
+                key,
+                now_mono_ns,
+            ));
         }
         if !gate.is_drained() {
             // Account gate closed, but in-flight account guards have not finished committing yet.

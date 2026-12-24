@@ -33,7 +33,9 @@ use solana_shm_accounts::publication::{
 use crate::publication::access::{grant_consumer_access, open_private_dir, AccessTarget};
 use crate::publication::budget::{ExtraBudgetCaps, LsBudgets};
 use crate::publication::ingress::{ControlEvent, EpochIntake, IntakeEvent};
-use crate::publication::revocation_log::{RevocationEpisode, RevocationLogTracker};
+use crate::publication::revocation_log::{
+    BankFailureContext, RevocationEpisode, RevocationLogTracker,
+};
 
 /// Frozen `RegisterManifest` request payload (§2.2.2 / §2.2.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,7 +227,7 @@ pub struct ActiveEpoch {
     pub(crate) pins: Mutex<PinRegistryState>,
     revocation_log: Arc<RevocationLogTracker>,
     revocation_episode: Arc<RevocationEpisode>,
-    first_cause: OnceLock<(Invalidation, &'static str)>,
+    first_cause: OnceLock<(Invalidation, &'static str, Option<BankFailureContext>)>,
     revoked: AtomicBool,
     ready: AtomicBool,
     owner_ready_approved: AtomicBool,
@@ -270,7 +272,14 @@ impl ActiveEpoch {
     /// Returns the triggering check name that caused the first revocation transition, if any.
     #[must_use]
     pub fn fatal_trigger(&self) -> Option<&'static str> {
-        self.first_cause.get().map(|&(_, trigger)| trigger)
+        self.first_cause.get().map(|&(_, trigger, _)| trigger)
+    }
+
+    /// Returns the per-bank diagnostic context captured by the winning first-cause revocation,
+    /// if the first revocation originated from a per-bank deadline or fence check (D1).
+    #[must_use]
+    pub fn fatal_bank_context(&self) -> Option<BankFailureContext> {
+        self.first_cause.get().and_then(|&(_, _, ctx)| ctx)
     }
 
     #[must_use]
@@ -314,20 +323,32 @@ impl ActiveEpoch {
     /// 3. Activate the epoch's [`RevocationEpisode`] on the single winner, mirror `revoked`/`ready`,
     ///    and opportunistically mark `pins` via `try_lock()`.
     pub fn invalidate_with_cause(&self, reason: Invalidation, trigger: &'static str) -> u64 {
+        self.invalidate_with_bank_context(reason, trigger, None)
+    }
+
+    /// Same strict §2.2.5 invalidation sequence as [`Self::invalidate_with_cause`], atomically
+    /// binding an optional [`BankFailureContext`] to the winning first-cause transition (D1).
+    pub fn invalidate_with_bank_context(
+        &self,
+        reason: Invalidation,
+        trigger: &'static str,
+        bank_context: Option<BankFailureContext>,
+    ) -> u64 {
         let mut won_first_cause = false;
-        let &(winning_reason, winning_trigger) = self.first_cause.get_or_init(|| {
+        let &(winning_reason, winning_trigger, winning_ctx) = self.first_cause.get_or_init(|| {
             won_first_cause = true;
-            (reason, trigger)
+            (reason, trigger, bank_context)
         });
         self.revocation_episode.mark_revoking();
         let rev = self.control.invalidate(winning_reason);
         if won_first_cause {
             let now_ns = monotonic_now_ns().unwrap_or(0);
-            self.revocation_log.activate_episode(
+            self.revocation_log.activate_episode_with_context(
                 Arc::clone(&self.revocation_episode),
                 rev,
                 winning_reason,
                 winning_trigger,
+                winning_ctx,
                 now_ns,
             );
         }
@@ -782,19 +803,20 @@ impl ActiveEpoch {
         limit: u64,
     ) -> PublicationError {
         let mut won_first_cause = false;
-        let &(winning_reason, winning_trigger) = self.first_cause.get_or_init(|| {
+        let &(winning_reason, winning_trigger, winning_ctx) = self.first_cause.get_or_init(|| {
             won_first_cause = true;
-            (Invalidation::ResourceLimit, resource)
+            (Invalidation::ResourceLimit, resource, None)
         });
         self.revocation_episode.mark_revoking();
         let rev = self.control.invalidate(winning_reason);
         if won_first_cause {
             let now_ns = monotonic_now_ns().unwrap_or(0);
-            self.revocation_log.activate_episode(
+            self.revocation_log.activate_episode_with_context(
                 Arc::clone(&self.revocation_episode),
                 rev,
                 winning_reason,
                 winning_trigger,
+                winning_ctx,
                 now_ns,
             );
         }

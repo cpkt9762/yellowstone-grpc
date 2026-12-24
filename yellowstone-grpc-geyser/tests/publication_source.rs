@@ -8495,3 +8495,210 @@ fn c2_c3_budget_ownership_refunds_only_after_last_owner_drops() {
     assert_eq!(ep1.budgets.publisher_scratch_bytes.used(), 0);
     assert_eq!(ep1.budgets.metadata_index_bytes.used(), 0);
 }
+
+#[test]
+fn d1_bank_failure_context_captured_on_completion_and_fence_deadlines() {
+    use yellowstone_grpc_geyser::publication::revocation_log::format_revoked_warn_line;
+    use yellowstone_grpc_geyser::publication::ParentCompletionState;
+
+    // Case 1: Bank 101 has CreatedBank, 4 sysvars, BlockMeta, own Processed, drained gate, and
+    // completed parent (100, 100), missing ONLY ReconstructionReceipt.
+    {
+        let td = TestDir::new("d1-missing-receipt");
+        let producer = start_producer(
+            &td,
+            101,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("active epoch");
+
+        let t0 = now_ns() + 50_000;
+        producer
+            .on_created_bank(101, 1010, Some(100), t0)
+            .expect("cb 1010");
+        feed_four_sysvars(&producer, 101, 1010, t0 + 10);
+        producer
+            .close_accounts(BankMeta {
+                slot: 101,
+                bank_id: 1010,
+                parent_slot: 100,
+                last_blockhash: [0x11; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 20,
+            })
+            .expect("close 1010");
+        producer
+            .on_processed(101, 1010, Some(100), t0 + 30)
+            .expect("proc 1010");
+        producer.flush().expect("flush pending 1010");
+
+        // Trigger the exact 15s deadline via virtual time.
+        producer
+            .tick_deadlines_at(t0 + 15_000_000_000)
+            .expect("tick 15s");
+
+        // A second invalidation must NOT overwrite the first-cause BankFailureContext.
+        ep.invalidate_with_cause(Invalidation::LateData, "second_cause_must_not_win");
+
+        assert!(ep.is_revoked());
+        assert_eq!(ep.fatal_reason(), Some(Invalidation::CompletionTimeout));
+        assert_eq!(
+            ep.fatal_trigger(),
+            Some("bank_completion_deadline_exceeded")
+        );
+
+        let ctx = ep
+            .fatal_bank_context()
+            .expect("bank failure context must be recorded on deadline revocation");
+        assert_eq!(ctx.slot, 101);
+        assert_eq!(ctx.bank_id, 1010);
+        assert_eq!(ctx.parent_slot, Some(100));
+        assert_eq!(ctx.parent_last_blockhash, Some([100u8; 32]));
+        assert_eq!(ctx.pending_age_ms, 15_000);
+        assert!(ctx.created_seen);
+        assert!(ctx.processed_seen);
+        assert!(ctx.blockmeta_seen);
+        assert!(!ctx.receipt_seen);
+        assert!(ctx.gate_present);
+        assert!(ctx.gate_closed);
+        assert!(ctx.gate_drained);
+        assert_eq!(ctx.active_guards, 0);
+        assert!(ctx.counts_ok);
+        assert_eq!(ctx.parent_completed, ParentCompletionState::Completed);
+        assert_eq!(ctx.head, Some((100, 100)));
+        assert_eq!(ctx.pending_count, 1);
+
+        let warn_line = format_revoked_warn_line(
+            &producer.registry().source().source_uuid,
+            ack.coverage.coverage_epoch,
+            ep.control_snapshot().revocation_epoch,
+            Invalidation::CompletionTimeout,
+            "bank_completion_deadline_exceeded",
+            Some(&ctx),
+        );
+        assert!(warn_line.contains("slot=101 bank_id=1010 parent_slot=100"));
+        assert!(warn_line.contains("pending_age_ms=15000"));
+        assert!(warn_line.contains("unmet=[receipt]"));
+        assert!(warn_line.contains("head=(100,100)"));
+        assert!(warn_line.contains("pending_count=1"));
+    }
+
+    // Case 2: Sparse pending bank (CreatedBank only, no BlockMeta) must report
+    // `parent_completed=NotEvaluated` (not `Missing`) and `parent_last_blockhash=None`.
+    {
+        let td = TestDir::new("d1-sparse-pending");
+        let producer = start_producer(
+            &td,
+            102,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("active epoch");
+
+        let t0 = now_ns() + 60_000;
+        producer
+            .on_created_bank(102, 1020, Some(101), t0)
+            .expect("cb 1020");
+        producer.flush().expect("flush sparse 1020");
+        producer
+            .tick_deadlines_at(t0 + 15_005_000_000)
+            .expect("tick 15.005s");
+
+        let ctx = ep.fatal_bank_context().expect("sparse failure context");
+        assert_eq!(ctx.slot, 102);
+        assert_eq!(ctx.bank_id, 1020);
+        assert_eq!(ctx.parent_slot, Some(101));
+        assert_eq!(ctx.parent_last_blockhash, None);
+        assert_eq!(ctx.pending_age_ms, 15_005);
+        assert!(ctx.created_seen);
+        assert!(!ctx.processed_seen);
+        assert!(!ctx.blockmeta_seen);
+        assert!(!ctx.receipt_seen);
+        assert!(!ctx.gate_drained);
+        assert!(!ctx.counts_ok);
+        assert_eq!(ctx.parent_completed, ParentCompletionState::NotEvaluated);
+        assert_eq!(ctx.head, Some((100, 100)));
+        assert_eq!(ctx.pending_count, 1);
+    }
+
+    // Case 3: Active account guard exceeds the 1s fence-drain deadline.
+    {
+        let td = TestDir::new("d1-fence-drain-active");
+        let producer = start_producer(
+            &td,
+            103,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("active epoch");
+
+        let t0 = now_ns() + 70_000;
+        producer
+            .on_created_bank(101, 1011, Some(100), t0)
+            .expect("cb 1011");
+        feed_four_sysvars(&producer, 101, 1011, t0 + 10);
+        let held_guard = producer
+            .admit_account(BorrowedAccount {
+                slot: 101,
+                bank_id: 1011,
+                key: [0x01; 32],
+                owner: [0x02; 32],
+                lamports: 100,
+                executable: false,
+                rent_epoch: 0,
+                data: &[1, 2, 3],
+                write_version: 20,
+                signature: None,
+                callback_mono_ns: t0 + 20,
+            })
+            .expect("admit held guard");
+        producer
+            .close_accounts(BankMeta {
+                slot: 101,
+                bank_id: 1011,
+                parent_slot: 100,
+                last_blockhash: [0x12; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 30,
+            })
+            .expect("close 1011");
+        producer.flush().expect("flush fenced 1011");
+
+        // Advance past the 1s fence-drain deadline while `held_guard` is still active.
+        producer
+            .tick_deadlines_at(t0 + 1_500_000_000)
+            .expect("tick 1.5s");
+
+        assert_eq!(ep.fatal_reason(), Some(Invalidation::CompletionTimeout));
+        assert_eq!(
+            ep.fatal_trigger(),
+            Some("bank_fence_drain_active_deadline_exceeded")
+        );
+        let ctx = ep.fatal_bank_context().expect("fence failure context");
+        assert_eq!(ctx.slot, 101);
+        assert_eq!(ctx.bank_id, 1011);
+        assert!(ctx.gate_present);
+        assert!(ctx.gate_closed);
+        assert!(!ctx.gate_drained);
+        assert_eq!(ctx.active_guards, 1);
+        assert_eq!(ctx.head, Some((100, 100)));
+        assert_eq!(ctx.pending_count, 1);
+
+        // Commit or drop guard cleanly after revocation (epoch already revoked).
+        drop(held_guard);
+    }
+}

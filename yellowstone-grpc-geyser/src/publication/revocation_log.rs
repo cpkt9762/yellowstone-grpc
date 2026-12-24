@@ -14,6 +14,7 @@
 //! - At most one summary WARN line is emitted every 60 seconds while revoked, plus one INFO line
 //!   on recovery or reload/shutdown.
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -55,6 +56,195 @@ impl CallbackErrorKind {
             Self::BlockFooter => "block_footer",
             Self::Clock => "clock",
         }
+    }
+}
+
+/// Parent completion evaluation state captured on bank-level deadline/fence revocation (D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentCompletionState {
+    /// BlockMeta has not arrived yet, so `(parent_slot, parent_last_blockhash)` cannot be checked.
+    NotEvaluated,
+    /// `parent_slot <= activation_slot_exclusive`; no in-epoch completed parent is required.
+    BeforeOrAtActivation,
+    /// A unique completed parent matching `(parent_slot, parent_last_blockhash)` exists.
+    Completed,
+    /// No completed parent matching `(parent_slot, parent_last_blockhash)` exists yet.
+    Missing,
+    /// Multiple completed parents match `(parent_slot, parent_last_blockhash)`.
+    Ambiguous,
+}
+
+impl ParentCompletionState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotEvaluated => "not_evaluated",
+            Self::BeforeOrAtActivation => "before_or_at_activation",
+            Self::Completed => "completed",
+            Self::Missing => "missing",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_unmet(self) -> bool {
+        matches!(self, Self::Missing | Self::Ambiguous)
+    }
+}
+
+/// Compact fixed-size diagnostic snapshot captured on the cold per-bank deadline/fence failure
+/// path and attached atomically to the winning first-cause revocation (D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BankFailureContext {
+    pub slot: u64,
+    pub bank_id: u64,
+    pub parent_slot: Option<u64>,
+    pub parent_last_blockhash: Option<[u8; 32]>,
+    pub pending_age_ms: u64,
+    pub created_seen: bool,
+    pub processed_seen: bool,
+    pub blockmeta_seen: bool,
+    pub receipt_seen: bool,
+    pub gate_present: bool,
+    pub gate_closed: bool,
+    pub gate_drained: bool,
+    pub active_guards: usize,
+    pub counts_ok: bool,
+    pub admitted_accounts: u64,
+    pub retained_accounts: u64,
+    pub observed_tx: u64,
+    pub expected_tx: Option<u64>,
+    pub observed_entries: u64,
+    pub expected_entries: Option<u64>,
+    pub ls_sysvar_mask: u8,
+    pub receipt_sysvar_mask: Option<u8>,
+    pub footer_required: bool,
+    pub footer_seen: bool,
+    pub receipt_footer_present: Option<bool>,
+    pub parent_completed: ParentCompletionState,
+    pub head: Option<(u64, u64)>,
+    pub pending_count: usize,
+}
+
+impl fmt::Display for BankFailureContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "slot={} bank_id=", self.slot)?;
+        write!(f, "{}", self.bank_id)?;
+        match self.parent_slot {
+            Some(p) => write!(f, " parent_slot={p}")?,
+            None => write!(f, " parent_slot=none")?,
+        }
+        match self.parent_last_blockhash {
+            Some(h) => write!(f, " parent_hash={}", bs58::encode(h).into_string())?,
+            None => write!(f, " parent_hash=none")?,
+        }
+        write!(f, " pending_age_ms={} unmet=[", self.pending_age_ms)?;
+        let mut first = true;
+        let mut push_unmet = |label: &str| -> fmt::Result {
+            if !first {
+                write!(f, ",")?;
+            }
+            first = false;
+            write!(f, "{label}")
+        };
+        if !self.created_seen {
+            push_unmet("created")?;
+        }
+        if !self.processed_seen {
+            push_unmet("processed")?;
+        }
+        if !self.blockmeta_seen {
+            push_unmet("blockmeta")?;
+        }
+        if !self.receipt_seen {
+            push_unmet("receipt")?;
+        }
+        if !self.gate_drained {
+            push_unmet("gate_drained")?;
+        }
+        if !self.counts_ok {
+            push_unmet("counts")?;
+        }
+        if self.parent_completed.is_unmet() {
+            push_unmet("parent_completed")?;
+        }
+        write!(
+            f,
+            "] created={} processed={} blockmeta={} receipt={} gate_present={} gate_closed={} gate_drained={} active_guards={} counts_ok={} accounts={}/{} tx={}/",
+            self.created_seen,
+            self.processed_seen,
+            self.blockmeta_seen,
+            self.receipt_seen,
+            self.gate_present,
+            self.gate_closed,
+            self.gate_drained,
+            self.active_guards,
+            self.counts_ok,
+            self.retained_accounts,
+            self.admitted_accounts,
+            self.observed_tx,
+        )?;
+        match self.expected_tx {
+            Some(exp) => write!(f, "{exp}")?,
+            None => write!(f, "none")?,
+        }
+        write!(f, " entries={}/", self.observed_entries)?;
+        match self.expected_entries {
+            Some(exp) => write!(f, "{exp}")?,
+            None => write!(f, "none")?,
+        }
+        write!(f, " sysvars=0x{:02x}/", self.ls_sysvar_mask)?;
+        match self.receipt_sysvar_mask {
+            Some(m) => write!(f, "0x{m:02x}")?,
+            None => write!(f, "none")?,
+        }
+        write!(
+            f,
+            " footer_req={} footer_seen={} receipt_footer=",
+            self.footer_required, self.footer_seen
+        )?;
+        match self.receipt_footer_present {
+            Some(p) => write!(f, "{p}")?,
+            None => write!(f, "none")?,
+        }
+        write!(f, " parent_completed={}", self.parent_completed.as_str())?;
+        match self.head {
+            Some((hs, hb)) => write!(f, " head=({hs},{hb})")?,
+            None => write!(f, " head=none")?,
+        }
+        write!(f, " pending_count={}", self.pending_count)
+    }
+}
+
+/// Formats the one-time `ls-b publication revoked` WARN line payload, including optional
+/// bank-level failure context when present (D1).
+#[must_use]
+pub fn format_revoked_warn_line(
+    source_uuid: &[u8; 16],
+    coverage_epoch: u64,
+    revocation_epoch: u64,
+    reason: Invalidation,
+    trigger: &'static str,
+    bank_context: Option<&BankFailureContext>,
+) -> String {
+    match bank_context {
+        Some(ctx) => format!(
+            "ls-b publication revoked: source={} epoch={} revocation_epoch={} reason={:?} trigger={} {}",
+            format_source_dir_name(source_uuid),
+            coverage_epoch,
+            revocation_epoch,
+            reason,
+            trigger,
+            ctx,
+        ),
+        None => format!(
+            "ls-b publication revoked: source={} epoch={} revocation_epoch={} reason={:?} trigger={}",
+            format_source_dir_name(source_uuid),
+            coverage_epoch,
+            revocation_epoch,
+            reason,
+            trigger,
+        ),
     }
 }
 
@@ -320,6 +510,27 @@ impl RevocationLogTracker {
         trigger: &'static str,
         now_mono_ns: u64,
     ) {
+        self.activate_episode_with_context(
+            episode,
+            revocation_epoch,
+            reason,
+            trigger,
+            None,
+            now_mono_ns,
+        );
+    }
+
+    /// Activates `episode` on the single winning first-cause revocation transition, optionally
+    /// attaching per-bank failure context to the one-time `ls-b publication revoked` WARN line (D1).
+    pub fn activate_episode_with_context(
+        &self,
+        episode: Arc<RevocationEpisode>,
+        revocation_epoch: u64,
+        reason: Invalidation,
+        trigger: &'static str,
+        bank_context: Option<BankFailureContext>,
+        now_mono_ns: u64,
+    ) {
         episode.mark_revoking();
         episode.reason_code.store(reason.code(), Ordering::Release);
         if now_mono_ns != 0 {
@@ -342,14 +553,29 @@ impl RevocationLogTracker {
             }
         }
 
-        log::warn!(
-            "ls-b publication revoked: source={} epoch={} revocation_epoch={} reason={:?} trigger={}",
-            format_source_dir_name(&self.source_uuid),
-            coverage_epoch,
-            revocation_epoch,
-            reason,
-            trigger,
-        );
+        match bank_context {
+            Some(ctx) => {
+                log::warn!(
+                    "ls-b publication revoked: source={} epoch={} revocation_epoch={} reason={:?} trigger={} {}",
+                    format_source_dir_name(&self.source_uuid),
+                    coverage_epoch,
+                    revocation_epoch,
+                    reason,
+                    trigger,
+                    ctx,
+                );
+            }
+            None => {
+                log::warn!(
+                    "ls-b publication revoked: source={} epoch={} revocation_epoch={} reason={:?} trigger={}",
+                    format_source_dir_name(&self.source_uuid),
+                    coverage_epoch,
+                    revocation_epoch,
+                    reason,
+                    trigger,
+                );
+            }
+        }
     }
 
     /// Reports a callback error on the hot path with zero locks and zero per-callback allocations.
@@ -754,5 +980,105 @@ mod tests {
         assert_eq!(flushed.remaining.bank_status, 1);
         assert_eq!(flushed.episode_total, 2);
         assert_eq!(tracker.on_shutdown_or_reload(), None);
+    }
+
+    #[test]
+    fn d1_formats_bank_failure_context_on_revoked_warn_line() {
+        let src = [0x42; 16];
+        let parent_hash = [0x11; 32];
+        let ctx = BankFailureContext {
+            slot: 101,
+            bank_id: 1010,
+            parent_slot: Some(100),
+            parent_last_blockhash: Some(parent_hash),
+            pending_age_ms: 15_003,
+            created_seen: true,
+            processed_seen: true,
+            blockmeta_seen: true,
+            receipt_seen: false,
+            gate_present: true,
+            gate_closed: true,
+            gate_drained: true,
+            active_guards: 0,
+            counts_ok: true,
+            admitted_accounts: 4,
+            retained_accounts: 4,
+            observed_tx: 0,
+            expected_tx: Some(0),
+            observed_entries: 0,
+            expected_entries: Some(0),
+            ls_sysvar_mask: 0x0f,
+            receipt_sysvar_mask: None,
+            footer_required: false,
+            footer_seen: false,
+            receipt_footer_present: None,
+            parent_completed: ParentCompletionState::Completed,
+            head: Some((100, 1000)),
+            pending_count: 2,
+        };
+        let line = format_revoked_warn_line(
+            &src,
+            7,
+            2,
+            Invalidation::CompletionTimeout,
+            "bank_completion_deadline_exceeded",
+            Some(&ctx),
+        );
+        assert!(line.contains("ls-b publication revoked:"));
+        assert!(line.contains("reason=CompletionTimeout"));
+        assert!(line.contains("trigger=bank_completion_deadline_exceeded"));
+        assert!(line.contains("slot=101 bank_id=1010 parent_slot=100"));
+        assert!(line.contains(&format!(
+            "parent_hash={}",
+            bs58::encode(parent_hash).into_string()
+        )));
+        assert!(line.contains("pending_age_ms=15003"));
+        assert!(line.contains("unmet=[receipt]"));
+        assert!(line.contains("parent_completed=completed"));
+        assert!(line.contains("head=(100,1000)"));
+        assert!(line.contains("pending_count=2"));
+
+        let sparse_ctx = BankFailureContext {
+            slot: 102,
+            bank_id: 1020,
+            parent_slot: Some(101),
+            parent_last_blockhash: None,
+            pending_age_ms: 15_000,
+            created_seen: true,
+            processed_seen: false,
+            blockmeta_seen: false,
+            receipt_seen: false,
+            gate_present: false,
+            gate_closed: false,
+            gate_drained: false,
+            active_guards: 0,
+            counts_ok: false,
+            admitted_accounts: 0,
+            retained_accounts: 0,
+            observed_tx: 0,
+            expected_tx: None,
+            observed_entries: 0,
+            expected_entries: None,
+            ls_sysvar_mask: 0,
+            receipt_sysvar_mask: None,
+            footer_required: false,
+            footer_seen: false,
+            receipt_footer_present: None,
+            parent_completed: ParentCompletionState::NotEvaluated,
+            head: None,
+            pending_count: 1,
+        };
+        let sparse_line = format_revoked_warn_line(
+            &src,
+            7,
+            2,
+            Invalidation::CompletionTimeout,
+            "bank_completion_deadline_exceeded",
+            Some(&sparse_ctx),
+        );
+        assert!(sparse_line.contains("parent_hash=none"));
+        assert!(sparse_line.contains("unmet=[processed,blockmeta,receipt,gate_drained,counts]"));
+        assert!(sparse_line.contains("parent_completed=not_evaluated"));
+        assert!(sparse_line.contains("head=none"));
     }
 }
