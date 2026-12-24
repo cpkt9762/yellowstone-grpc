@@ -811,6 +811,33 @@ impl IpcBackend for PublicationProducer {
     }
 }
 
+/// Number of intake events drained per heartbeat check inside `solLsbProducer` (§2.1.1, §2.2.5).
+const HEARTBEAT_DRAIN_STRIDE: usize = 128;
+
+/// Maximum intake events drained per outer worker iteration in the main loop before returning
+/// to the loop top to service heartbeat refreshes, `ancestry_ledger`, and `cmd_rx`.
+const INTAKE_BOUNDED_MAX_EVENTS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntakeDrainOutcome {
+    Empty,
+    More,
+    ClockFailed,
+}
+
+/// Refreshes the shared-memory heartbeat strictly from the `solLsbProducer` worker loop on real
+/// forward progress (spec §2.1.1, §2.2.5; never on an independent timer, never on a revoked
+/// epoch). Does not extend any P1-06 completion or fence-drain deadlines.
+fn maybe_update_heartbeat(st: &mut WorkerEpochState, timing: ProducerTimingConfig, now: u64) {
+    if st.epoch.is_revoked() {
+        return;
+    }
+    if now.saturating_sub(st.last_heartbeat_ns) >= timing.heartbeat_interval_ns {
+        st.epoch.update_heartbeat(now);
+        st.last_heartbeat_ns = now;
+    }
+}
+
 fn read_monotonic_or_fail(epoch: &ActiveEpoch) -> Option<u64> {
     match monotonic_now_ns() {
         Ok(now) => Some(now),
@@ -846,25 +873,68 @@ fn run_producer_worker(
 ) {
     let mut state: Option<WorkerEpochState> = None;
     let mut ancestry_ledger = SourceAncestryLedger::with_loss_state(ancestry_loss);
+    // Keep the default 20 ms idle select timeout for production (100 ms heartbeat interval),
+    // while scaling down for shorter test intervals so idle waits do not outpace the interval.
+    let idle_select_timeout =
+        Duration::from_nanos((timing.heartbeat_interval_ns / 2).clamp(1_000_000, 20_000_000));
 
     loop {
         let _ = drain_ancestry_ledger(&ledger_rx, &mut ancestry_ledger);
         if let Some(ref mut st) = state {
-            // Drain control & intake non-blockingly before waiting, so flush/commands observe latest state.
-            drain_epoch_queues(&registry, st);
+            // Refresh heartbeat at the top of the `solLsbProducer` loop BEFORE draining epoch
+            // queues (spec §2.1.1, §2.2.5: forward progress only, never on a revoked epoch;
+            // monotonic clock failure still revokes with SourceUnhealthy; P1-06 deadlines
+            // unchanged).
+            if let Some(now) = read_monotonic_or_fail(&st.epoch) {
+                maybe_update_heartbeat(st, timing, now);
+                if st.epoch.is_revoked() {
+                    let _ = registry.revocation_log().maybe_emit_periodic_summary(now);
+                }
+            }
+
+            // Service queued worker commands (e.g. Shutdown/Flush) before bounded intake slices
+            // or descendant publications so backlogs cannot starve command handling.
+            if let Ok(cmd) = cmd_rx.try_recv() {
+                let _ = drain_ancestry_ledger(&ledger_rx, &mut ancestry_ledger);
+                if !handle_worker_command(
+                    &registry,
+                    &mut state,
+                    &ledger_rx,
+                    &mut ancestry_ledger,
+                    cmd,
+                    timing,
+                ) {
+                    break;
+                }
+                continue;
+            }
+
+            // Bounded intake drain in the main loop: when more intake events remain, return to
+            // the loop top WITHOUT touching `control_rx` or publishing descendants. This preserves
+            // P1-05 (all intake events including DeadSlot/ClearedBank drain before any
+            // ReconstructionReceipt or publication) while keeping heartbeat and commands fresh.
+            if drain_intake_bounded(st, timing, INTAKE_BOUNDED_MAX_EVENTS)
+                == IntakeDrainOutcome::More
+            {
+                continue;
+            }
+
+            // Drain control & intake non-blockingly before waiting, publishing at most one
+            // descendant generation per outer iteration. If one was published, return to the loop
+            // top immediately to pick up the next ready descendant without sleeping in `select`.
+            if drain_epoch_queues(&registry, st, timing) {
+                continue;
+            }
 
             if let Some(now) = read_monotonic_or_fail(&st.epoch) {
-                if now.saturating_sub(st.last_heartbeat_ns) >= timing.heartbeat_interval_ns {
-                    if !st.epoch.is_revoked() {
-                        st.epoch.update_heartbeat(now);
-                    }
-                    st.last_heartbeat_ns = now;
-                }
+                maybe_update_heartbeat(st, timing, now);
                 if st.epoch.is_revoked() {
                     let _ = registry.revocation_log().maybe_emit_periodic_summary(now);
                 }
                 let _ = st.bank_mgr.poll_pending_and_deadlines(now);
-                try_publish_descendants(&registry, st);
+                if try_publish_descendants(&registry, st, timing, 1) {
+                    continue;
+                }
             }
 
             let mut sel = crossbeam_channel::Select::new();
@@ -873,7 +943,7 @@ fn run_producer_worker(
             let idx_intake = sel.recv(&st.intake_rx);
             let idx_ledger = sel.recv(&ledger_rx);
 
-            match sel.ready_timeout(Duration::from_millis(20)) {
+            match sel.ready_timeout(idle_select_timeout) {
                 Ok(idx) if idx == idx_cmd => {
                     let _ = drain_ancestry_ledger(&ledger_rx, &mut ancestry_ledger);
                     if let Ok(cmd) = cmd_rx.try_recv() {
@@ -896,23 +966,34 @@ fn run_producer_worker(
                 }
                 Ok(idx) if idx == idx_ctrl => {
                     // P1-05: always drain all already-enqueued intake events (including Dead/Cleared)
-                    // BEFORE consuming a ReconstructionReceipt and attempting publication.
-                    drain_intake_only(st);
+                    // BEFORE consuming a ReconstructionReceipt and attempting publication. If more
+                    // intake remains beyond the bounded slice, go back to the loop top without
+                    // touching control_rx or publishing.
+                    if drain_intake_bounded(st, timing, INTAKE_BOUNDED_MAX_EVENTS)
+                        != IntakeDrainOutcome::Empty
+                    {
+                        continue;
+                    }
                     if let Ok(ev) = st.control_rx.try_recv() {
                         if let Some(now) = read_monotonic_or_fail(&st.epoch) {
+                            maybe_update_heartbeat(st, timing, now);
                             let _ = st.bank_mgr.handle_control_event(ev, now);
-                            drain_intake_only(st);
-                            try_publish_descendants(&registry, st);
+                            if drain_intake_bounded(st, timing, INTAKE_BOUNDED_MAX_EVENTS)
+                                != IntakeDrainOutcome::Empty
+                            {
+                                continue;
+                            }
+                            let _ = try_publish_descendants(&registry, st, timing, 1);
                         }
                     }
                 }
                 Ok(idx) if idx == idx_intake => {
-                    if let Ok(ev) = st.intake_rx.try_recv() {
-                        if let Some(now) = read_monotonic_or_fail(&st.epoch) {
-                            let _ = st.bank_mgr.handle_intake_event(ev, now);
-                            drain_intake_only(st);
-                            try_publish_descendants(&registry, st);
-                        }
+                    // Bounded intake drain (max 256 events per iteration): if more intake remains,
+                    // return to the loop top without touching control_rx or publishing (P1-05).
+                    if drain_intake_bounded(st, timing, INTAKE_BOUNDED_MAX_EVENTS)
+                        == IntakeDrainOutcome::Empty
+                    {
+                        let _ = try_publish_descendants(&registry, st, timing, 1);
                     }
                 }
                 Ok(_) | Err(_) => {}
@@ -953,31 +1034,79 @@ fn run_producer_worker(
 }
 
 /// Drains all currently queued data-plane intake events (including Dead/Cleared/Confirmed/Rooted)
-/// using a fresh monotonic timestamp per event (P1-05 / P1-06).
-fn drain_intake_only(st: &mut WorkerEpochState) {
+/// using a fresh monotonic timestamp per event (P1-05 / P1-06), refreshing the heartbeat every
+/// `HEARTBEAT_DRAIN_STRIDE` events on real forward progress (spec §2.1.1, §2.2.5; never on a
+/// revoked epoch; monotonic clock failure revokes with SourceUnhealthy).
+fn drain_intake_only(st: &mut WorkerEpochState, timing: ProducerTimingConfig) {
+    let mut drained = 0usize;
     while let Ok(ev) = st.intake_rx.try_recv() {
         let Some(now) = read_monotonic_or_fail(&st.epoch) else {
             return;
         };
         let _ = st.bank_mgr.handle_intake_event(ev, now);
+        drained += 1;
+        if drained % HEARTBEAT_DRAIN_STRIDE == 0 {
+            maybe_update_heartbeat(st, timing, now);
+        }
     }
 }
 
-fn drain_epoch_queues(registry: &PublicationRegistry, st: &mut WorkerEpochState) {
-    drain_intake_only(st);
+/// Drains at most `max_events` queued data-plane intake events, refreshing the heartbeat every
+/// `HEARTBEAT_DRAIN_STRIDE` events on real forward progress (spec §2.1.1, §2.2.5).
+///
+/// Callers receiving `IntakeDrainOutcome::More` MUST return to the outer loop without consuming
+/// `control_rx` or attempting publication so P1-05 strictly holds.
+fn drain_intake_bounded(
+    st: &mut WorkerEpochState,
+    timing: ProducerTimingConfig,
+    max_events: usize,
+) -> IntakeDrainOutcome {
+    let mut drained = 0usize;
+    while drained < max_events {
+        match st.intake_rx.try_recv() {
+            Ok(ev) => {
+                let Some(now) = read_monotonic_or_fail(&st.epoch) else {
+                    return IntakeDrainOutcome::ClockFailed;
+                };
+                let _ = st.bank_mgr.handle_intake_event(ev, now);
+                drained += 1;
+                if drained % HEARTBEAT_DRAIN_STRIDE == 0 {
+                    maybe_update_heartbeat(st, timing, now);
+                }
+            }
+            Err(_) => return IntakeDrainOutcome::Empty,
+        }
+    }
+    if st.intake_rx.is_empty() {
+        IntakeDrainOutcome::Empty
+    } else {
+        IntakeDrainOutcome::More
+    }
+}
+
+/// Drains intake and control queues using fresh monotonic timestamps (P1-05 / P1-06) and publishes
+/// at most one ready descendant generation. Returns `true` if a generation was published.
+fn drain_epoch_queues(
+    registry: &PublicationRegistry,
+    st: &mut WorkerEpochState,
+    timing: ProducerTimingConfig,
+) -> bool {
+    drain_intake_only(st, timing);
     while let Ok(ev) = st.control_rx.try_recv() {
-        drain_intake_only(st);
+        drain_intake_only(st, timing);
         let Some(now) = read_monotonic_or_fail(&st.epoch) else {
-            return;
+            return false;
         };
+        maybe_update_heartbeat(st, timing, now);
         let _ = st.bank_mgr.handle_control_event(ev, now);
     }
-    drain_intake_only(st);
+    drain_intake_only(st, timing);
     let Some(now) = read_monotonic_or_fail(&st.epoch) else {
-        return;
+        return false;
     };
+    maybe_update_heartbeat(st, timing, now);
     let _ = st.bank_mgr.poll_pending_and_deadlines(now);
-    try_publish_descendants(registry, st);
+    try_publish_descendants(registry, st, timing, 1)
 }
 
 fn handle_worker_command(
@@ -1033,7 +1162,8 @@ fn handle_worker_command(
         } => {
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
-                    drain_epoch_queues(registry, st);
+                    // Synchronous command path keeps full intake drain with stride heartbeat refreshes.
+                    let _ = drain_epoch_queues(registry, st, timing);
                     st.baseline
                         .submit_batch(&st.epoch, &mut st.bank_mgr, batch, raw_ticket)
                 }
@@ -1054,13 +1184,14 @@ fn handle_worker_command(
         } => {
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
-                    drain_epoch_queues(registry, st);
+                    let _ = drain_epoch_queues(registry, st, timing);
                     st.pending_finish = Some((batch_count, baseline_digest));
                     finish_baseline_in_worker(
                         registry,
                         st,
                         ledger_rx,
                         ancestry_ledger,
+                        timing,
                         ack_digest,
                         Some((batch_count, baseline_digest)),
                     )
@@ -1080,7 +1211,7 @@ fn handle_worker_command(
         } => {
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
-                    drain_epoch_queues(registry, st);
+                    let _ = drain_epoch_queues(registry, st, timing);
                     match st.baseline.submitted_summary() {
                         Ok(summary) => {
                             st.pending_finish = Some(summary);
@@ -1089,6 +1220,7 @@ fn handle_worker_command(
                                 st,
                                 ledger_rx,
                                 ancestry_ledger,
+                                timing,
                                 ack_digest,
                                 Some(summary),
                             )
@@ -1111,13 +1243,14 @@ fn handle_worker_command(
         } => {
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
-                    drain_epoch_queues(registry, st);
+                    let _ = drain_epoch_queues(registry, st, timing);
                     let pending = st.pending_finish;
                     finish_baseline_in_worker(
                         registry,
                         st,
                         ledger_rx,
                         ancestry_ledger,
+                        timing,
                         ack_digest,
                         pending,
                     )
@@ -1133,7 +1266,7 @@ fn handle_worker_command(
         WorkerCommand::GetBankAnchor { slot, reply } => {
             let res = match state.as_mut() {
                 Some(st) => {
-                    drain_epoch_queues(registry, st);
+                    let _ = drain_epoch_queues(registry, st, timing);
                     if let Some(root) = st.bank_mgr.root_for_slot(slot) {
                         if let Some(delta) = st.bank_mgr.completed((slot, root.bank_id)) {
                             Ok(BankAnchorAck {
@@ -1163,7 +1296,7 @@ fn handle_worker_command(
         }
         WorkerCommand::QueryBankStatus { key, reply } => {
             let res = state.as_mut().map(|st| {
-                drain_epoch_queues(registry, st);
+                let _ = drain_epoch_queues(registry, st, timing);
                 let summary = st.bank_mgr.completed(key).map(|d| CompletedBankSummary {
                     completion: d.completion,
                     key_counts: d.key_counts.clone(),
@@ -1181,16 +1314,19 @@ fn handle_worker_command(
         }
         WorkerCommand::TickNow { now_mono_ns, reply } => {
             if let Some(st) = state.as_mut() {
-                drain_epoch_queues(registry, st);
+                let _ = drain_epoch_queues(registry, st, timing);
                 let _ = st.bank_mgr.poll_pending_and_deadlines(now_mono_ns);
-                try_publish_descendants(registry, st);
+                while try_publish_descendants(registry, st, timing, 1) {}
             }
             let _ = reply.send(());
             true
         }
         WorkerCommand::Flush { reply } => {
             if let Some(st) = state.as_mut() {
-                drain_epoch_queues(registry, st);
+                // Synchronous Flush keeps full drain semantics while stepping through
+                // ready descendants one generation at a time with heartbeat refreshes.
+                let _ = drain_epoch_queues(registry, st, timing);
+                while try_publish_descendants(registry, st, timing, 1) {}
             }
             let _ = reply.send(());
             true
@@ -1204,6 +1340,7 @@ fn finish_baseline_in_worker(
     st: &mut WorkerEpochState,
     ledger_rx: &Receiver<AncestryLedgerEvent>,
     ancestry_ledger: &mut SourceAncestryLedger,
+    timing: ProducerTimingConfig,
     ack_digest: [u8; 32],
     checked_args: Option<(u32, [u8; 32])>,
 ) -> Result<ReadyAck, (IpcErrorCode, String)> {
@@ -1272,7 +1409,7 @@ fn finish_baseline_in_worker(
     )?;
 
     // P1-05: process any newly admitted revocation obligations before publishing BootstrapRoot.
-    drain_intake_only(st);
+    drain_intake_only(st, timing);
     // P1-01: re-drain and re-verify pre-activation parent completeness right before publish.
     let _ = drain_ancestry_ledger(ledger_rx, ancestry_ledger);
     {
@@ -1345,22 +1482,39 @@ fn finish_baseline_in_worker(
     Ok(ready_ack)
 }
 
-fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochState) {
-    loop {
+/// Publishes up to `max_generations` ready descendant banks (callers in the main loop and
+/// `drain_epoch_queues` pass `1`). Returns `true` if at least one generation was published.
+///
+/// Heartbeat invariants (spec §2.1.1, §2.2.5):
+/// - Written only by the `solLsbProducer` worker loop on real forward progress (no independent
+///   timer), never on a revoked epoch.
+/// - Monotonic clock read failures still revoke the epoch with `SourceUnhealthy`.
+/// - P1-06 completion/fence-drain deadlines are not extended.
+/// - Refreshing before verify and after `publish_verified` bounds the worst-case heartbeat gap
+///   to `<= heartbeat_interval_ns + one publication` (~270 ms at 3515 keys).
+fn try_publish_descendants(
+    registry: &PublicationRegistry,
+    st: &mut WorkerEpochState,
+    timing: ProducerTimingConfig,
+    max_generations: usize,
+) -> bool {
+    let mut published_any = false;
+    let mut published_count = 0usize;
+    while published_count < max_generations {
         // P1-05: always drain admitted intake/revocation events before attempting any publication.
-        drain_intake_only(st);
+        drain_intake_only(st, timing);
         if st.epoch.is_revoked() || !st.epoch.is_ready() {
-            return;
+            return published_any;
         }
         if st.bank_mgr.intake().in_flight_revocations() > 0 {
-            return;
+            return published_any;
         }
         let Some(ref head) = st.published else {
-            return;
+            return published_any;
         };
         let children = st.bank_mgr.completed_children_of(head.bank_key);
         if children.is_empty() {
-            return;
+            return published_any;
         }
         if children.len() > 1 {
             // Multiple competing child banks at the next step: never guess (§2.2.5).
@@ -1368,11 +1522,11 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                 Invalidation::ForkUnproven,
                 "descendant_multiple_competing_children",
             );
-            return;
+            return published_any;
         }
         let child_key = children[0];
         let Some(child_delta) = st.bank_mgr.completed(child_key) else {
-            return;
+            return published_any;
         };
 
         // P1-07: charge EVERY simultaneously live copy during Descendant construction,
@@ -1395,7 +1549,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                         Invalidation::SourceGap,
                         "descendant_delta_missing_declared_key_sizing",
                     );
-                    return;
+                    return published_any;
                 };
                 let d_len = child_delta.delta_accounts[pos].data.len();
                 let Ok(c) = account_payload_charge(d_len) else {
@@ -1403,7 +1557,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                         Invalidation::ResourceLimit,
                         "descendant_changed_account_charge_overflow",
                     );
-                    return;
+                    return published_any;
                 };
                 let Ok(ret_c) = vec_capacity_charge(
                     d_len,
@@ -1414,7 +1568,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                         Invalidation::ResourceLimit,
                         "descendant_changed_retained_charge_overflow",
                     );
-                    return;
+                    return published_any;
                 };
                 next_accounts_bytes = next_accounts_bytes.saturating_add(c);
                 next_retained_head_bytes = next_retained_head_bytes.saturating_add(ret_c);
@@ -1426,7 +1580,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                         Invalidation::ResourceLimit,
                         "descendant_unchanged_account_charge_overflow",
                     );
-                    return;
+                    return published_any;
                 };
                 let Ok(ret_c) = vec_capacity_charge(
                     a.data.capacity(),
@@ -1437,7 +1591,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                         Invalidation::ResourceLimit,
                         "descendant_unchanged_retained_charge_overflow",
                     );
-                    return;
+                    return published_any;
                 };
                 next_accounts_bytes = next_accounts_bytes.saturating_add(c);
                 next_retained_head_bytes = next_retained_head_bytes.saturating_add(ret_c);
@@ -1448,7 +1602,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                 Invalidation::ResourceLimit,
                 "descendant_baselines_bytes_overflow",
             );
-            return;
+            return published_any;
         };
         let fixed_tables = 2048u64
             .saturating_add((st.epoch.manifest.len() as u64).saturating_mul(64 + 256 + 64))
@@ -1461,7 +1615,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                 Invalidation::ResourceLimit,
                 "descendant_aligned_file_size_overflow",
             );
-            return;
+            return published_any;
         };
         let Some(scratch_est) = next_accounts_bytes
             .checked_add(baselines_bytes)
@@ -1474,7 +1628,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                 Invalidation::ResourceLimit,
                 "descendant_scratch_calculation_overflow",
             );
-            return;
+            return published_any;
         };
         let Ok(_scratch) = st
             .epoch
@@ -1486,7 +1640,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                 Invalidation::ResourceLimit,
                 "descendant_scratch_budget_exhausted",
             );
-            return;
+            return published_any;
         };
 
         // Build next_accounts sharing Arc for unchanged keys (zero extra copies of unchanged data).
@@ -1504,7 +1658,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                         Invalidation::SourceGap,
                         "descendant_delta_missing_declared_key_build",
                     );
-                    return;
+                    return published_any;
                 };
                 let mut updated = child_delta.delta_accounts[pos].clone();
                 updated.record.covered_observed_seq = kc.last_ingress_seq;
@@ -1522,15 +1676,27 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                 Invalidation::ResourceLimit,
                 "descendant_generation_overflow",
             );
-            return;
+            return published_any;
         };
         let snap = st.epoch.control_snapshot();
         if st.epoch.is_revoked() {
-            return;
+            return published_any;
         }
         let comp = child_delta.completion;
+        let head_publication_id = head.publication_id;
+        let head_anchor_slot = head.anchor_slot;
+        let head_anchor_bank_id = head.anchor_bank_id;
+        let head_anchor_last_blockhash = head.anchor_last_blockhash;
         let Some(now_mono_ns) = read_monotonic_or_fail(&st.epoch) else {
-            return;
+            return published_any;
+        };
+        // End borrows of `st.published` / `st.bank_mgr` before refreshing the heartbeat (zero
+        // extra clones of `delta_accounts` so P1-07 scratch accounting is unchanged).
+        // Refresh heartbeat before heavy verify/encode/publish work (bounded gap <= interval +
+        // one publication, ~270 ms at 3515 keys; spec §2.1.1, §2.2.5).
+        maybe_update_heartbeat(st, timing, now_mono_ns);
+        let Some(child_delta) = st.bank_mgr.completed(child_key) else {
+            return published_any;
         };
         let facts = CompletionFacts {
             kind: CompletionKind::Descendant,
@@ -1544,7 +1710,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             first_account_seq: comp.first_account_seq,
             last_account_seq: comp.last_account_seq,
             duplicate_account_callbacks: comp.duplicate_account_callbacks,
-            parent_publication_id: head.publication_id,
+            parent_publication_id: head_publication_id,
             account_events_digest: comp.account_events_digest,
             transactions_digest: comp.transactions_digest,
             entries_digest: comp.entries_digest,
@@ -1566,7 +1732,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                     invalidation_for_pub_err(&err),
                     "descendant_verified_completion",
                 );
-                return;
+                return published_any;
             }
         };
         let inputs = PublicationInputs {
@@ -1577,9 +1743,9 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             activation_seq: st.epoch.activation_seq,
             registration_request_id: st.epoch.coverage.registration_request_id,
             coverage_flags: COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
-            anchor_slot: head.anchor_slot,
-            anchor_bank_id: head.anchor_bank_id,
-            anchor_last_blockhash: head.anchor_last_blockhash,
+            anchor_slot: head_anchor_slot,
+            anchor_bank_id: head_anchor_bank_id,
+            anchor_last_blockhash: head_anchor_last_blockhash,
             limits: st.epoch.limits,
             bank: child_delta.bank,
             completion,
@@ -1600,7 +1766,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                     invalidation_for_pub_err(&err),
                     "descendant_verified_publication",
                 );
-                return;
+                return published_any;
             }
         };
         let identity = match st.epoch.publish_verified(verified) {
@@ -1612,7 +1778,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                         "descendant_publish_verified",
                     );
                 }
-                return;
+                return published_any;
             }
         };
 
@@ -1629,7 +1795,7 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                     Invalidation::ResourceLimit,
                     "descendant_retained_head_grow_exhausted",
                 );
-                return;
+                return published_any;
             }
             let old_accounts = std::mem::replace(&mut head_mut.accounts, next_shared_accounts);
             drop(old_accounts);
@@ -1642,7 +1808,17 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             head_mut.generation = identity.generation;
             head_mut.publication_id = identity.publication_id;
         }
+        published_any = true;
+        published_count += 1;
+
+        // Refresh heartbeat immediately after `publish_verified` using a fresh monotonic clock
+        // read (failure revokes with SourceUnhealthy; never updates on a revoked epoch).
+        let Some(after_publish_ns) = read_monotonic_or_fail(&st.epoch) else {
+            return published_any;
+        };
+        maybe_update_heartbeat(st, timing, after_publish_ns);
     }
+    published_any
 }
 
 fn ipc_code_to_pub_err(code: IpcErrorCode, detail: String) -> PublicationError {

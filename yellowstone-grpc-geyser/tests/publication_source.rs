@@ -6805,3 +6805,522 @@ fn p2_02_distinct_ipc_rejection_points_record_specific_triggers() {
         assert_eq!(ep.fatal_trigger(), Some("ipc_owner_explicit_close"));
     }
 }
+
+/// Builds a multi-key manifest (63 AmmState keys + Clock sysvar) sized so each Descendant
+/// publication takes tens of milliseconds in debug mode, exercising real encode/hash/decode work.
+fn large_heartbeat_manifest(num_amm_keys: usize, max_data_len: u64) -> Vec<ManifestEntry> {
+    let mut entries = Vec::with_capacity(num_amm_keys + 1);
+    for i in 0..num_amm_keys {
+        let mut key = [0u8; 32];
+        key[0] = 0x20;
+        key[1..9].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+        entries.push(ManifestEntry {
+            key,
+            roles: 1,
+            max_data_len,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::AmmState,
+        });
+    }
+    entries.push(ManifestEntry {
+        key: CLOCK_SYSVAR_KEY,
+        roles: 1 << 13,
+        max_data_len: 40,
+        presence_policy: PresencePolicy::MustPresent,
+        source_class: SourceClass::ProgramAndRuntime,
+    });
+    sorted_manifest(&mut entries);
+    entries
+}
+
+/// Bootstraps `producer` to Ready (gen 1 at slot 100) for an arbitrary sorted manifest containing
+/// `CLOCK_SYSVAR_KEY` and `MustPresent` AmmState keys.
+fn bootstrap_ready_at_slot_100_for_manifest(
+    producer: &PublicationProducer,
+    manifest: &[ManifestEntry],
+    amm_payload_len: usize,
+    limits: Limits,
+) -> RegistrationAck {
+    producer.observe_callback(97);
+    let ack = register_epoch(producer, manifest.to_vec(), 0, limits);
+    assert_eq!(ack.coverage.activation_slot_exclusive, 97);
+    let t0 = now_ns();
+
+    complete_bank_events(
+        producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
+    complete_bank_events(
+        producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 10_000,
+    );
+    complete_bank_events(
+        producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 20_000,
+    );
+
+    let chunk_size = 16usize;
+    let mut batches = Vec::new();
+    let mut owned_batches = Vec::new();
+    let mut batch_id = 0u64;
+    let mut first_key_index = 0usize;
+    while first_key_index < manifest.len() {
+        let end = (first_key_index + chunk_size).min(manifest.len());
+        let slice = &manifest[first_key_index..end];
+        let values: Vec<Option<RpcAccountSpec>> = slice
+            .iter()
+            .enumerate()
+            .map(|(j, entry)| {
+                if entry.key == CLOCK_SYSVAR_KEY {
+                    Some((SYSVAR_OWNER, 1, false, 0, clock_data(99)))
+                } else {
+                    let fill = ((first_key_index + j) & 0xff) as u8;
+                    Some(([0x02; 32], 100, false, 0, vec![fill; amm_payload_len]))
+                }
+            })
+            .collect();
+        let batch = make_rpc_baseline_batch(
+            ack.coverage.ack_digest,
+            batch_id,
+            99,
+            99,
+            98,
+            first_key_index as u32,
+            slice,
+            &values,
+        );
+        owned_batches.push(OwnedBaselineBatch {
+            record: batch.record,
+            raw_request: batch.raw_request.clone(),
+            raw_response: batch.raw_response.clone(),
+        });
+        batches.push(batch);
+        batch_id += 1;
+        first_key_index = end;
+    }
+
+    let baseline_digest = compute_baselines_digest(&owned_batches).expect("baseline digest");
+    let batch_count = batches.len() as u32;
+    for batch in batches {
+        producer.submit_baseline(batch).expect("submit baseline");
+    }
+    let ready = producer
+        .finish_baseline_checked(ack.coverage.ack_digest, batch_count, baseline_digest)
+        .expect("finish baseline");
+    assert_eq!(ready.first_generation, 1);
+    assert_eq!(ready.coverage.anchor_slot, 100);
+    ack
+}
+
+/// Helper: enqueues all bank events for a child bank without calling `flush()`, optionally
+/// withholding `ReconstructionReceipt` so callers can stage a multi-bank backlog and release
+/// it in a single drain.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_child_bank_no_flush(
+    producer: &PublicationProducer,
+    slot: u64,
+    parent_slot: u64,
+    last_bh: [u8; 32],
+    parent_bh: [u8; 32],
+    extra_accounts: &[ExtraAccountSpec<'_>],
+    send_receipt: bool,
+    mono_ns: u64,
+) -> ReconstructionReceipt {
+    producer
+        .on_created_bank(slot, slot, Some(parent_slot), mono_ns)
+        .expect("created bank");
+    feed_four_sysvars(producer, slot, slot, mono_ns + 10);
+    for (idx, &(k, owner, lamports, exec, rent, data, wv, sig)) in extra_accounts.iter().enumerate()
+    {
+        commit_account(
+            producer,
+            slot,
+            slot,
+            k,
+            owner,
+            lamports,
+            exec,
+            rent,
+            data,
+            wv,
+            sig,
+            mono_ns + 20 + idx as u64,
+        )
+        .expect("commit extra account");
+    }
+    producer
+        .close_accounts(BankMeta {
+            slot,
+            bank_id: slot,
+            parent_slot,
+            last_blockhash: last_bh,
+            parent_last_blockhash: parent_bh,
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: mono_ns + 100,
+        })
+        .expect("close_accounts");
+    producer
+        .on_processed(slot, slot, Some(parent_slot), mono_ns + 110)
+        .expect("processed");
+    let receipt = ReconstructionReceipt {
+        slot,
+        bank_id: slot,
+        parent_slot,
+        sysvar_mask: 0x0f,
+        footer_required: false,
+        footer_present: false,
+        tx_count: 0,
+        entry_count: 0,
+        blockmeta_digest: hash_block_meta_fields(slot, slot, parent_slot, last_bh, parent_bh, 0, 0),
+        footer_digest: [0u8; 32],
+    };
+    if send_receipt {
+        producer.on_reconstructed(receipt).expect("reconstructed");
+    }
+    receipt
+}
+
+#[test]
+fn heartbeat_stays_fresh_across_back_to_back_descendant_publications() {
+    let td = TestDir::new("hb-back-to-back");
+    let hb_interval_ns: u64 = 15_000_000; // 15 ms
+    let timing = ProducerTimingConfig {
+        heartbeat_interval_ns: hb_interval_ns,
+        ..ProducerTimingConfig::default()
+    };
+    let limits = Limits::hard_limits();
+    let producer = start_producer(
+        &td,
+        101,
+        limits,
+        ExtraBudgetCaps::hard_caps(),
+        timing,
+        false,
+    );
+
+    // 63 AmmState keys * 16 KiB + Clock sysvar (~1 MiB account payload + ~1.4 MiB baseline JSON)
+    // so each descendant verify/publish does real work (~tens of ms in debug).
+    let manifest = large_heartbeat_manifest(63, 16_384);
+    let _ack = bootstrap_ready_at_slot_100_for_manifest(&producer, &manifest, 16_384, limits);
+
+    // Calibrate single-publication duration on this machine by publishing slot 101 alone.
+    let single_start = monotonic_now_ns().expect("mono start");
+    complete_bank_events(
+        &producer,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        now_ns(),
+    );
+    let single_pub_ns = monotonic_now_ns()
+        .expect("mono end")
+        .saturating_sub(single_start);
+    assert_eq!(
+        producer
+            .control_snapshot()
+            .expect("ctrl 101")
+            .latest_generation,
+        2
+    );
+
+    // Stage a backlog of 12 completed child banks (slots 102..=113): hold back slot 102's
+    // ReconstructionReceipt so 103..=113 all sit completed in bank_mgr waiting on 102.
+    let backlog_count: u64 = 12;
+    let first_backlog_slot: u64 = 102;
+    let last_backlog_slot: u64 = first_backlog_slot + backlog_count - 1;
+    let t_stage = now_ns();
+    let receipt_102 = enqueue_child_bank_no_flush(
+        &producer,
+        first_backlog_slot,
+        101,
+        [first_backlog_slot as u8; 32],
+        [101u8; 32],
+        &[],
+        false,
+        t_stage,
+    );
+    for slot in (first_backlog_slot + 1)..=last_backlog_slot {
+        enqueue_child_bank_no_flush(
+            &producer,
+            slot,
+            slot - 1,
+            [slot as u8; 32],
+            [(slot - 1) as u8; 32],
+            &[],
+            true,
+            t_stage + (slot - first_backlog_slot) * 1_000,
+        );
+    }
+    producer.flush().expect("flush staged children");
+    assert_eq!(
+        producer
+            .control_snapshot()
+            .expect("ctrl before release")
+            .latest_generation,
+        2,
+        "children 103..=113 must remain queued behind unsealed slot 102"
+    );
+
+    // Wait one heartbeat interval so the worker has a fresh baseline heartbeat before release.
+    std::thread::sleep(Duration::from_millis(25));
+
+    let target_gen = 2 + backlog_count;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let max_gap_ns = Arc::new(AtomicU64::new(0));
+    let hb_advances = Arc::new(AtomicU64::new(0));
+    let initial_hb = producer
+        .control_snapshot()
+        .expect("initial ctrl")
+        .heartbeat_mono_ns;
+
+    let prod_mon = Arc::clone(&producer);
+    let stop_mon = Arc::clone(&stop);
+    let max_gap_mon = Arc::clone(&max_gap_ns);
+    let advances_mon = Arc::clone(&hb_advances);
+    let monitor = std::thread::spawn(move || {
+        let mut last_seen_hb = initial_hb;
+        while !stop_mon.load(Ordering::Acquire) {
+            if let Some(snap) = prod_mon.control_snapshot() {
+                let now = monotonic_now_ns().expect("monitor mono");
+                let gap = now.saturating_sub(snap.heartbeat_mono_ns);
+                max_gap_mon.fetch_max(gap, Ordering::AcqRel);
+                if snap.heartbeat_mono_ns > last_seen_hb {
+                    advances_mon.fetch_add(1, Ordering::AcqRel);
+                    last_seen_hb = snap.heartbeat_mono_ns;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+
+    // Release all 12 descendants through one drain by delivering slot 102's receipt.
+    producer
+        .on_reconstructed(receipt_102)
+        .expect("release slot 102");
+
+    // Wait for the worker main loop to publish all 12 generations without calling flush().
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let snap = producer.control_snapshot().expect("poll ctrl");
+        assert_eq!(
+            snap.state,
+            Some(ControlState::Ready),
+            "epoch must stay Ready while draining descendant backlog"
+        );
+        if snap.latest_generation == target_gen {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for latest_generation == {target_gen}, stuck at {}",
+            snap.latest_generation
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    stop.store(true, Ordering::Release);
+    monitor.join().expect("join heartbeat monitor");
+
+    let observed_max_gap_ns = max_gap_ns.load(Ordering::Acquire);
+    let observed_advances = hb_advances.load(Ordering::Acquire);
+    // Theoretical bound with per-generation heartbeat refreshes is:
+    //   heartbeat_interval_ns + T_single_pub.
+    // Allow generous scheduling headroom (3x single_pub + 4x interval), which is still far
+    // below 12 back-to-back publications with zero refreshes.
+    let bound_ns = hb_interval_ns
+        .saturating_mul(4)
+        .saturating_add(single_pub_ns.saturating_mul(3));
+    assert!(
+        observed_max_gap_ns < bound_ns,
+        "heartbeat starved during back-to-back descendant publications: max_gap_ms={:.2} >= bound_ms={:.2} (interval_ms={:.2}, single_pub_ms={:.2}, hb_advances={observed_advances})",
+        observed_max_gap_ns as f64 / 1_000_000.0,
+        bound_ns as f64 / 1_000_000.0,
+        hb_interval_ns as f64 / 1_000_000.0,
+        single_pub_ns as f64 / 1_000_000.0,
+    );
+    assert!(
+        observed_advances >= 2,
+        "expected heartbeat to advance multiple times during {backlog_count} back-to-back publications, got {observed_advances}"
+    );
+    assert_eq!(
+        producer
+            .control_snapshot()
+            .expect("final ctrl")
+            .latest_generation,
+        target_gen
+    );
+}
+
+#[test]
+fn heartbeat_stays_fresh_during_synthetic_intake_burst_and_preserves_p1_05() {
+    let td = TestDir::new("hb-intake-burst-p105");
+    let hb_interval_ns: u64 = 10_000_000; // 10 ms
+    let timing = ProducerTimingConfig {
+        heartbeat_interval_ns: hb_interval_ns,
+        ..ProducerTimingConfig::default()
+    };
+    let limits = Limits::hard_limits();
+    let producer = start_producer(
+        &td,
+        102,
+        limits,
+        ExtraBudgetCaps::hard_caps(),
+        timing,
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, limits);
+
+    // Stage slot 101 so it has everything except ReconstructionReceipt.
+    let t0 = now_ns();
+    let receipt_101 = enqueue_child_bank_no_flush(
+        &producer,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[],
+        false,
+        t0,
+    );
+    producer.flush().expect("flush staged slot 101");
+
+    // Create child bank 102 so the synthetic intake burst lands on an active pending bank.
+    producer
+        .on_created_bank(102, 102, Some(101), t0 + 1_000)
+        .expect("created bank 102");
+    producer.flush().expect("flush bank 102");
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start_barrier = Arc::new(Barrier::new(2));
+    let max_gap_ns = Arc::new(AtomicU64::new(0));
+    let hb_advances = Arc::new(AtomicU64::new(0));
+    let initial_hb = producer
+        .control_snapshot()
+        .expect("initial ctrl")
+        .heartbeat_mono_ns;
+
+    let prod_mon = Arc::clone(&producer);
+    let stop_mon = Arc::clone(&stop);
+    let barrier_mon = Arc::clone(&start_barrier);
+    let max_gap_mon = Arc::clone(&max_gap_ns);
+    let advances_mon = Arc::clone(&hb_advances);
+    let monitor = std::thread::spawn(move || {
+        let mut last_seen_hb = initial_hb;
+        barrier_mon.wait();
+        while !stop_mon.load(Ordering::Acquire) {
+            if let Some(snap) = prod_mon.control_snapshot() {
+                let now = monotonic_now_ns().expect("monitor mono");
+                let gap = now.saturating_sub(snap.heartbeat_mono_ns);
+                max_gap_mon.fetch_max(gap, Ordering::AcqRel);
+                if snap.heartbeat_mono_ns > last_seen_hb {
+                    advances_mon.fetch_add(1, Ordering::AcqRel);
+                    last_seen_hb = snap.heartbeat_mono_ns;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    start_barrier.wait();
+
+    // Flood intake_rx with 8,000 tracked 1 KiB account updates on bank 102, followed immediately
+    // by ClearedBank(101, 101) at the tail of intake_rx and ReconstructionReceipt(101) on
+    // control_rx. Bounded intake draining must refresh the heartbeat during the burst AND must
+    // NOT touch control_rx or publish bank 101 before ClearedBank(101, 101) is drained (P1-05).
+    let payload = [0x5au8; 1024];
+    for i in 0..8_000u64 {
+        commit_account(
+            &producer,
+            102,
+            102,
+            [0x01; 32],
+            [0x02; 32],
+            1_000 + i,
+            false,
+            0,
+            &payload,
+            10_000 + i,
+            None,
+            t0 + 2_000 + i,
+        )
+        .expect("commit synthetic intake burst account");
+    }
+    producer
+        .on_cleared_bank(101, 101)
+        .expect("enqueue ClearedBank(101, 101) at tail of intake burst");
+    producer
+        .on_reconstructed(receipt_101)
+        .expect("enqueue ReconstructionReceipt(101) on control_rx");
+
+    // Wait for the burst and revocation to finish draining.
+    producer.flush().expect("flush after intake burst");
+
+    stop.store(true, Ordering::Release);
+    monitor.join().expect("join heartbeat monitor");
+
+    let observed_max_gap_ns = max_gap_ns.load(Ordering::Acquire);
+    let observed_advances = hb_advances.load(Ordering::Acquire);
+    let bound_ns: u64 = 100_000_000; // 100 ms (10x the 10 ms interval; well below an unrefreshed 8k burst)
+    assert!(
+        observed_max_gap_ns < bound_ns,
+        "heartbeat starved during synthetic intake burst: max_gap_ms={:.2} >= bound_ms={:.2} (hb_advances={observed_advances})",
+        observed_max_gap_ns as f64 / 1_000_000.0,
+        bound_ns as f64 / 1_000_000.0,
+    );
+    assert!(
+        observed_advances >= 2,
+        "expected heartbeat to advance multiple times during synthetic intake burst, got {observed_advances}"
+    );
+
+    // P1-05: ClearedBank(101, 101) MUST have taken effect before ReconstructionReceipt(101)
+    // and publication, so bank 101 was retired without ever publishing generation 2.
+    let snap = producer.control_snapshot().expect("final ctrl");
+    assert_eq!(snap.state, Some(ControlState::Ready));
+    assert_eq!(
+        snap.latest_generation, 1,
+        "P1-05 violated: cleared bank 101 must never publish ahead of intake drain"
+    );
+    let st101 = producer
+        .query_bank_status((101, 101))
+        .expect("query 101")
+        .expect("active epoch");
+    assert!(st101.target_retired && !st101.target_completed);
+    let st102 = producer
+        .query_bank_status((102, 102))
+        .expect("query 102")
+        .expect("active epoch");
+    assert!(st102.target_retired && !st102.target_completed);
+}
