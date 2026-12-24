@@ -6440,5 +6440,130 @@ fn i1_bootstrap_root_rejects_unrooted_or_ambiguous_pre_activation_parent() {
         let ep = producer.active_epoch().expect("active epoch");
         assert!(ep.is_revoked());
         assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
+        assert_eq!(ep.fatal_trigger(), Some("bootstrap_verified_completion"));
     }
+}
+
+#[test]
+fn i2_revocation_captures_first_cause_suppresses_callback_flood_and_flushes_on_recovery() {
+    use yellowstone_grpc_geyser::publication::revocation_log::{
+        CallbackErrorKind, CallbackLogOutcome, REVOCATION_SUMMARY_INTERVAL_NS,
+    };
+
+    let td = TestDir::new("i2-log-suppress");
+    let producer = start_producer(
+        &td,
+        96,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let manifest = standard_manifest();
+    let ack1 = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+    let ep1 = producer.active_epoch().expect("active epoch 1");
+
+    // Trigger revocation via explicit first-cause trigger (and verify a second invalidation does
+    // not overwrite the first cause).
+    let t_base = monotonic_now_ns().expect("monotonic clock");
+    producer
+        .invalidate_with_cause(
+            Invalidation::DeadFork,
+            "dead_slot_not_proven_unrelated_to_published",
+        )
+        .expect("invalidate");
+    ep1.invalidate_with_cause(Invalidation::LateData, "second_trigger_ignored");
+
+    assert!(ep1.is_revoked());
+    assert_eq!(ep1.fatal_reason(), Some(Invalidation::DeadFork));
+    assert_eq!(
+        ep1.fatal_trigger(),
+        Some("dead_slot_not_proven_unrelated_to_published")
+    );
+    assert_eq!(
+        producer.registry().revocation_log().revoked_epoch(),
+        ack1.coverage.coverage_epoch
+    );
+
+    // Burst of callbacks while revoked: all suppressed within 60s, counted lock-free by kind.
+    for i in 0..50u64 {
+        let acc_err = producer
+            .admit_account(BorrowedAccount {
+                slot: 1000 + i,
+                bank_id: 1000 + i,
+                key: manifest[0].key,
+                owner: [0x02; 32],
+                lamports: 10,
+                executable: false,
+                rent_epoch: 0,
+                data: &[1, 2, 3],
+                write_version: i + 1,
+                signature: None,
+                callback_mono_ns: t_base + 1_000 + i,
+            })
+            .expect_err("revoked account intake must fail");
+        assert_eq!(
+            producer.report_callback_error(
+                CallbackErrorKind::Account,
+                &acc_err,
+                t_base + 1_000 + i,
+            ),
+            CallbackLogOutcome::Suppressed
+        );
+
+        let st_err = producer
+            .on_processed(1000 + i, 1000 + i, Some(999 + i), t_base + 2_000 + i)
+            .expect_err("revoked bank status must fail");
+        assert_eq!(
+            producer.report_callback_error(
+                CallbackErrorKind::BankStatus,
+                &st_err,
+                t_base + 2_000 + i,
+            ),
+            CallbackLogOutcome::Suppressed
+        );
+    }
+
+    assert_eq!(
+        producer
+            .registry()
+            .revocation_log()
+            .episode_suppressed_total(),
+        100
+    );
+
+    // Crossing the 60s boundary emits exactly one summary line with per-kind counts.
+    let summary_ts = t_base
+        .saturating_add(REVOCATION_SUMMARY_INTERVAL_NS)
+        .saturating_add(1_000_000_000);
+    let dead_err = producer
+        .on_dead_slot(1200)
+        .expect_err("revoked dead slot must fail");
+    match producer.report_callback_error(CallbackErrorKind::DeadSlot, &dead_err, summary_ts) {
+        CallbackLogOutcome::EmittedSummary {
+            epoch,
+            reason,
+            window,
+            episode_total,
+        } => {
+            assert_eq!(epoch, 1);
+            assert_eq!(reason, Some(Invalidation::DeadFork));
+            assert_eq!(window.account, 50);
+            assert_eq!(window.bank_status, 50);
+            assert_eq!(window.dead_slot, 1);
+            assert_eq!(window.total(), 101);
+            assert_eq!(episode_total, 101);
+        }
+        other => panic!("expected EmittedSummary after 60s, got {other:?}"),
+    }
+
+    // Re-registering epoch 2 recovers and resets revoked suppression state.
+    let ack2 = register_epoch(
+        &producer,
+        manifest,
+        ack1.coverage.coverage_epoch,
+        Limits::hard_limits(),
+    );
+    assert_eq!(ack2.coverage.coverage_epoch, 2);
+    assert_eq!(producer.registry().revocation_log().revoked_epoch(), 0);
 }

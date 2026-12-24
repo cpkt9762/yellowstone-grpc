@@ -8,7 +8,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 
 use solana_shm_accounts::publication::codec::{
@@ -33,6 +33,7 @@ use solana_shm_accounts::publication::{
 use crate::publication::access::{grant_consumer_access, open_private_dir, AccessTarget};
 use crate::publication::budget::{ExtraBudgetCaps, LsBudgets};
 use crate::publication::ingress::{ControlEvent, EpochIntake, IntakeEvent};
+use crate::publication::revocation_log::RevocationLogTracker;
 
 /// Frozen `RegisterManifest` request payload (§2.2.2 / §2.2.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +209,8 @@ pub struct ActiveEpoch {
     pub control: ControlRegionWriter,
     pub budgets: Arc<LsBudgets>,
     pub(crate) pins: Mutex<PinRegistryState>,
+    revocation_log: Arc<RevocationLogTracker>,
+    first_trigger: OnceLock<&'static str>,
     revoked: AtomicBool,
     ready: AtomicBool,
     owner_ready_approved: AtomicBool,
@@ -249,6 +252,12 @@ impl ActiveEpoch {
         }
     }
 
+    /// Returns the triggering check name that caused the first revocation transition, if any.
+    #[must_use]
+    pub fn fatal_trigger(&self) -> Option<&'static str> {
+        self.first_trigger.get().copied()
+    }
+
     #[must_use]
     pub fn lookup_key(&self, key: &[u8; 32]) -> Option<usize> {
         self.key_index.get(key).copied()
@@ -282,13 +291,27 @@ impl ActiveEpoch {
     /// Invalidates this epoch in strict §2.2.5 order with a single first-rejection source of truth:
     /// 1. Atomically record first `fatal_code`, increment `revocation_epoch`, and store `Invalid`
     ///    in shared `control.shm` FIRST without ever waiting on `pins.lock()` (P1-03 / §4);
-    /// 2. Mirror `revoked`/`ready` atomically;
+    /// 2. Mirror `revoked`/`ready` atomically and emit the one-time first-cause diagnostic WARN
+    ///    (with `source`, `epoch`, `revocation_epoch`, `reason`, and `trigger`) on the first
+    ///    active -> revoked transition (I2);
     /// 3. Opportunistically mark `pins` via `try_lock()` (all pin/publish paths re-check control).
-    pub fn invalidate(&self, reason: Invalidation) -> u64 {
+    pub fn invalidate_with_cause(&self, reason: Invalidation, trigger: &'static str) -> u64 {
         let rev = self.control.invalidate(reason);
-        self.revoked.store(true, Ordering::Release);
+        let was_revoked = self.revoked.swap(true, Ordering::AcqRel);
         self.ready.store(false, Ordering::Release);
         self.owner_ready_approved.store(false, Ordering::Release);
+        if !was_revoked {
+            let _ = self.first_trigger.set(trigger);
+            let now_ns = monotonic_now_ns().unwrap_or(0);
+            let logged_reason = self.fatal_reason().unwrap_or(reason);
+            self.revocation_log.on_epoch_revoked(
+                self.coverage_epoch,
+                rev,
+                logged_reason,
+                trigger,
+                now_ns,
+            );
+        }
         if let Ok(mut guard) = self.pins.try_lock() {
             guard.revoked = true;
             if guard.fatal_reason.is_none() {
@@ -296,6 +319,11 @@ impl ActiveEpoch {
             }
         }
         rev
+    }
+
+    /// Invalidates this epoch using a default `"explicit_invalidate"` trigger label.
+    pub fn invalidate(&self, reason: Invalidation) -> u64 {
+        self.invalidate_with_cause(reason, "explicit_invalidate")
     }
 
     /// Runs `f` while holding the internal pin registry mutex (used by deterministic P1-03
@@ -433,7 +461,10 @@ impl ActiveEpoch {
             let (mut file, _id) = match create_new_private_file(&gen_path, file_len) {
                 Ok(v) => v,
                 Err(err) => {
-                    self.invalidate(Invalidation::IoFailure);
+                    self.invalidate_with_cause(
+                        Invalidation::IoFailure,
+                        "publish_create_generation_file",
+                    );
                     return Err(err);
                 }
             };
@@ -443,7 +474,10 @@ impl ActiveEpoch {
             {
                 drop(file);
                 let _ = fs::remove_file(&gen_path);
-                self.invalidate(Invalidation::IoFailure);
+                self.invalidate_with_cause(
+                    Invalidation::IoFailure,
+                    "publish_write_generation_file",
+                );
                 return Err(PublicationError::Io(err));
             }
             // Ordering: `create_new_private_file` sets 0600 at creation with no later `chmod`;
@@ -451,7 +485,7 @@ impl ActiveEpoch {
             if let Err(err) = grant_consumer_access(AccessTarget::File(&file), self.consumer_uid) {
                 drop(file);
                 let _ = fs::remove_file(&gen_path);
-                self.invalidate(Invalidation::IoFailure);
+                self.invalidate_with_cause(Invalidation::IoFailure, "publish_grant_generation_acl");
                 return Err(err);
             }
             drop(file);
@@ -697,10 +731,22 @@ impl ActiveEpoch {
         current: u64,
         limit: u64,
     ) -> PublicationError {
-        let _ = self.control.invalidate(Invalidation::ResourceLimit);
-        self.revoked.store(true, Ordering::Release);
+        let rev = self.control.invalidate(Invalidation::ResourceLimit);
+        let was_revoked = self.revoked.swap(true, Ordering::AcqRel);
         self.ready.store(false, Ordering::Release);
         self.owner_ready_approved.store(false, Ordering::Release);
+        if !was_revoked {
+            let _ = self.first_trigger.set(resource);
+            let now_ns = monotonic_now_ns().unwrap_or(0);
+            let logged_reason = self.fatal_reason().unwrap_or(Invalidation::ResourceLimit);
+            self.revocation_log.on_epoch_revoked(
+                self.coverage_epoch,
+                rev,
+                logged_reason,
+                resource,
+                now_ns,
+            );
+        }
         guard.revoked = true;
         if guard.fatal_reason.is_none() {
             guard.fatal_reason = self.fatal_reason().or(Some(Invalidation::ResourceLimit));
@@ -759,6 +805,7 @@ pub struct PublicationRegistry {
     ingress_seq: AtomicU64,
     active_epoch_num: AtomicU64,
     active_or_registering: AtomicUsize,
+    revocation_log: Arc<RevocationLogTracker>,
     state: Mutex<RegistryState>,
     test_after_sample_s_hook: Mutex<Option<TestPauseHook>>,
     test_after_admit_seq_hook: Mutex<Option<TestPauseHook>>,
@@ -828,6 +875,7 @@ impl PublicationRegistry {
             ingress_seq: AtomicU64::new(0),
             active_epoch_num: AtomicU64::new(0),
             active_or_registering: AtomicUsize::new(0),
+            revocation_log: Arc::new(RevocationLogTracker::new(config.source.source_uuid)),
             state: Mutex::new(RegistryState {
                 last_epoch: 0,
                 sampled_slot_high: 0,
@@ -898,6 +946,11 @@ impl PublicationRegistry {
     #[must_use]
     pub const fn consumer_uid(&self) -> u32 {
         self.consumer_uid
+    }
+
+    #[must_use]
+    pub const fn revocation_log(&self) -> &Arc<RevocationLogTracker> {
+        &self.revocation_log
     }
 
     #[must_use]
@@ -1116,7 +1169,10 @@ impl PublicationRegistry {
         // Ensure any previous epoch control file is Invalid and move it to retired cleanup (P1-08).
         if let Some(old_epoch) = guard.active_epoch.take() {
             if !old_epoch.is_revoked() {
-                old_epoch.invalidate(Invalidation::CoverageChanged);
+                old_epoch.invalidate_with_cause(
+                    Invalidation::CoverageChanged,
+                    "register_superseded_previous_epoch",
+                );
             }
             guard.retired_epochs.push(old_epoch);
         }
@@ -1197,6 +1253,8 @@ impl PublicationRegistry {
             control,
             budgets,
             pins: Mutex::new(PinRegistryState::new(self.source_digest, negotiated_limits)),
+            revocation_log: Arc::clone(&self.revocation_log),
+            first_trigger: OnceLock::new(),
             revoked: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             owner_ready_approved: AtomicBool::new(false),
@@ -1214,6 +1272,8 @@ impl PublicationRegistry {
         reg_guard.committed = true;
         // Keep active_or_registering at 1 (avoid unbounded growth across re-registrations).
         self.active_or_registering.store(1, Ordering::SeqCst);
+        // Emit one recovery line if the previous epoch was revoked (I2).
+        let _ = self.revocation_log.on_recovered(coverage_epoch);
 
         let ack = RegistrationAck {
             source: self.source,
@@ -1230,8 +1290,13 @@ impl PublicationRegistry {
         })
     }
 
-    /// Invalidates the current active epoch (if any) in strict §2.2.5 order.
-    pub fn invalidate_active(&self, reason: Invalidation) -> Result<(), PublicationError> {
+    /// Invalidates the current active epoch (if any) in strict §2.2.5 order with an explicit
+    /// first-cause trigger label (I2).
+    pub fn invalidate_active_with_cause(
+        &self,
+        reason: Invalidation,
+        trigger: &'static str,
+    ) -> Result<(), PublicationError> {
         let active = {
             let mut guard = self
                 .state
@@ -1246,9 +1311,14 @@ impl PublicationRegistry {
             active
         };
         if let Some(epoch) = active {
-            epoch.invalidate(reason);
+            epoch.invalidate_with_cause(reason, trigger);
         }
         Ok(())
+    }
+
+    /// Invalidates the current active epoch (if any) in strict §2.2.5 order.
+    pub fn invalidate_active(&self, reason: Invalidation) -> Result<(), PublicationError> {
+        self.invalidate_active_with_cause(reason, "registry_invalidate_active")
     }
 
     /// Closes an owner session (explicit `Close` or owner socket disconnect): revokes its epoch.
@@ -1272,7 +1342,7 @@ impl PublicationRegistry {
             }
         };
         if let Some(epoch) = owned_epoch {
-            epoch.invalidate(reason);
+            epoch.invalidate_with_cause(reason, "owner_session_closed");
             Ok(true)
         } else {
             Ok(false)
@@ -1327,8 +1397,10 @@ impl PublicationRegistry {
                 (None, Vec::new())
             }
         };
+        // Flush one summary line if shutting down / reloading while revoked (I2).
+        let _ = self.revocation_log.on_shutdown_or_reload();
         if let Some(epoch) = active {
-            epoch.invalidate(Invalidation::SourceChanged);
+            epoch.invalidate_with_cause(Invalidation::SourceChanged, "producer_shutdown");
             let _ = epoch.cleanup_revoked_files();
         }
         for ep in retired.drain(..) {

@@ -9,6 +9,7 @@ pub mod ingress;
 pub mod producer;
 pub mod protocol;
 pub mod registry;
+pub mod revocation_log;
 
 pub use ingress::{AccountIngress, BankMeta, BorrowedAccount, OwnedAccount, ReconstructionReceipt};
 pub use producer::{

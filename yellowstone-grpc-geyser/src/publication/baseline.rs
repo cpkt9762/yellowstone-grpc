@@ -137,7 +137,10 @@ impl BaselineStore {
             ));
         }
         if batch.ack_digest != epoch.coverage.ack_digest {
-            epoch.invalidate(Invalidation::CoverageChanged);
+            epoch.invalidate_with_cause(
+                Invalidation::CoverageChanged,
+                "baseline_ack_digest_mismatch",
+            );
             return Err((
                 IpcErrorCode::CoverageChanged,
                 "baseline ack_digest does not match active coverage".to_owned(),
@@ -147,7 +150,7 @@ impl BaselineStore {
         let rec = batch.record;
         let expected_batch_id = self.batches.len() as u64;
         if rec.batch_id != expected_batch_id {
-            epoch.invalidate(Invalidation::SourceGap);
+            epoch.invalidate_with_cause(Invalidation::SourceGap, "baseline_batch_id_out_of_order");
             return Err((
                 IpcErrorCode::InvalidRequest,
                 format!(
@@ -157,14 +160,17 @@ impl BaselineStore {
             ));
         }
         if rec.request_offset != 0 || rec.response_offset != 0 {
-            epoch.invalidate(Invalidation::SourceGap);
+            epoch.invalidate_with_cause(Invalidation::SourceGap, "baseline_nonzero_submit_offsets");
             return Err((
                 IpcErrorCode::InvalidRequest,
                 "baseline offsets must be zero on submit".to_owned(),
             ));
         }
         if rec.first_key_index != self.next_key_index || rec.key_count == 0 {
-            epoch.invalidate(Invalidation::SourceGap);
+            epoch.invalidate_with_cause(
+                Invalidation::SourceGap,
+                "baseline_key_slice_non_contiguous_or_empty",
+            );
             return Err((
                 IpcErrorCode::InvalidRequest,
                 "baseline key slice must be contiguous and non-empty".to_owned(),
@@ -174,21 +180,27 @@ impl BaselineStore {
             .first_key_index
             .checked_add(rec.key_count)
             .ok_or_else(|| {
-                epoch.invalidate(Invalidation::ResourceLimit);
+                epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "baseline_key_range_overflow",
+                );
                 (
                     IpcErrorCode::InvalidRequest,
                     "baseline key range overflow".to_owned(),
                 )
             })?;
         if (end_key_index as usize) > epoch.manifest.len() {
-            epoch.invalidate(Invalidation::SourceGap);
+            epoch.invalidate_with_cause(
+                Invalidation::SourceGap,
+                "baseline_key_range_exceeds_manifest",
+            );
             return Err((
                 IpcErrorCode::OutsideManifest,
                 "baseline key range exceeds manifest length".to_owned(),
             ));
         }
         if batch.raw_request.is_empty() || batch.raw_response.is_empty() {
-            epoch.invalidate(Invalidation::SourceGap);
+            epoch.invalidate_with_cause(Invalidation::SourceGap, "baseline_empty_raw_payload");
             return Err((
                 IpcErrorCode::InvalidRequest,
                 "baseline raw request and response must be non-empty".to_owned(),
@@ -197,7 +209,7 @@ impl BaselineStore {
         if rec.request_len != batch.raw_request.len() as u64
             || rec.response_len != batch.raw_response.len() as u64
         {
-            epoch.invalidate(Invalidation::SourceGap);
+            epoch.invalidate_with_cause(Invalidation::SourceGap, "baseline_raw_length_mismatch");
             return Err((
                 IpcErrorCode::InvalidRequest,
                 "baseline raw byte length mismatch".to_owned(),
@@ -206,14 +218,17 @@ impl BaselineStore {
         let calc_req_sha = raw_sha256(&batch.raw_request);
         let calc_resp_sha = raw_sha256(&batch.raw_response);
         if rec.request_sha256 != calc_req_sha || rec.response_sha256 != calc_resp_sha {
-            epoch.invalidate(Invalidation::SourceGap);
+            epoch.invalidate_with_cause(Invalidation::SourceGap, "baseline_raw_sha256_mismatch");
             return Err((
                 IpcErrorCode::InvalidRequest,
                 "baseline raw sha256 mismatch".to_owned(),
             ));
         }
         if rec.context_slot <= epoch.activation_slot_exclusive {
-            epoch.invalidate(Invalidation::CoverageChanged);
+            epoch.invalidate_with_cause(
+                Invalidation::CoverageChanged,
+                "baseline_context_slot_not_after_activation",
+            );
             return Err((
                 IpcErrorCode::InvalidRequest,
                 "baseline context_slot must be > activation_slot_exclusive".to_owned(),
@@ -222,7 +237,10 @@ impl BaselineStore {
 
         // Verify unique Rooted+BlockMeta anchor at context_slot in the same source.
         let Some(root) = bank_mgr.root_for_slot(rec.context_slot) else {
-            epoch.invalidate(Invalidation::ForkUnproven);
+            epoch.invalidate_with_cause(
+                Invalidation::ForkUnproven,
+                "baseline_context_slot_not_rooted",
+            );
             return Err((
                 IpcErrorCode::ForkUnproven,
                 format!(
@@ -236,7 +254,10 @@ impl BaselineStore {
                 .completed((rec.context_slot, rec.resolved_bank_id))
                 .is_none()
         {
-            epoch.invalidate(Invalidation::ForkUnproven);
+            epoch.invalidate_with_cause(
+                Invalidation::ForkUnproven,
+                "baseline_resolved_bank_id_mismatch",
+            );
             return Err((
                 IpcErrorCode::ForkUnproven,
                 "baseline resolved_bank_id does not match unique completed rooted anchor"
@@ -251,7 +272,10 @@ impl BaselineStore {
             .and_then(|v| v.checked_mul(3))
             .and_then(|v| v.checked_add(FIXED_ENTRY_OVERHEAD_BYTES * 8))
             .ok_or_else(|| {
-                epoch.invalidate(Invalidation::ResourceLimit);
+                epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "baseline_decode_scratch_overflow",
+                );
                 (
                     IpcErrorCode::ResourceLimit,
                     "baseline decode scratch overflow".to_owned(),
@@ -262,7 +286,10 @@ impl BaselineStore {
             .publisher_scratch_bytes
             .reserve(scratch_need)
             .map_err(|_| {
-                epoch.invalidate(Invalidation::ResourceLimit);
+                epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "baseline_decode_scratch_budget_exhausted",
+                );
                 (
                     IpcErrorCode::ResourceLimit,
                     "publisher scratch budget exhausted during baseline JSON decode".to_owned(),
@@ -285,7 +312,7 @@ impl BaselineStore {
             } else {
                 Invalidation::SourceConflict
             };
-            epoch.invalidate(reason);
+            epoch.invalidate_with_cause(reason, "baseline_parse_and_validate_rpc_batch");
             (code, msg)
         })?;
 
@@ -307,7 +334,10 @@ impl BaselineStore {
                 })
             })
             .map_err(|_| {
-                epoch.invalidate(Invalidation::ResourceLimit);
+                epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "baseline_decoded_retention_overflow",
+                );
                 (
                     IpcErrorCode::ResourceLimit,
                     "baseline decoded retention overflow".to_owned(),
@@ -318,7 +348,10 @@ impl BaselineStore {
             .retained_delta_bytes
             .reserve(decoded_charge)
             .map_err(|_| {
-                epoch.invalidate(Invalidation::ResourceLimit);
+                epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "baseline_decoded_retained_budget_exhausted",
+                );
                 (
                     IpcErrorCode::ResourceLimit,
                     "retained_delta_bytes exhausted by decoded baseline accounts".to_owned(),
@@ -370,7 +403,10 @@ impl BaselineStore {
             || (self.batches.len() as u32) != expected_batch_count
             || (self.next_key_index as usize) != epoch.manifest.len()
         {
-            epoch.invalidate(Invalidation::SourceGap);
+            epoch.invalidate_with_cause(
+                Invalidation::SourceGap,
+                "bootstrap_incomplete_baseline_batches",
+            );
             return Err((
                 IpcErrorCode::InvalidRequest,
                 "submitted baseline batches do not cover full manifest".to_owned(),
@@ -380,11 +416,17 @@ impl BaselineStore {
         let owned_batches: Vec<OwnedBaselineBatch> =
             self.batches.iter().map(|b| b.batch.clone()).collect();
         let calc_digest = compute_baselines_digest(&owned_batches).map_err(|e| {
-            epoch.invalidate(Invalidation::SourceGap);
+            epoch.invalidate_with_cause(
+                Invalidation::SourceGap,
+                "bootstrap_compute_baselines_digest",
+            );
             (IpcErrorCode::InvalidRequest, e.to_string())
         })?;
         if calc_digest != expected_baseline_digest {
-            epoch.invalidate(Invalidation::SourceConflict);
+            epoch.invalidate_with_cause(
+                Invalidation::SourceConflict,
+                "bootstrap_baseline_digest_mismatch",
+            );
             return Err((
                 IpcErrorCode::InvalidRequest,
                 "baseline_digest mismatch on FinishBaseline".to_owned(),
@@ -451,7 +493,10 @@ impl BaselineStore {
         //   - PathProof nodes (input copy + decoded ValidatedPage copy)
         //   - encoded 4096-aligned generation file bytes
         let baselines_bytes = self.raw_batches_charge().map_err(|_| {
-            epoch.invalidate(Invalidation::ResourceLimit);
+            epoch.invalidate_with_cause(
+                Invalidation::ResourceLimit,
+                "bootstrap_baseline_bytes_overflow",
+            );
             (
                 IpcErrorCode::ResourceLimit,
                 "baseline bytes charge overflow".to_owned(),
@@ -460,7 +505,10 @@ impl BaselineStore {
         let mut path_proof_bytes = FIXED_ENTRY_OVERHEAD_BYTES;
         for &node_key in &path_chain {
             let Some(delta) = bank_mgr.completed(node_key) else {
-                epoch.invalidate(Invalidation::ForkUnproven);
+                epoch.invalidate_with_cause(
+                    Invalidation::ForkUnproven,
+                    "bootstrap_missing_path_node_sizing",
+                );
                 return Err((
                     IpcErrorCode::ForkUnproven,
                     "missing path node during PathProof sizing".to_owned(),
@@ -479,7 +527,10 @@ impl BaselineStore {
                     })
                 })
                 .map_err(|_| {
-                    epoch.invalidate(Invalidation::ResourceLimit);
+                    epoch.invalidate_with_cause(
+                        Invalidation::ResourceLimit,
+                        "bootstrap_path_proof_delta_overflow",
+                    );
                     (
                         IpcErrorCode::ResourceLimit,
                         "path proof size overflow".to_owned(),
@@ -489,7 +540,10 @@ impl BaselineStore {
                 .checked_add(768 + kc_bytes)
                 .and_then(|v| v.checked_add(da_bytes))
                 .ok_or_else(|| {
-                    epoch.invalidate(Invalidation::ResourceLimit);
+                    epoch.invalidate_with_cause(
+                        Invalidation::ResourceLimit,
+                        "bootstrap_path_proof_total_overflow",
+                    );
                     (
                         IpcErrorCode::ResourceLimit,
                         "path proof size overflow".to_owned(),
@@ -516,14 +570,20 @@ impl BaselineStore {
             .and_then(|v| v.checked_add(baselines_bytes))
             .and_then(|v| v.checked_add(path_proof_bytes))
             .ok_or_else(|| {
-                epoch.invalidate(Invalidation::ResourceLimit);
+                epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "bootstrap_file_size_overflow",
+                );
                 (
                     IpcErrorCode::ResourceLimit,
                     "bootstrap file size estimate overflow".to_owned(),
                 )
             })?;
         let encoded_file_est = align4096(raw_file_est).map_err(|_| {
-            epoch.invalidate(Invalidation::ResourceLimit);
+            epoch.invalidate_with_cause(
+                Invalidation::ResourceLimit,
+                "bootstrap_aligned_file_size_overflow",
+            );
             (
                 IpcErrorCode::ResourceLimit,
                 "bootstrap aligned file size overflow".to_owned(),
@@ -541,7 +601,10 @@ impl BaselineStore {
             .and_then(|v| v.checked_add(encoded_file_est))
             .and_then(|v| v.checked_add(fixed_tables))
             .ok_or_else(|| {
-                epoch.invalidate(Invalidation::ResourceLimit);
+                epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "bootstrap_scratch_calculation_overflow",
+                );
                 (
                     IpcErrorCode::ResourceLimit,
                     "bootstrap scratch calculation overflow".to_owned(),
@@ -552,7 +615,10 @@ impl BaselineStore {
             .publisher_scratch_bytes
             .reserve(live_copies_bytes)
             .map_err(|_| {
-                epoch.invalidate(Invalidation::ResourceLimit);
+                epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "bootstrap_scratch_budget_exhausted",
+                );
                 (
                     IpcErrorCode::ResourceLimit,
                     "publisher_scratch_bytes exhausted for BootstrapRoot assembly and encoding"
@@ -572,7 +638,10 @@ impl BaselineStore {
         let mut normalized_accounts = Vec::with_capacity(n);
         for (key_idx, entry) in epoch.manifest.iter().enumerate() {
             let Some((b_slot, mut acc)) = accounts[key_idx].take() else {
-                epoch.invalidate(Invalidation::SourceGap);
+                epoch.invalidate_with_cause(
+                    Invalidation::SourceGap,
+                    "bootstrap_missing_decoded_baseline_account",
+                );
                 return Err((
                     IpcErrorCode::InvalidRequest,
                     "missing decoded baseline account".to_owned(),
@@ -599,7 +668,10 @@ impl BaselineStore {
                     continue;
                 }
                 let Some(delta) = bank_mgr.completed(node_key) else {
-                    epoch.invalidate(Invalidation::ForkUnproven);
+                    epoch.invalidate_with_cause(
+                        Invalidation::ForkUnproven,
+                        "bootstrap_missing_node_delta_folding",
+                    );
                     return Err((
                         IpcErrorCode::ForkUnproven,
                         "missing node delta along normalization chain".to_owned(),
@@ -611,7 +683,10 @@ impl BaselineStore {
                         .delta_accounts
                         .binary_search_by_key(&entry.key, |a| a.record.key)
                     else {
-                        epoch.invalidate(Invalidation::SourceGap);
+                        epoch.invalidate_with_cause(
+                            Invalidation::SourceGap,
+                            "bootstrap_delta_missing_declared_key",
+                        );
                         return Err((
                             IpcErrorCode::SourceGap,
                             "delta missing key declared in KeyCount64".to_owned(),
@@ -621,7 +696,10 @@ impl BaselineStore {
                     updated.record.covered_observed_seq = kc.last_ingress_seq;
                     acc = updated;
                 } else if kc.retained != 0 {
-                    epoch.invalidate(Invalidation::SourceGap);
+                    epoch.invalidate_with_cause(
+                        Invalidation::SourceGap,
+                        "bootstrap_nonzero_retained_with_zero_admitted",
+                    );
                     return Err((
                         IpcErrorCode::SourceGap,
                         "non-zero retained count with zero admitted count".to_owned(),
@@ -632,7 +710,10 @@ impl BaselineStore {
             if entry.presence_policy == PresencePolicy::MustPresent
                 && acc.record.state != AccountState::Present
             {
-                epoch.invalidate(Invalidation::SourceConflict);
+                epoch.invalidate_with_cause(
+                    Invalidation::SourceConflict,
+                    "bootstrap_must_present_key_absent",
+                );
                 return Err((
                     IpcErrorCode::InvalidPublication,
                     "MustPresent manifest key is Absent after baseline normalization".to_owned(),
@@ -645,7 +726,10 @@ impl BaselineStore {
         let mut path_nodes = Vec::with_capacity(path_chain.len());
         for &node_key in &path_chain {
             let Some(delta) = bank_mgr.completed(node_key) else {
-                epoch.invalidate(Invalidation::ForkUnproven);
+                epoch.invalidate_with_cause(
+                    Invalidation::ForkUnproven,
+                    "bootstrap_missing_path_node_assembly",
+                );
                 return Err((
                     IpcErrorCode::ForkUnproven,
                     "missing path node during PathProof assembly".to_owned(),
@@ -703,7 +787,10 @@ impl BaselineStore {
             &epoch.limits,
         )
         .map_err(|err| {
-            epoch.invalidate(invalidation_for_pub_err(&err));
+            epoch.invalidate_with_cause(
+                invalidation_for_pub_err(&err),
+                "bootstrap_verified_completion",
+            );
             map_pub_err_to_ipc(err)
         })?;
 
@@ -726,7 +813,10 @@ impl BaselineStore {
                 })
             })
             .map_err(|_| {
-                epoch.invalidate(Invalidation::ResourceLimit);
+                epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "bootstrap_published_head_retention_overflow",
+                );
                 (
                     IpcErrorCode::ResourceLimit,
                     "published head account retention overflow".to_owned(),
@@ -737,7 +827,10 @@ impl BaselineStore {
             .retained_delta_bytes
             .reserve(retained_head_bytes)
             .map_err(|_| {
-                epoch.invalidate(Invalidation::ResourceLimit);
+                epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "bootstrap_published_head_retained_budget_exhausted",
+                );
                 (
                     IpcErrorCode::ResourceLimit,
                     "retained_delta_bytes exhausted by published head accounts".to_owned(),
@@ -769,7 +862,10 @@ impl BaselineStore {
         };
 
         let verified = VerifiedPublication::verify(inputs).map_err(|err| {
-            epoch.invalidate(invalidation_for_pub_err(&err));
+            epoch.invalidate_with_cause(
+                invalidation_for_pub_err(&err),
+                "bootstrap_verified_publication",
+            );
             map_pub_err_to_ipc(err)
         })?;
 

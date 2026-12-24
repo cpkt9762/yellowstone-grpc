@@ -43,6 +43,7 @@ use crate::publication::registry::{
     ActiveEpoch, PublicationRegistry, PublicationRegistryConfig, RegisterManifest,
     RegisteredEpochBundle, RegistrationAck,
 };
+use crate::publication::revocation_log::{CallbackErrorKind, CallbackLogOutcome};
 
 /// Timing knobs for the producer loop (spec §2.1.6 defaults; overridable in tests).
 #[derive(Debug, Clone, Copy)]
@@ -281,7 +282,10 @@ impl PublicationProducer {
         let raw_ticket = match epoch.budgets.baseline_raw_bytes.reserve(raw_charge) {
             Ok(t) => t,
             Err(err) => {
-                epoch.invalidate(Invalidation::ResourceLimit);
+                epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "submit_baseline_raw_budget_exhausted",
+                );
                 return Err(err);
             }
         };
@@ -336,6 +340,26 @@ impl PublicationProducer {
 
     pub fn invalidate(&self, reason: Invalidation) -> Result<(), PublicationError> {
         self.registry.invalidate_active(reason)
+    }
+
+    pub fn invalidate_with_cause(
+        &self,
+        reason: Invalidation,
+        trigger: &'static str,
+    ) -> Result<(), PublicationError> {
+        self.registry.invalidate_active_with_cause(reason, trigger)
+    }
+
+    /// Lock-free callback error reporting with post-revocation WARN suppression and 60s summary (I2).
+    pub fn report_callback_error(
+        &self,
+        kind: CallbackErrorKind,
+        err: &PublicationError,
+        now_mono_ns: u64,
+    ) -> CallbackLogOutcome {
+        self.registry
+            .revocation_log()
+            .report_callback_error(kind, err, now_mono_ns)
     }
 
     // -----------------------------------------------------------------------
@@ -776,7 +800,10 @@ fn read_monotonic_or_fail(epoch: &ActiveEpoch) -> Option<u64> {
     match monotonic_now_ns() {
         Ok(now) => Some(now),
         Err(_) => {
-            epoch.invalidate(Invalidation::SourceUnhealthy);
+            epoch.invalidate_with_cause(
+                Invalidation::SourceUnhealthy,
+                "worker_monotonic_clock_read",
+            );
             None
         }
     }
@@ -816,6 +843,9 @@ fn run_producer_worker(
                         st.epoch.update_heartbeat(now);
                     }
                     st.last_heartbeat_ns = now;
+                }
+                if st.epoch.is_revoked() {
+                    let _ = registry.revocation_log().maybe_emit_periodic_summary(now);
                 }
                 let _ = st.bank_mgr.poll_pending_and_deadlines(now);
                 try_publish_descendants(&registry, st);
@@ -950,7 +980,10 @@ fn handle_worker_command(
             let now = match monotonic_now_ns() {
                 Ok(ts) => ts,
                 Err(_) => {
-                    epoch.invalidate(Invalidation::SourceUnhealthy);
+                    epoch.invalidate_with_cause(
+                        Invalidation::SourceUnhealthy,
+                        "install_epoch_monotonic_clock_read",
+                    );
                     epoch.control_snapshot().heartbeat_mono_ns
                 }
             };
@@ -1153,7 +1186,10 @@ fn finish_baseline_in_worker(
         return Err((IpcErrorCode::from(reason), "epoch revoked".to_owned()));
     }
     if ack_digest != st.epoch.coverage.ack_digest {
-        st.epoch.invalidate(Invalidation::CoverageChanged);
+        st.epoch.invalidate_with_cause(
+            Invalidation::CoverageChanged,
+            "finish_baseline_ack_digest_mismatch",
+        );
         return Err((
             IpcErrorCode::CoverageChanged,
             "ack_digest mismatch".to_owned(),
@@ -1174,7 +1210,10 @@ fn finish_baseline_in_worker(
     };
 
     let now_mono_ns = monotonic_now_ns().map_err(|_| {
-        st.epoch.invalidate(Invalidation::SourceUnhealthy);
+        st.epoch.invalidate_with_cause(
+            Invalidation::SourceUnhealthy,
+            "finish_baseline_monotonic_clock_read",
+        );
         (
             IpcErrorCode::SourceUnhealthy,
             "monotonic clock read failed".to_owned(),
@@ -1274,7 +1313,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
         }
         if children.len() > 1 {
             // Multiple competing child banks at the next step: never guess (§2.2.5).
-            st.epoch.invalidate(Invalidation::ForkUnproven);
+            st.epoch.invalidate_with_cause(
+                Invalidation::ForkUnproven,
+                "descendant_multiple_competing_children",
+            );
             return;
         }
         let child_key = children[0];
@@ -1298,12 +1340,18 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                     .delta_accounts
                     .binary_search_by_key(&entry.key, |a| a.record.key)
                 else {
-                    st.epoch.invalidate(Invalidation::SourceGap);
+                    st.epoch.invalidate_with_cause(
+                        Invalidation::SourceGap,
+                        "descendant_delta_missing_declared_key_sizing",
+                    );
                     return;
                 };
                 let d_len = child_delta.delta_accounts[pos].data.len();
                 let Ok(c) = account_payload_charge(d_len) else {
-                    st.epoch.invalidate(Invalidation::ResourceLimit);
+                    st.epoch.invalidate_with_cause(
+                        Invalidation::ResourceLimit,
+                        "descendant_changed_account_charge_overflow",
+                    );
                     return;
                 };
                 let Ok(ret_c) = vec_capacity_charge(
@@ -1311,7 +1359,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                     (std::mem::size_of::<OwnedAccountRecord>() as u64)
                         .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES),
                 ) else {
-                    st.epoch.invalidate(Invalidation::ResourceLimit);
+                    st.epoch.invalidate_with_cause(
+                        Invalidation::ResourceLimit,
+                        "descendant_changed_retained_charge_overflow",
+                    );
                     return;
                 };
                 next_accounts_bytes = next_accounts_bytes.saturating_add(c);
@@ -1320,7 +1371,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             } else {
                 let a = &head.accounts[idx];
                 let Ok(c) = account_payload_charge(a.data.len()) else {
-                    st.epoch.invalidate(Invalidation::ResourceLimit);
+                    st.epoch.invalidate_with_cause(
+                        Invalidation::ResourceLimit,
+                        "descendant_unchanged_account_charge_overflow",
+                    );
                     return;
                 };
                 let Ok(ret_c) = vec_capacity_charge(
@@ -1328,7 +1382,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                     (std::mem::size_of::<OwnedAccountRecord>() as u64)
                         .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES),
                 ) else {
-                    st.epoch.invalidate(Invalidation::ResourceLimit);
+                    st.epoch.invalidate_with_cause(
+                        Invalidation::ResourceLimit,
+                        "descendant_unchanged_retained_charge_overflow",
+                    );
                     return;
                 };
                 next_accounts_bytes = next_accounts_bytes.saturating_add(c);
@@ -1336,7 +1393,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             }
         }
         let Ok(baselines_bytes) = st.baseline.raw_batches_charge() else {
-            st.epoch.invalidate(Invalidation::ResourceLimit);
+            st.epoch.invalidate_with_cause(
+                Invalidation::ResourceLimit,
+                "descendant_baselines_bytes_overflow",
+            );
             return;
         };
         let fixed_tables = 2048u64
@@ -1346,7 +1406,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             .saturating_add(next_accounts_bytes)
             .saturating_add(baselines_bytes);
         let Ok(encoded_file_est) = align4096(raw_file_est) else {
-            st.epoch.invalidate(Invalidation::ResourceLimit);
+            st.epoch.invalidate_with_cause(
+                Invalidation::ResourceLimit,
+                "descendant_aligned_file_size_overflow",
+            );
             return;
         };
         let Some(scratch_est) = next_accounts_bytes
@@ -1356,7 +1419,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             .and_then(|v| v.checked_add(changed_delta_bytes))
             .and_then(|v| v.checked_add(fixed_tables))
         else {
-            st.epoch.invalidate(Invalidation::ResourceLimit);
+            st.epoch.invalidate_with_cause(
+                Invalidation::ResourceLimit,
+                "descendant_scratch_calculation_overflow",
+            );
             return;
         };
         let Ok(_scratch) = st
@@ -1365,7 +1431,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             .publisher_scratch_bytes
             .reserve(scratch_est)
         else {
-            st.epoch.invalidate(Invalidation::ResourceLimit);
+            st.epoch.invalidate_with_cause(
+                Invalidation::ResourceLimit,
+                "descendant_scratch_budget_exhausted",
+            );
             return;
         };
 
@@ -1380,7 +1449,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                     .delta_accounts
                     .binary_search_by_key(&entry.key, |a| a.record.key)
                 else {
-                    st.epoch.invalidate(Invalidation::SourceGap);
+                    st.epoch.invalidate_with_cause(
+                        Invalidation::SourceGap,
+                        "descendant_delta_missing_declared_key_build",
+                    );
                     return;
                 };
                 let mut updated = child_delta.delta_accounts[pos].clone();
@@ -1395,7 +1467,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
         }
 
         let Some(next_gen) = head.generation.checked_add(1) else {
-            st.epoch.invalidate(Invalidation::ResourceLimit);
+            st.epoch.invalidate_with_cause(
+                Invalidation::ResourceLimit,
+                "descendant_generation_overflow",
+            );
             return;
         };
         let snap = st.epoch.control_snapshot();
@@ -1436,7 +1511,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
         ) {
             Ok(c) => c,
             Err(err) => {
-                st.epoch.invalidate(invalidation_for_pub_err(&err));
+                st.epoch.invalidate_with_cause(
+                    invalidation_for_pub_err(&err),
+                    "descendant_verified_completion",
+                );
                 return;
             }
         };
@@ -1467,7 +1545,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
         let verified = match VerifiedPublication::verify(inputs) {
             Ok(v) => v,
             Err(err) => {
-                st.epoch.invalidate(invalidation_for_pub_err(&err));
+                st.epoch.invalidate_with_cause(
+                    invalidation_for_pub_err(&err),
+                    "descendant_verified_publication",
+                );
                 return;
             }
         };
@@ -1475,7 +1556,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
             Ok(id) => id,
             Err(err) => {
                 if !st.epoch.is_revoked() {
-                    st.epoch.invalidate(invalidation_for_pub_err(&err));
+                    st.epoch.invalidate_with_cause(
+                        invalidation_for_pub_err(&err),
+                        "descendant_publish_verified",
+                    );
                 }
                 return;
             }
@@ -1490,7 +1574,10 @@ fn try_publish_descendants(registry: &PublicationRegistry, st: &mut WorkerEpochS
                     .grow(next_retained_head_bytes - old_amt)
                     .is_err()
             {
-                st.epoch.invalidate(Invalidation::ResourceLimit);
+                st.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "descendant_retained_head_grow_exhausted",
+                );
                 return;
             }
             let old_accounts = std::mem::replace(&mut head_mut.accounts, next_shared_accounts);

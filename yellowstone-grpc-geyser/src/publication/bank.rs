@@ -573,21 +573,30 @@ impl BankManager {
         if earliest_obs > 0
             && now_mono_ns.saturating_sub(earliest_obs) >= self.completion_deadline_ns
         {
-            return Err(self.fail_epoch(Invalidation::CompletionTimeout));
+            return Err(self.fail_epoch(
+                Invalidation::CompletionTimeout,
+                "bank_completion_deadline_exceeded",
+            ));
         }
         if let Some(gate) = gate {
             let fenced_at = gate.fenced_mono_ns();
             if fenced_at > 0 {
                 if gate.active_guards() > 0 {
                     if now_mono_ns.saturating_sub(fenced_at) >= self.fence_drain_deadline_ns {
-                        return Err(self.fail_epoch(Invalidation::CompletionTimeout));
+                        return Err(self.fail_epoch(
+                            Invalidation::CompletionTimeout,
+                            "bank_fence_drain_active_deadline_exceeded",
+                        ));
                     }
                 } else {
                     let drained_at = gate.drained_mono_ns();
                     if drained_at > 0
                         && drained_at.saturating_sub(fenced_at) >= self.fence_drain_deadline_ns
                     {
-                        return Err(self.fail_epoch(Invalidation::CompletionTimeout));
+                        return Err(self.fail_epoch(
+                            Invalidation::CompletionTimeout,
+                            "bank_fence_drain_elapsed_deadline_exceeded",
+                        ));
                     }
                 }
             }
@@ -595,8 +604,8 @@ impl BankManager {
         Ok(())
     }
 
-    fn fail_epoch(&self, reason: Invalidation) -> PublicationError {
-        let rev = self.epoch.invalidate(reason);
+    fn fail_epoch(&self, reason: Invalidation, trigger: &'static str) -> PublicationError {
+        let rev = self.epoch.invalidate_with_cause(reason, trigger);
         PublicationError::Revoked {
             reason,
             revocation_epoch: rev,
@@ -605,10 +614,10 @@ impl BankManager {
 
     fn check_data_not_late_or_retired(&mut self, key: BankKey) -> Result<bool, PublicationError> {
         if key.0 < self.gc_floor_slot {
-            return Err(self.fail_epoch(Invalidation::LateData));
+            return Err(self.fail_epoch(Invalidation::LateData, "bank_slot_below_gc_floor"));
         }
         if self.sealed_banks.contains(&key) {
-            return Err(self.fail_epoch(Invalidation::LateData));
+            return Err(self.fail_epoch(Invalidation::LateData, "bank_already_sealed"));
         }
         if self.retired.contains_key(&key) || self.dead_slots.contains(&key.0) {
             return Ok(false);
@@ -643,7 +652,10 @@ impl BankManager {
                 let pending_ticket = match self.epoch.budgets.pending_banks.reserve(1) {
                     Ok(t) => t,
                     Err(_) => {
-                        let rev = self.epoch.invalidate(Invalidation::ResourceLimit);
+                        let rev = self.epoch.invalidate_with_cause(
+                            Invalidation::ResourceLimit,
+                            "pending_banks_budget_exhausted",
+                        );
                         return Err(PublicationError::Revoked {
                             reason: Invalidation::ResourceLimit,
                             revocation_epoch: rev,
@@ -656,7 +668,10 @@ impl BankManager {
                 {
                     Ok(t) => t,
                     Err(_) => {
-                        let rev = self.epoch.invalidate(Invalidation::ResourceLimit);
+                        let rev = self.epoch.invalidate_with_cause(
+                            Invalidation::ResourceLimit,
+                            "pending_bank_init_delta_budget_exhausted",
+                        );
                         return Err(PublicationError::Revoked {
                             reason: Invalidation::ResourceLimit,
                             revocation_epoch: rev,
@@ -664,7 +679,10 @@ impl BankManager {
                     }
                 };
                 if init_bytes > self.epoch.budgets.per_bank_delta_cap {
-                    let rev = self.epoch.invalidate(Invalidation::ResourceLimit);
+                    let rev = self.epoch.invalidate_with_cause(
+                        Invalidation::ResourceLimit,
+                        "pending_bank_init_exceeds_per_bank_cap",
+                    );
                     return Err(PublicationError::Revoked {
                         reason: Invalidation::ResourceLimit,
                         revocation_epoch: rev,
@@ -720,13 +738,19 @@ impl BankManager {
         let result = {
             let acc = self.get_or_create_pending(bank_key, account_mono)?;
             if acc.account_events.contains_key(&account_seq) {
-                Err(Invalidation::SourceConflict)
+                Err((
+                    Invalidation::SourceConflict,
+                    "duplicate_account_ingress_seq",
+                ))
             } else {
                 let id_key = (account_key, account_wv);
                 let mut is_duplicate = false;
                 let shared_rec = if let Some(prev) = acc.identities.get(&id_key).map(Arc::clone) {
                     if !accounts_identically_equal(&prev, &owned_rec.owned) {
-                        return Err(self.fail_epoch(Invalidation::SourceConflict));
+                        return Err(self.fail_epoch(
+                            Invalidation::SourceConflict,
+                            "conflicting_account_write_version_payload",
+                        ));
                     }
                     is_duplicate = true;
                     // Duplicate callback shares the existing Arc payload; charge only the event node.
@@ -734,7 +758,10 @@ impl BankManager {
                         .charge_delta(FIXED_ENTRY_OVERHEAD_BYTES, per_bank_cap)
                         .is_err()
                     {
-                        return Err(self.fail_epoch(Invalidation::ResourceLimit));
+                        return Err(self.fail_epoch(
+                            Invalidation::ResourceLimit,
+                            "duplicate_account_delta_budget_exhausted",
+                        ));
                     }
                     prev
                 } else {
@@ -742,7 +769,10 @@ impl BankManager {
                     // entries once, then share one Arc across identities, selected_by_key, and
                     // account_events (P1-07).
                     if acc.charge_delta(new_identity_charge, per_bank_cap).is_err() {
-                        return Err(self.fail_epoch(Invalidation::ResourceLimit));
+                        return Err(self.fail_epoch(
+                            Invalidation::ResourceLimit,
+                            "new_account_delta_budget_exhausted",
+                        ));
                     }
                     let shared = Arc::new(owned_rec.owned);
                     acc.identities.insert(id_key, Arc::clone(&shared));
@@ -787,14 +817,17 @@ impl BankManager {
                     },
                 );
                 if (acc.account_events.len() as u64) > max_bank_callbacks {
-                    Err(Invalidation::ResourceLimit)
+                    Err((
+                        Invalidation::ResourceLimit,
+                        "bank_account_callbacks_limit_exceeded",
+                    ))
                 } else {
                     Ok(())
                 }
             }
         };
-        if let Err(reason) = result {
-            return Err(self.fail_epoch(reason));
+        if let Err((reason, trigger)) = result {
+            return Err(self.fail_epoch(reason, trigger));
         }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(account_mono))
     }
@@ -822,7 +855,9 @@ impl BankManager {
             }
         };
         if conflict {
-            return Err(self.fail_epoch(Invalidation::SourceConflict));
+            return Err(
+                self.fail_epoch(Invalidation::SourceConflict, "created_bank_parent_conflict")
+            );
         }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(callback_mono_ns))
     }
@@ -841,7 +876,10 @@ impl BankManager {
             // Own Processed already arrived before seal; duplicate/contradicting Processed is conflict.
             if let Some(done) = self.completed.get(&bank_key) {
                 if parent_slot.is_some_and(|p| p != done.bank.parent_slot) {
-                    return Err(self.fail_epoch(Invalidation::SourceConflict));
+                    return Err(self.fail_epoch(
+                        Invalidation::SourceConflict,
+                        "sealed_bank_processed_parent_conflict",
+                    ));
                 }
             }
             return Ok(Vec::new());
@@ -859,7 +897,10 @@ impl BankManager {
             }
         };
         if conflict {
-            return Err(self.fail_epoch(Invalidation::SourceConflict));
+            return Err(self.fail_epoch(
+                Invalidation::SourceConflict,
+                "processed_bank_parent_conflict",
+            ));
         }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(callback_mono_ns))
     }
@@ -879,10 +920,16 @@ impl BankManager {
         if let Some(&(pub_bid, pub_hash)) = self.published_by_slot.get(&meta.slot) {
             if pub_bid == meta.bank_id {
                 if pub_hash != meta.last_blockhash {
-                    return Err(self.fail_epoch(Invalidation::SourceConflict));
+                    return Err(self.fail_epoch(
+                        Invalidation::SourceConflict,
+                        "published_bank_blockhash_conflict",
+                    ));
                 }
             } else {
-                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "competing_bank_blockmeta_at_published_slot",
+                ));
             }
         }
         if self
@@ -891,26 +938,32 @@ impl BankManager {
             .chain(self.normalization_chain.iter())
             .any(|&(s, b)| s == meta.slot && b != meta.bank_id)
         {
-            return Err(self.fail_epoch(Invalidation::ForkUnproven));
+            return Err(self.fail_epoch(
+                Invalidation::ForkUnproven,
+                "competing_bank_blockmeta_at_normalization_slot",
+            ));
         }
         let err = {
             let acc = self.get_or_create_pending(bank_key, meta.callback_mono_ns)?;
             if acc.blockmeta.is_some() {
-                Some(Invalidation::LateData)
+                Some((Invalidation::LateData, "duplicate_blockmeta_for_bank"))
             } else {
                 acc.blockmeta = Some((meta, account_fence_seq));
                 // Immediately check whether already-received transactions/entries exceed expected.
                 if (acc.transactions.len() as u64) > meta.executed_transaction_count
                     || (acc.entries.len() as u64) > meta.entries_count
                 {
-                    Some(Invalidation::SourceConflict)
+                    Some((
+                        Invalidation::SourceConflict,
+                        "blockmeta_observed_tx_or_entry_exceeds_expected",
+                    ))
                 } else {
                     None
                 }
             }
         };
-        if let Some(reason) = err {
-            return Err(self.fail_epoch(reason));
+        if let Some((reason, trigger)) = err {
+            return Err(self.fail_epoch(reason, trigger));
         }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(meta.callback_mono_ns))
     }
@@ -938,7 +991,10 @@ impl BankManager {
             }
         };
         if conflict {
-            return Err(self.fail_epoch(Invalidation::SourceConflict));
+            return Err(self.fail_epoch(
+                Invalidation::SourceConflict,
+                "duplicate_block_footer_for_bank",
+            ));
         }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(callback_mono_ns))
     }
@@ -966,10 +1022,16 @@ impl BankManager {
                 .charge_delta(FIXED_ENTRY_OVERHEAD_BYTES, per_bank_cap)
                 .is_err()
             {
-                Some(Invalidation::ResourceLimit)
+                Some((
+                    Invalidation::ResourceLimit,
+                    "transaction_delta_budget_exhausted",
+                ))
             } else if acc.transactions.contains_key(&index) || !acc.tx_signatures.insert(signature)
             {
-                Some(Invalidation::SourceConflict)
+                Some((
+                    Invalidation::SourceConflict,
+                    "duplicate_transaction_index_or_signature",
+                ))
             } else {
                 acc.transactions.insert(
                     index,
@@ -981,18 +1043,24 @@ impl BankManager {
                 );
                 let count = acc.transactions.len() as u64;
                 if count > max_txs {
-                    Some(Invalidation::ResourceLimit)
+                    Some((
+                        Invalidation::ResourceLimit,
+                        "bank_transactions_limit_exceeded",
+                    ))
                 } else if acc.blockmeta.is_some_and(|(m, _)| {
                     count > m.executed_transaction_count || index >= m.executed_transaction_count
                 }) {
-                    Some(Invalidation::SourceConflict)
+                    Some((
+                        Invalidation::SourceConflict,
+                        "transaction_exceeds_blockmeta_count",
+                    ))
                 } else {
                     None
                 }
             }
         };
-        if let Some(reason) = err {
-            return Err(self.fail_epoch(reason));
+        if let Some((reason, trigger)) = err {
+            return Err(self.fail_epoch(reason, trigger));
         }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns)
     }
@@ -1021,7 +1089,7 @@ impl BankManager {
                 .charge_delta(FIXED_ENTRY_OVERHEAD_BYTES, per_bank_cap)
                 .is_err()
             {
-                Some(Invalidation::ResourceLimit)
+                Some((Invalidation::ResourceLimit, "entry_delta_budget_exhausted"))
             } else if acc
                 .entries
                 .insert(
@@ -1035,23 +1103,26 @@ impl BankManager {
                 )
                 .is_some()
             {
-                Some(Invalidation::SourceConflict)
+                Some((Invalidation::SourceConflict, "duplicate_entry_index"))
             } else {
                 let count = acc.entries.len() as u64;
                 if count > max_entries {
-                    Some(Invalidation::ResourceLimit)
+                    Some((Invalidation::ResourceLimit, "bank_entries_limit_exceeded"))
                 } else if acc
                     .blockmeta
                     .is_some_and(|(m, _)| count > m.entries_count || index >= m.entries_count)
                 {
-                    Some(Invalidation::SourceConflict)
+                    Some((
+                        Invalidation::SourceConflict,
+                        "entry_exceeds_blockmeta_count",
+                    ))
                 } else {
                     None
                 }
             }
         };
-        if let Some(reason) = err {
-            return Err(self.fail_epoch(reason));
+        if let Some((reason, trigger)) = err {
+            return Err(self.fail_epoch(reason, trigger));
         }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns)
     }
@@ -1063,7 +1134,10 @@ impl BankManager {
     ) -> Result<Vec<BankKey>, PublicationError> {
         let bank_key = (receipt.slot, receipt.bank_id);
         if self.sealed_banks.contains(&bank_key) {
-            return Err(self.fail_epoch(Invalidation::LateData));
+            return Err(self.fail_epoch(
+                Invalidation::LateData,
+                "reconstruction_receipt_after_bank_sealed",
+            ));
         }
         if !self.check_data_not_late_or_retired(bank_key)? {
             return Ok(Vec::new());
@@ -1071,14 +1145,17 @@ impl BankManager {
         let err = {
             let acc = self.get_or_create_pending(bank_key, now_mono_ns)?;
             if acc.receipt.is_some() {
-                Some(Invalidation::SourceConflict)
+                Some((
+                    Invalidation::SourceConflict,
+                    "duplicate_reconstruction_receipt",
+                ))
             } else {
                 acc.receipt = Some(receipt);
                 None
             }
         };
-        if let Some(reason) = err {
-            return Err(self.fail_epoch(reason));
+        if let Some((reason, trigger)) = err {
+            return Err(self.fail_epoch(reason, trigger));
         }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns)
     }
@@ -1092,7 +1169,10 @@ impl BankManager {
     ) -> Result<(), PublicationError> {
         if let Some(&existing) = self.authoritative_by_slot.get(&slot) {
             if existing != bank_id {
-                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "conflicting_confirmed_authoritative_bank",
+                ));
             }
         } else {
             self.authoritative_by_slot.insert(slot, bank_id);
@@ -1107,7 +1187,10 @@ impl BankManager {
             .iter()
             .any(|&(s, b)| s == slot && b != bank_id);
         if published_loser || baseline_loser {
-            return Err(self.fail_epoch(Invalidation::ForkSuperseded));
+            return Err(self.fail_epoch(
+                Invalidation::ForkSuperseded,
+                "confirmed_bank_superseded_published_or_baseline_chain",
+            ));
         }
         // Retire unpublished sibling losers at this slot.
         let losers: Vec<BankKey> = self
@@ -1132,7 +1215,10 @@ impl BankManager {
     ) -> Result<(), PublicationError> {
         if let Some(&existing) = self.authoritative_by_slot.get(&slot) {
             if existing != bank_id {
-                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "conflicting_rooted_authoritative_bank",
+                ));
             }
         } else {
             self.authoritative_by_slot.insert(slot, bank_id);
@@ -1143,12 +1229,20 @@ impl BankManager {
                     && parent_slot.is_some()
                     && existing.parent_slot != parent_slot)
             {
-                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "conflicting_root_record_at_slot",
+                ));
             }
         } else {
             let entry_ticket = match self.epoch.budgets.root_retired_entries.reserve(1) {
                 Ok(t) => t,
-                Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+                Err(_) => {
+                    return Err(self.fail_epoch(
+                        Invalidation::ResourceLimit,
+                        "root_retired_entries_budget_exhausted_on_root",
+                    ));
+                }
             };
             self.roots.insert(
                 slot,
@@ -1172,7 +1266,10 @@ impl BankManager {
             .iter()
             .any(|&bk| is_abandoned(&self.roots, bk));
         if published_abandoned || baseline_abandoned {
-            return Err(self.fail_epoch(Invalidation::ForkSuperseded));
+            return Err(self.fail_epoch(
+                Invalidation::ForkSuperseded,
+                "rooted_bank_abandoned_published_or_baseline_chain",
+            ));
         }
 
         // Immediately retire provably abandoned unpublished pending/completed banks (§2.2.4 / §2.2.5).
@@ -1264,7 +1361,10 @@ impl BankManager {
         // invalidate the epoch immediately (P1-05).
         let proven_unrelated = !affects_chain && self.is_slot_proven_unrelated_to_published(slot);
         if !proven_unrelated {
-            return Err(self.fail_epoch(Invalidation::DeadFork));
+            return Err(self.fail_epoch(
+                Invalidation::DeadFork,
+                "dead_slot_not_proven_unrelated_to_published",
+            ));
         }
 
         for bk in affected_banks {
@@ -1277,7 +1377,10 @@ impl BankManager {
         let target = (slot, cleared_bank_id);
         let ancestors = self.collect_published_and_baseline_ancestors();
         if ancestors.contains(&target) {
-            return Err(self.fail_epoch(Invalidation::ClearedBank));
+            return Err(self.fail_epoch(
+                Invalidation::ClearedBank,
+                "cleared_bank_in_published_or_baseline_ancestors",
+            ));
         }
         self.retire_bank_and_descendants(target, RetiredReason::Cleared)?;
         Ok(())
@@ -1350,7 +1453,12 @@ impl BankManager {
         if !self.retired.contains_key(&key) {
             let entry_ticket = match self.epoch.budgets.root_retired_entries.reserve(1) {
                 Ok(t) => t,
-                Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+                Err(_) => {
+                    return Err(self.fail_epoch(
+                        Invalidation::ResourceLimit,
+                        "root_retired_entries_budget_exhausted_on_retire",
+                    ));
+                }
             };
             self.retired.insert(
                 key,
@@ -1503,15 +1611,20 @@ impl BankManager {
             || processed_parent.is_some_and(|p| p != meta.parent_slot)
             || receipt.parent_slot != meta.parent_slot
         {
-            return Err(self.fail_epoch(Invalidation::SourceConflict));
+            return Err(self.fail_epoch(
+                Invalidation::SourceConflict,
+                "bank_parent_slot_mismatch_across_callbacks",
+            ));
         }
 
         // 2. Check independent account gate closure, active guard drain, and per-key counts.
         let Some(gate) = self.intake.get_gate(key.0, key.1) else {
-            return Err(self.fail_epoch(Invalidation::SourceGap));
+            return Err(self.fail_epoch(Invalidation::SourceGap, "missing_account_gate_on_seal"));
         };
         if gate.has_late_account() {
-            return Err(self.fail_epoch(Invalidation::LateData));
+            return Err(
+                self.fail_epoch(Invalidation::LateData, "late_account_observed_after_fence")
+            );
         }
         if !gate.is_drained() {
             // Account gate closed, but in-flight account guards have not finished committing yet.
@@ -1524,7 +1637,10 @@ impl BankManager {
             // If gate is drained and all events are still queued on intake channel, wait for
             // intake drain unless per-key counts exceed admitted. If admitted < retained -> conflict.
             if retained_total > admitted_total {
-                return Err(self.fail_epoch(Invalidation::SourceGap));
+                return Err(self.fail_epoch(
+                    Invalidation::SourceGap,
+                    "retained_account_events_exceed_admitted_total",
+                ));
             }
             return Ok(None);
         }
@@ -1534,11 +1650,14 @@ impl BankManager {
             let adm = gate.per_key_admitted(i);
             let ret = acc.per_key_retained[i];
             if adm != ret {
-                return Err(self.fail_epoch(Invalidation::SourceGap));
+                return Err(self.fail_epoch(
+                    Invalidation::SourceGap,
+                    "per_key_admitted_retained_count_mismatch",
+                ));
             }
-            per_key_sum = per_key_sum
-                .checked_add(ret)
-                .ok_or_else(|| self.fail_epoch(Invalidation::ResourceLimit))?;
+            per_key_sum = per_key_sum.checked_add(ret).ok_or_else(|| {
+                self.fail_epoch(Invalidation::ResourceLimit, "per_key_retained_sum_overflow")
+            })?;
         }
         if per_key_sum != retained_total
             || acc
@@ -1546,7 +1665,9 @@ impl BankManager {
                 .checked_add(acc.null_callbacks)
                 .is_none_or(|s| s != retained_total)
         {
-            return Err(self.fail_epoch(Invalidation::SourceGap));
+            return Err(
+                self.fail_epoch(Invalidation::SourceGap, "account_callback_totals_mismatch")
+            );
         }
 
         // 3. Verify 4 must-have sysvars & Alpenglow footer readiness across LS and reconstruction.
@@ -1563,10 +1684,16 @@ impl BankManager {
                 return Ok(None);
             };
             if footer_digest != receipt.footer_digest {
-                return Err(self.fail_epoch(Invalidation::SourceConflict));
+                return Err(self.fail_epoch(
+                    Invalidation::SourceConflict,
+                    "footer_digest_mismatch_with_receipt",
+                ));
             }
         } else if receipt.footer_present || acc.footer.is_some() {
-            return Err(self.fail_epoch(Invalidation::SourceConflict));
+            return Err(self.fail_epoch(
+                Invalidation::SourceConflict,
+                "unexpected_footer_when_not_required",
+            ));
         }
 
         // 4. Verify exact transactions count, contiguous 0..count-1 indices, unique signatures.
@@ -1574,7 +1701,10 @@ impl BankManager {
         let observed_tx = acc.transactions.len() as u64;
         if observed_tx > expected_tx || receipt.tx_count != expected_tx {
             if observed_tx > expected_tx || receipt.tx_count > expected_tx {
-                return Err(self.fail_epoch(Invalidation::SourceConflict));
+                return Err(self.fail_epoch(
+                    Invalidation::SourceConflict,
+                    "transaction_count_mismatch_with_blockmeta",
+                ));
             }
             return Ok(None);
         }
@@ -1583,7 +1713,10 @@ impl BankManager {
         }
         for idx in 0..expected_tx {
             if !acc.transactions.contains_key(&idx) {
-                return Err(self.fail_epoch(Invalidation::SourceConflict));
+                return Err(self.fail_epoch(
+                    Invalidation::SourceConflict,
+                    "non_contiguous_transaction_index",
+                ));
             }
         }
 
@@ -1592,7 +1725,10 @@ impl BankManager {
         let observed_entries = acc.entries.len() as u64;
         if observed_entries > expected_entries || receipt.entry_count != expected_entries {
             if observed_entries > expected_entries || receipt.entry_count > expected_entries {
-                return Err(self.fail_epoch(Invalidation::SourceConflict));
+                return Err(self.fail_epoch(
+                    Invalidation::SourceConflict,
+                    "entry_count_mismatch_with_blockmeta",
+                ));
             }
             return Ok(None);
         }
@@ -1602,20 +1738,32 @@ impl BankManager {
         let mut tx_cursor: u64 = 0;
         for idx in 0..expected_entries {
             let Some(entry) = acc.entries.get(&idx) else {
-                return Err(self.fail_epoch(Invalidation::SourceConflict));
+                return Err(
+                    self.fail_epoch(Invalidation::SourceConflict, "non_contiguous_entry_index")
+                );
             };
             if entry.starting_transaction_index != tx_cursor {
-                return Err(self.fail_epoch(Invalidation::SourceConflict));
+                return Err(
+                    self.fail_epoch(Invalidation::SourceConflict, "entry_starting_tx_index_gap")
+                );
             }
             tx_cursor = tx_cursor
                 .checked_add(entry.executed_transaction_count)
-                .ok_or_else(|| self.fail_epoch(Invalidation::SourceConflict))?;
+                .ok_or_else(|| {
+                    self.fail_epoch(Invalidation::SourceConflict, "entry_tx_cursor_overflow")
+                })?;
         }
         if expected_entries > 0 && tx_cursor != expected_tx {
-            return Err(self.fail_epoch(Invalidation::SourceConflict));
+            return Err(self.fail_epoch(
+                Invalidation::SourceConflict,
+                "entry_tx_cursor_total_mismatch",
+            ));
         }
         if expected_entries == 0 && expected_tx != 0 {
-            return Err(self.fail_epoch(Invalidation::SourceConflict));
+            return Err(self.fail_epoch(
+                Invalidation::SourceConflict,
+                "zero_entries_with_nonzero_transactions",
+            ));
         }
 
         // 6. Disambiguate parent bank by `(parent_slot, parent_last_blockhash)` (§2.2.4 / §2.2.5).
@@ -1640,7 +1788,10 @@ impl BankManager {
             }
             _ => {
                 // Ambiguous parent (multiple banks with identical slot + blockhash): never guess.
-                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "ambiguous_completed_parent_bank",
+                ));
             }
         };
 
@@ -1674,7 +1825,10 @@ impl BankManager {
         };
         let blockmeta_digest = hash_blockmeta(&bank, expected_tx, expected_entries);
         if blockmeta_digest != receipt.blockmeta_digest {
-            return Err(self.fail_epoch(Invalidation::SourceConflict));
+            return Err(self.fail_epoch(
+                Invalidation::SourceConflict,
+                "blockmeta_digest_mismatch_with_receipt",
+            ));
         }
         let processed_digest = hash_processed(&bank);
 
@@ -1691,7 +1845,9 @@ impl BankManager {
                         })
                 })
             })
-            .map_err(|_| self.fail_epoch(Invalidation::ResourceLimit))?;
+            .map_err(|_| {
+                self.fail_epoch(Invalidation::ResourceLimit, "event_tuples_scratch_overflow")
+            })?;
         let delta_copy_bytes: u64 = acc
             .selected_by_key
             .values()
@@ -1703,7 +1859,9 @@ impl BankManager {
                         })
                 })
             })
-            .map_err(|_| self.fail_epoch(Invalidation::ResourceLimit))?;
+            .map_err(|_| {
+                self.fail_epoch(Invalidation::ResourceLimit, "delta_copy_scratch_overflow")
+            })?;
         let table_scratch = (self.epoch.manifest.len() as u64)
             .saturating_mul(64)
             .saturating_add(expected_tx.saturating_mul(96))
@@ -1712,7 +1870,9 @@ impl BankManager {
         let scratch_est = event_tuples_bytes
             .checked_add(delta_copy_bytes)
             .and_then(|v| v.checked_add(table_scratch))
-            .ok_or_else(|| self.fail_epoch(Invalidation::ResourceLimit))?;
+            .ok_or_else(|| {
+                self.fail_epoch(Invalidation::ResourceLimit, "bank_seal_scratch_overflow")
+            })?;
         let _scratch_ticket = match self
             .epoch
             .budgets
@@ -1720,7 +1880,12 @@ impl BankManager {
             .reserve(scratch_est)
         {
             Ok(t) => t,
-            Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+            Err(_) => {
+                return Err(self.fail_epoch(
+                    Invalidation::ResourceLimit,
+                    "bank_seal_scratch_budget_exhausted",
+                ));
+            }
         };
 
         let mut key_counts = Vec::with_capacity(self.epoch.manifest.len());
@@ -1729,7 +1894,10 @@ impl BankManager {
             let count = acc.per_key_retained[i];
             let (last_seq, selected_wv) = if count > 0 {
                 let Some((wv, owned)) = acc.selected_by_key.get(&i) else {
-                    return Err(self.fail_epoch(Invalidation::SourceGap));
+                    return Err(self.fail_epoch(
+                        Invalidation::SourceGap,
+                        "missing_selected_account_for_retained_key",
+                    ));
                 };
                 delta_accounts.push((**owned).clone());
                 (acc.per_key_last_seq[i], *wv)
@@ -1746,7 +1914,7 @@ impl BankManager {
         }
 
         let key_counts_digest = compute_key_counts_digest(&key_counts)
-            .map_err(|_| self.fail_epoch(Invalidation::SourceGap))?;
+            .map_err(|_| self.fail_epoch(Invalidation::SourceGap, "compute_key_counts_digest"))?;
         let event_tuples: Vec<(u64, u64, OwnedAccountRecord)> = acc
             .account_events
             .values()
@@ -1756,10 +1924,11 @@ impl BankManager {
                 (ev.ingress_seq, ev.callback_mono_ns, rec)
             })
             .collect();
-        let account_events_digest = compute_account_events_digest(&event_tuples)
-            .map_err(|_| self.fail_epoch(Invalidation::SourceGap))?;
+        let account_events_digest = compute_account_events_digest(&event_tuples).map_err(|_| {
+            self.fail_epoch(Invalidation::SourceGap, "compute_account_events_digest")
+        })?;
         let delta_digest = compute_delta_digest(&delta_accounts)
-            .map_err(|_| self.fail_epoch(Invalidation::SourceGap))?;
+            .map_err(|_| self.fail_epoch(Invalidation::SourceGap, "compute_delta_digest"))?;
 
         let tx_tuples: Vec<(u64, [u8; 64], bool, bool)> = (0..expected_tx)
             .filter_map(|idx| {
@@ -1768,8 +1937,8 @@ impl BankManager {
                     .map(|t| (idx, t.signature, t.is_vote, t.failed))
             })
             .collect();
-        let transactions_digest =
-            hash_transactions(&tx_tuples).map_err(|_| self.fail_epoch(Invalidation::SourceGap))?;
+        let transactions_digest = hash_transactions(&tx_tuples)
+            .map_err(|_| self.fail_epoch(Invalidation::SourceGap, "hash_transactions"))?;
 
         let entry_tuples: Vec<(u64, u64, u64, u64, [u8; 32])> = (0..expected_entries)
             .filter_map(|idx| {
@@ -1784,8 +1953,8 @@ impl BankManager {
                 })
             })
             .collect();
-        let entries_digest =
-            hash_entries(&entry_tuples).map_err(|_| self.fail_epoch(Invalidation::SourceGap))?;
+        let entries_digest = hash_entries(&entry_tuples)
+            .map_err(|_| self.fail_epoch(Invalidation::SourceGap, "hash_entries"))?;
 
         let comp_flags = if retained_total > 0 {
             COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS
@@ -1861,21 +2030,34 @@ impl BankManager {
             .reserve(retained_bytes)
         {
             Ok(t) => t,
-            Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+            Err(_) => {
+                return Err(self.fail_epoch(
+                    Invalidation::ResourceLimit,
+                    "completed_delta_retained_budget_exhausted",
+                ));
+            }
         };
         let meta_bytes = (key_counts.len() as u64)
             .saturating_mul(64)
             .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES);
         let meta_ticket = match self.epoch.budgets.metadata_index_bytes.reserve(meta_bytes) {
             Ok(t) => t,
-            Err(_) => return Err(self.fail_epoch(Invalidation::ResourceLimit)),
+            Err(_) => {
+                return Err(self.fail_epoch(
+                    Invalidation::ResourceLimit,
+                    "completed_delta_metadata_budget_exhausted",
+                ));
+            }
         };
 
         // P1-04: fork checks cover the whole published chain's identity set (not only direct
         // children of head) and revoke immediately before any Confirmed.
         if let Some(&(pub_bid, pub_hash)) = self.published_by_slot.get(&key.0) {
             if pub_bid != key.1 || pub_hash != bank.last_blockhash {
-                return Err(self.fail_epoch(Invalidation::ForkUnproven));
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "completed_bank_conflicts_with_published_slot",
+                ));
             }
         }
         if self
@@ -1884,13 +2066,19 @@ impl BankManager {
             .chain(self.normalization_chain.iter())
             .any(|&(s, b)| s == key.0 && b != key.1)
         {
-            return Err(self.fail_epoch(Invalidation::ForkUnproven));
+            return Err(self.fail_epoch(
+                Invalidation::ForkUnproven,
+                "completed_bank_conflicts_with_normalization_slot",
+            ));
         }
         if parent_id_present {
             let parent_key = (meta.parent_slot, parent_bank_id);
             if let Some(&pub_child) = self.published_children_by_parent.get(&parent_key) {
                 if pub_child != key {
-                    return Err(self.fail_epoch(Invalidation::ForkUnproven));
+                    return Err(self.fail_epoch(
+                        Invalidation::ForkUnproven,
+                        "competing_published_child_for_parent",
+                    ));
                 }
             }
         }
@@ -1901,7 +2089,10 @@ impl BankManager {
                 s == key.0 && (b != key.1 || other.bank.last_blockhash != bank.last_blockhash)
             })
         {
-            return Err(self.fail_epoch(Invalidation::ForkUnproven));
+            return Err(self.fail_epoch(
+                Invalidation::ForkUnproven,
+                "competing_completed_bank_at_same_slot",
+            ));
         }
 
         // Move bank from pending -> completed & mark sealed.

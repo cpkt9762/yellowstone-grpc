@@ -492,7 +492,10 @@ impl AccountIngress {
             || owned.key != guard.key
             || owned.ingress_seq != guard.ingress_seq
         {
-            guard.epoch.invalidate(Invalidation::SourceConflict);
+            guard.epoch.invalidate_with_cause(
+                Invalidation::SourceConflict,
+                "account_guard_commit_identity_mismatch",
+            );
             guard.committed = true;
             return Err(PublicationError::InvalidAccountRecord {
                 key: owned.key,
@@ -500,7 +503,9 @@ impl AccountIngress {
             });
         }
         let Some(job_ticket) = guard.job_ticket.take() else {
-            guard.epoch.invalidate(Invalidation::SourceGap);
+            guard
+                .epoch
+                .invalidate_with_cause(Invalidation::SourceGap, "account_guard_missing_job_ticket");
             guard.committed = true;
             return Err(PublicationError::Revoked {
                 reason: Invalidation::SourceGap,
@@ -508,7 +513,10 @@ impl AccountIngress {
             });
         };
         let Some(byte_ticket) = guard.byte_ticket.take() else {
-            guard.epoch.invalidate(Invalidation::SourceGap);
+            guard.epoch.invalidate_with_cause(
+                Invalidation::SourceGap,
+                "account_guard_missing_byte_ticket",
+            );
             guard.committed = true;
             return Err(PublicationError::Revoked {
                 reason: Invalidation::SourceGap,
@@ -518,7 +526,10 @@ impl AccountIngress {
         let exit_ts = match monotonic_now_ns() {
             Ok(now) => now.max(owned.callback_mono_ns),
             Err(_) => {
-                let rev = guard.epoch.invalidate(Invalidation::SourceUnhealthy);
+                let rev = guard.epoch.invalidate_with_cause(
+                    Invalidation::SourceUnhealthy,
+                    "account_guard_commit_monotonic_clock",
+                );
                 guard.committed = true;
                 return Err(PublicationError::Revoked {
                     reason: Invalidation::SourceUnhealthy,
@@ -538,7 +549,10 @@ impl AccountIngress {
                 Ok(())
             }
             Err(TrySendError::Full(_)) => {
-                let rev = guard.epoch.invalidate(Invalidation::ResourceLimit);
+                let rev = guard.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "account_intake_channel_full",
+                );
                 guard.committed = true;
                 Err(PublicationError::Revoked {
                     reason: Invalidation::ResourceLimit,
@@ -546,7 +560,10 @@ impl AccountIngress {
                 })
             }
             Err(TrySendError::Disconnected(_)) => {
-                let rev = guard.epoch.invalidate(Invalidation::SourceGap);
+                let rev = guard.epoch.invalidate_with_cause(
+                    Invalidation::SourceGap,
+                    "account_intake_channel_disconnected",
+                );
                 guard.committed = true;
                 Err(PublicationError::Revoked {
                     reason: Invalidation::SourceGap,
@@ -561,7 +578,10 @@ impl Drop for AccountIngress {
     fn drop(&mut self) {
         if let Some(guard) = self.active.take() {
             if !guard.committed {
-                guard.epoch.invalidate(Invalidation::SourceGap);
+                guard.epoch.invalidate_with_cause(
+                    Invalidation::SourceGap,
+                    "account_guard_dropped_uncommitted",
+                );
             }
             let exit_ts = guard.commit_mono_ns.or_else(|| {
                 monotonic_now_ns()
@@ -689,7 +709,8 @@ impl EpochIntake {
         now_mono_ns: u64,
     ) -> Result<Arc<BankGate>, PublicationError> {
         let mut map = self.gates.lock().map_err(|_| {
-            self.epoch.invalidate(Invalidation::SourceGap);
+            self.epoch
+                .invalidate_with_cause(Invalidation::SourceGap, "bank_gates_mutex_poisoned");
             PublicationError::SourceUnhealthy {
                 reason: "intake gates mutex poisoned",
             }
@@ -700,7 +721,8 @@ impl EpochIntake {
         }
         let max_gates = self.epoch.limits.pending_banks.saturating_mul(2);
         if (map.len() as u64) >= max_gates {
-            self.epoch.invalidate(Invalidation::ResourceLimit);
+            self.epoch
+                .invalidate_with_cause(Invalidation::ResourceLimit, "bank_gates_limit_exceeded");
             return Err(PublicationError::ResourceLimit {
                 resource: "pending_banks",
                 current: (map.len() as u64).saturating_add(1),
@@ -717,7 +739,10 @@ impl EpochIntake {
         let meta_ticket = match self.epoch.budgets.metadata_index_bytes.reserve(gate_bytes) {
             Ok(t) => t,
             Err(err) => {
-                self.epoch.invalidate(Invalidation::ResourceLimit);
+                self.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "bank_gate_metadata_budget_exhausted",
+                );
                 return Err(err);
             }
         };
@@ -753,7 +778,9 @@ impl EpochIntake {
                 return Ok(None);
             }
             if input.slot < intake.gc_floor_slot() {
-                let rev = intake.epoch.invalidate(Invalidation::LateData);
+                let rev = intake
+                    .epoch
+                    .invalidate_with_cause(Invalidation::LateData, "account_intake_below_gc_floor");
                 return Err(PublicationError::Revoked {
                     reason: Invalidation::LateData,
                     revocation_epoch: rev,
@@ -776,13 +803,19 @@ impl EpochIntake {
 
             let entry = intake.epoch.manifest[key_idx];
             let data_len = u64::try_from(input.data.len()).map_err(|_| {
-                intake.epoch.invalidate(Invalidation::ResourceLimit);
+                intake.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "account_data_len_overflow",
+                );
                 PublicationError::ArithmeticOverflow {
                     context: "admit_account_data_len",
                 }
             })?;
             if data_len > entry.max_data_len || data_len > intake.epoch.limits.account_data_bytes {
-                intake.epoch.invalidate(Invalidation::ResourceLimit);
+                intake.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "account_data_bytes_limit_exceeded",
+                );
                 return Err(PublicationError::ResourceLimit {
                     resource: "account_data_bytes",
                     current: data_len,
@@ -795,7 +828,10 @@ impl EpochIntake {
             // Enter account gate at the exact same linearization point as seq assignment (P1-03).
             if !gate.try_enter_account() {
                 gate.mark_late();
-                let rev = intake.epoch.invalidate(Invalidation::LateData);
+                let rev = intake.epoch.invalidate_with_cause(
+                    Invalidation::LateData,
+                    "account_intake_after_fence_closed",
+                );
                 return Err(PublicationError::Revoked {
                     reason: Invalidation::LateData,
                     revocation_epoch: rev,
@@ -809,14 +845,20 @@ impl EpochIntake {
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
                 .map(|n| n + 1);
             let Ok(new_total) = new_total else {
-                intake.epoch.invalidate(Invalidation::ResourceLimit);
+                intake.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "bank_account_callbacks_overflow",
+                );
                 gate.exit_account(None);
                 return Err(PublicationError::ArithmeticOverflow {
                     context: "bank_account_callbacks",
                 });
             };
             if new_total > intake.epoch.limits.bank_account_callbacks {
-                intake.epoch.invalidate(Invalidation::ResourceLimit);
+                intake.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "admit_bank_account_callbacks_limit_exceeded",
+                );
                 gate.exit_account(None);
                 return Err(PublicationError::ResourceLimit {
                     resource: "bank_account_callbacks",
@@ -828,7 +870,10 @@ impl EpochIntake {
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
                 .is_err()
             {
-                intake.epoch.invalidate(Invalidation::ResourceLimit);
+                intake.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "per_key_admitted_overflow",
+                );
                 gate.exit_account(None);
                 return Err(PublicationError::ArithmeticOverflow {
                     context: "per_key_admitted",
@@ -849,7 +894,10 @@ impl EpochIntake {
         let job_ticket = match intake.epoch.budgets.intake_jobs.reserve(1) {
             Ok(t) => t,
             Err(err) => {
-                intake.epoch.invalidate(Invalidation::ResourceLimit);
+                intake.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "account_intake_jobs_budget_exhausted",
+                );
                 gate.exit_account(None);
                 return Err(err);
             }
@@ -858,7 +906,10 @@ impl EpochIntake {
             Ok(c) => c,
             Err(err) => {
                 drop(job_ticket);
-                intake.epoch.invalidate(Invalidation::ResourceLimit);
+                intake.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "account_payload_charge_overflow",
+                );
                 gate.exit_account(None);
                 return Err(err);
             }
@@ -867,7 +918,10 @@ impl EpochIntake {
             Ok(t) => t,
             Err(err) => {
                 drop(job_ticket);
-                intake.epoch.invalidate(Invalidation::ResourceLimit);
+                intake.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "account_intake_bytes_budget_exhausted",
+                );
                 gate.exit_account(None);
                 return Err(err);
             }
@@ -878,7 +932,9 @@ impl EpochIntake {
         if let Err(err) = intake.epoch.update_watermark(&input.key, seq, input.slot) {
             drop(byte_ticket);
             drop(job_ticket);
-            intake.epoch.invalidate(Invalidation::SourceGap);
+            intake
+                .epoch
+                .invalidate_with_cause(Invalidation::SourceGap, "account_update_watermark_failed");
             gate.exit_account(None);
             return Err(err);
         }
@@ -924,7 +980,10 @@ impl EpochIntake {
                 return Ok(None);
             }
             if meta.slot < intake.gc_floor_slot() {
-                let rev = intake.epoch.invalidate(Invalidation::LateData);
+                let rev = intake.epoch.invalidate_with_cause(
+                    Invalidation::LateData,
+                    "blockmeta_intake_below_gc_floor",
+                );
                 return Err(PublicationError::Revoked {
                     reason: Invalidation::LateData,
                     revocation_epoch: rev,
@@ -933,7 +992,10 @@ impl EpochIntake {
             let gate = intake.get_or_create_gate(meta.slot, meta.bank_id, meta.callback_mono_ns)?;
             let newly_closed = gate.close(fence_seq, meta.callback_mono_ns);
             if !newly_closed {
-                let rev = intake.epoch.invalidate(Invalidation::LateData);
+                let rev = intake.epoch.invalidate_with_cause(
+                    Invalidation::LateData,
+                    "blockmeta_duplicate_fence_close",
+                );
                 return Err(PublicationError::Revoked {
                     reason: Invalidation::LateData,
                     revocation_epoch: rev,
@@ -1003,7 +1065,10 @@ impl EpochIntake {
                 return Ok(None);
             }
             if slot < intake.gc_floor_slot() {
-                let rev = intake.epoch.invalidate(Invalidation::LateData);
+                let rev = intake.epoch.invalidate_with_cause(
+                    Invalidation::LateData,
+                    "covered_intake_slot_below_gc_floor",
+                );
                 return Err(PublicationError::Revoked {
                     reason: Invalidation::LateData,
                     revocation_epoch: rev,
@@ -1049,7 +1114,10 @@ impl EpochIntake {
         let job_ticket = match self.epoch.budgets.control_queue_jobs.reserve(1) {
             Ok(t) => t,
             Err(err) => {
-                self.epoch.invalidate(Invalidation::ResourceLimit);
+                self.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "control_queue_jobs_budget_exhausted",
+                );
                 return Err(err);
             }
         };
@@ -1059,7 +1127,10 @@ impl EpochIntake {
             Ok(t) => t,
             Err(err) => {
                 drop(job_ticket);
-                self.epoch.invalidate(Invalidation::ResourceLimit);
+                self.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "control_queue_bytes_budget_exhausted",
+                );
                 return Err(err);
             }
         };
@@ -1072,14 +1143,20 @@ impl EpochIntake {
             }) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
-                let rev = self.epoch.invalidate(Invalidation::ResourceLimit);
+                let rev = self.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "control_queue_channel_full",
+                );
                 Err(PublicationError::Revoked {
                     reason: Invalidation::ResourceLimit,
                     revocation_epoch: rev,
                 })
             }
             Err(TrySendError::Disconnected(_)) => {
-                let rev = self.epoch.invalidate(Invalidation::SourceGap);
+                let rev = self.epoch.invalidate_with_cause(
+                    Invalidation::SourceGap,
+                    "control_queue_channel_disconnected",
+                );
                 Err(PublicationError::Revoked {
                     reason: Invalidation::SourceGap,
                     revocation_epoch: rev,
@@ -1376,7 +1453,10 @@ impl EpochIntake {
         let job_ticket = match self.epoch.budgets.intake_jobs.reserve(1) {
             Ok(t) => t,
             Err(err) => {
-                self.epoch.invalidate(Invalidation::ResourceLimit);
+                self.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "intake_jobs_budget_exhausted",
+                );
                 return Err(err);
             }
         };
@@ -1384,7 +1464,10 @@ impl EpochIntake {
             Ok(t) => t,
             Err(err) => {
                 drop(job_ticket);
-                self.epoch.invalidate(Invalidation::ResourceLimit);
+                self.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "intake_bytes_budget_exhausted",
+                );
                 return Err(err);
             }
         };
@@ -1395,14 +1478,18 @@ impl EpochIntake {
         match self.intake_tx.try_send(event) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
-                let rev = self.epoch.invalidate(Invalidation::ResourceLimit);
+                let rev = self
+                    .epoch
+                    .invalidate_with_cause(Invalidation::ResourceLimit, "intake_channel_full");
                 Err(PublicationError::Revoked {
                     reason: Invalidation::ResourceLimit,
                     revocation_epoch: rev,
                 })
             }
             Err(TrySendError::Disconnected(_)) => {
-                let rev = self.epoch.invalidate(Invalidation::SourceGap);
+                let rev = self
+                    .epoch
+                    .invalidate_with_cause(Invalidation::SourceGap, "intake_channel_disconnected");
                 Err(PublicationError::Revoked {
                     reason: Invalidation::SourceGap,
                     revocation_epoch: rev,

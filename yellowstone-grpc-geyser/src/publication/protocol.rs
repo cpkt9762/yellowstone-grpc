@@ -426,7 +426,10 @@ fn handle_connection(
             match active.budgets.baseline_raw_bytes.reserve(raw_charge) {
                 Ok(t) => baseline_raw_ticket = Some(t),
                 Err(_) => {
-                    active.invalidate(Invalidation::ResourceLimit);
+                    active.invalidate_with_cause(
+                        Invalidation::ResourceLimit,
+                        "ipc_baseline_raw_bytes_budget_exhausted",
+                    );
                     let _ = send_error(
                         &mut stream,
                         hdr.request_id,
@@ -450,7 +453,10 @@ fn handle_connection(
                     match (job_res, byte_res) {
                         (Ok(jt), Ok(bt)) => control_tickets = Some((jt, bt)),
                         _ => {
-                            active.invalidate(Invalidation::ResourceLimit);
+                            active.invalidate_with_cause(
+                                Invalidation::ResourceLimit,
+                                "ipc_owner_control_queue_budget_exhausted",
+                            );
                             let _ = send_error(
                                 &mut stream,
                                 hdr.request_id,
@@ -1398,7 +1404,10 @@ fn decode_submit_baseline_payload_charged(
         .publisher_scratch_bytes
         .reserve(copy_bytes)
         .map_err(|_| {
-            active.invalidate(Invalidation::ResourceLimit);
+            active.invalidate_with_cause(
+                Invalidation::ResourceLimit,
+                "ipc_baseline_copy_scratch_exhausted",
+            );
             (
                 IpcErrorCode::ResourceLimit,
                 "publisher_scratch_bytes exhausted while extracting SubmitBaselineBatch".to_owned(),
