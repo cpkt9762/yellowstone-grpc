@@ -7324,3 +7324,107 @@ fn heartbeat_stays_fresh_during_synthetic_intake_burst_and_preserves_p1_05() {
         .expect("active epoch");
     assert!(st102.target_retired && !st102.target_completed);
 }
+
+#[test]
+fn explicit_close_then_fresh_process_reregister_advances_epoch_and_keeps_guards() {
+    let td = TestDir::new("close-rereg-fresh-proc");
+    let producer = start_producer(
+        &td,
+        103,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        true,
+    );
+    let manifest = standard_manifest();
+
+    // 1. owner1 connects via IPC and registers epoch 1 with previous_epoch=0.
+    let mut owner1 =
+        IpcControlClient::connect(&td.sock_path, Duration::from_secs(2)).expect("connect owner1");
+    let (src1, lims1) = owner1.hello().expect("hello owner1");
+    let src_digest = domain_hash("source", &encode_source(&src1));
+    let ack1 = owner1
+        .register_manifest(src_digest, 0, lims1, &manifest)
+        .expect("owner1 register epoch 1");
+    assert_eq!(ack1.coverage.coverage_epoch, 1);
+
+    // 2. While owner1 is live, an intruder with previous_epoch=0 MUST still get SessionBusy.
+    {
+        let mut intruder = IpcControlClient::connect(&td.sock_path, Duration::from_secs(2))
+            .expect("connect intruder");
+        let (_, lims_i) = intruder.hello().expect("hello intruder");
+        let err = intruder
+            .register_manifest(src_digest, 0, lims_i, &manifest)
+            .expect_err("live owner must reject intruder");
+        assert_eq!(err.0, IpcErrorCode::SessionBusy);
+    }
+
+    // 3. owner1 explicit Close leaves epoch 1 Invalid (SourceChanged).
+    owner1.close(1).expect("owner1 explicit Close");
+    drop(owner1);
+    let snap1 = producer
+        .control_snapshot()
+        .expect("ctrl after owner1 close");
+    assert_eq!(snap1.state, Some(ControlState::Invalid));
+    assert_eq!(snap1.fatal_code, Invalidation::SourceChanged.code());
+    assert_eq!(
+        producer
+            .active_epoch()
+            .expect("epoch 1 active")
+            .fatal_trigger(),
+        Some("ipc_owner_explicit_close")
+    );
+
+    // 4. Fresh OS process (owner2) has no cross-process epoch memory and sends previous_epoch=0;
+    //    must succeed with monotonic epoch 2, CatchingUp, latest_generation=0, fresh coverage dir.
+    let mut owner2 =
+        IpcControlClient::connect(&td.sock_path, Duration::from_secs(2)).expect("connect owner2");
+    let (_, lims2) = owner2.hello().expect("hello owner2");
+    let ack2 = owner2
+        .register_manifest(src_digest, 0, lims2, &manifest)
+        .expect("fresh process owner2 with previous_epoch=0 must succeed after explicit Close");
+    assert_eq!(ack2.coverage.coverage_epoch, 2);
+    let snap2 = producer.control_snapshot().expect("ctrl epoch 2");
+    assert_eq!(snap2.state, Some(ControlState::CatchingUp));
+    assert_eq!(snap2.latest_generation, 0);
+    let cov2_ctrl = producer
+        .registry()
+        .data_root()
+        .join(format_source_dir_name(&src1.source_uuid))
+        .join(format_coverage_dir_name(2))
+        .join("control.shm");
+    assert!(
+        cov2_ctrl.is_file(),
+        "expected new coverage-00000000000000000002/control.shm at {}",
+        cov2_ctrl.display()
+    );
+
+    // 5. After owner2 closes, stale non-zero previous_epoch=1 MUST still be rejected with
+    //    EpochMismatch (CoverageChanged), while matching previous_epoch=2 yields epoch 3.
+    owner2.close(2).expect("owner2 explicit Close");
+    drop(owner2);
+
+    let mut owner3_stale = IpcControlClient::connect(&td.sock_path, Duration::from_secs(2))
+        .expect("connect owner3 stale");
+    let (_, lims3) = owner3_stale.hello().expect("hello owner3 stale");
+    let err_stale = owner3_stale
+        .register_manifest(src_digest, 1, lims3, &manifest)
+        .expect_err("stale non-zero previous_epoch=1 must be rejected");
+    assert_eq!(err_stale.0, IpcErrorCode::CoverageChanged);
+    assert!(
+        err_stale.1.contains("expected 2, got 1"),
+        "expected detail mentioning 'expected 2, got 1', got: {}",
+        err_stale.1
+    );
+
+    let mut owner4 =
+        IpcControlClient::connect(&td.sock_path, Duration::from_secs(2)).expect("connect owner4");
+    let (_, lims4) = owner4.hello().expect("hello owner4");
+    let ack3 = owner4
+        .register_manifest(src_digest, 2, lims4, &manifest)
+        .expect("owner4 with matching previous_epoch=2 must advance to epoch 3");
+    assert_eq!(ack3.coverage.coverage_epoch, 3);
+    let snap3 = producer.control_snapshot().expect("ctrl epoch 3");
+    assert_eq!(snap3.state, Some(ControlState::CatchingUp));
+    assert_eq!(snap3.latest_generation, 0);
+}

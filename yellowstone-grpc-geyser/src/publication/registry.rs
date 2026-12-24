@@ -1128,7 +1128,14 @@ impl PublicationRegistry {
             }
         }
 
-        if request.previous_epoch != guard.last_epoch {
+        // Require exact match against `guard.last_epoch` only when the caller declares a non-zero
+        // prior epoch. `previous_epoch == 0` denotes a stateless fresh-process cold registration
+        // and is allowed only when no live (non-revoked) owner exists (enforced by the
+        // `SessionBusy` check above). Allocation below remains strictly monotonic
+        // (`last_epoch + 1`) with a new `coverage-*` directory (`O_CREAT | O_EXCL`) and a full
+        // `CatchingUp` baseline; stale non-zero `previous_epoch` values still fail closed with
+        // `EpochMismatch`.
+        if request.previous_epoch != 0 && request.previous_epoch != guard.last_epoch {
             return Err(PublicationError::EpochMismatch {
                 expected: guard.last_epoch,
                 actual: request.previous_epoch,
