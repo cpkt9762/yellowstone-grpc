@@ -1045,7 +1045,7 @@ fn drain_intake_only(st: &mut WorkerEpochState, timing: ProducerTimingConfig) {
         };
         let _ = st.bank_mgr.handle_intake_event(ev, now);
         drained += 1;
-        if drained % HEARTBEAT_DRAIN_STRIDE == 0 {
+        if drained.is_multiple_of(HEARTBEAT_DRAIN_STRIDE) {
             maybe_update_heartbeat(st, timing, now);
         }
     }
@@ -1070,7 +1070,7 @@ fn drain_intake_bounded(
                 };
                 let _ = st.bank_mgr.handle_intake_event(ev, now);
                 drained += 1;
-                if drained % HEARTBEAT_DRAIN_STRIDE == 0 {
+                if drained.is_multiple_of(HEARTBEAT_DRAIN_STRIDE) {
                     maybe_update_heartbeat(st, timing, now);
                 }
             }
