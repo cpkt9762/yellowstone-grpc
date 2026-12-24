@@ -33,7 +33,7 @@ use solana_shm_accounts::publication::{
 use crate::publication::access::{grant_consumer_access, open_private_dir, AccessTarget};
 use crate::publication::budget::{ExtraBudgetCaps, LsBudgets};
 use crate::publication::ingress::{ControlEvent, EpochIntake, IntakeEvent};
-use crate::publication::revocation_log::RevocationLogTracker;
+use crate::publication::revocation_log::{RevocationEpisode, RevocationLogTracker};
 
 /// Frozen `RegisterManifest` request payload (§2.2.2 / §2.2.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,7 +210,8 @@ pub struct ActiveEpoch {
     pub budgets: Arc<LsBudgets>,
     pub(crate) pins: Mutex<PinRegistryState>,
     revocation_log: Arc<RevocationLogTracker>,
-    first_trigger: OnceLock<&'static str>,
+    revocation_episode: Arc<RevocationEpisode>,
+    first_cause: OnceLock<(Invalidation, &'static str)>,
     revoked: AtomicBool,
     ready: AtomicBool,
     owner_ready_approved: AtomicBool,
@@ -255,7 +256,7 @@ impl ActiveEpoch {
     /// Returns the triggering check name that caused the first revocation transition, if any.
     #[must_use]
     pub fn fatal_trigger(&self) -> Option<&'static str> {
-        self.first_trigger.get().copied()
+        self.first_cause.get().map(|&(_, trigger)| trigger)
     }
 
     #[must_use]
@@ -289,33 +290,40 @@ impl ActiveEpoch {
     }
 
     /// Invalidates this epoch in strict §2.2.5 order with a single first-rejection source of truth:
-    /// 1. Atomically record first `fatal_code`, increment `revocation_epoch`, and store `Invalid`
+    /// 1. Atomically pick the single `(winning_reason, winning_trigger)` winner via `OnceLock`
+    ///    and mark this epoch's [`RevocationEpisode`] revoking BEFORE touching `control.shm`, so
+    ///    `control.shm` `fatal_code`, `fatal_reason()`, `fatal_trigger()`, and the one-time WARN
+    ///    log line ALWAYS agree on the exact same winner and racing callbacks never lose counts
+    ///    (P2-02);
+    /// 2. Atomically record `winning_reason`, increment `revocation_epoch`, and store `Invalid`
     ///    in shared `control.shm` FIRST without ever waiting on `pins.lock()` (P1-03 / §4);
-    /// 2. Mirror `revoked`/`ready` atomically and emit the one-time first-cause diagnostic WARN
-    ///    (with `source`, `epoch`, `revocation_epoch`, `reason`, and `trigger`) on the first
-    ///    active -> revoked transition (I2);
-    /// 3. Opportunistically mark `pins` via `try_lock()` (all pin/publish paths re-check control).
+    /// 3. Activate the epoch's [`RevocationEpisode`] on the single winner, mirror `revoked`/`ready`,
+    ///    and opportunistically mark `pins` via `try_lock()`.
     pub fn invalidate_with_cause(&self, reason: Invalidation, trigger: &'static str) -> u64 {
-        let rev = self.control.invalidate(reason);
-        let was_revoked = self.revoked.swap(true, Ordering::AcqRel);
-        self.ready.store(false, Ordering::Release);
-        self.owner_ready_approved.store(false, Ordering::Release);
-        if !was_revoked {
-            let _ = self.first_trigger.set(trigger);
+        let mut won_first_cause = false;
+        let &(winning_reason, winning_trigger) = self.first_cause.get_or_init(|| {
+            won_first_cause = true;
+            (reason, trigger)
+        });
+        self.revocation_episode.mark_revoking();
+        let rev = self.control.invalidate(winning_reason);
+        if won_first_cause {
             let now_ns = monotonic_now_ns().unwrap_or(0);
-            let logged_reason = self.fatal_reason().unwrap_or(reason);
-            self.revocation_log.on_epoch_revoked(
-                self.coverage_epoch,
+            self.revocation_log.activate_episode(
+                Arc::clone(&self.revocation_episode),
                 rev,
-                logged_reason,
-                trigger,
+                winning_reason,
+                winning_trigger,
                 now_ns,
             );
         }
+        self.revoked.store(true, Ordering::Release);
+        self.ready.store(false, Ordering::Release);
+        self.owner_ready_approved.store(false, Ordering::Release);
         if let Ok(mut guard) = self.pins.try_lock() {
             guard.revoked = true;
             if guard.fatal_reason.is_none() {
-                guard.fatal_reason = self.fatal_reason().or(Some(reason));
+                guard.fatal_reason = Some(winning_reason);
             }
         }
         rev
@@ -731,25 +739,29 @@ impl ActiveEpoch {
         current: u64,
         limit: u64,
     ) -> PublicationError {
-        let rev = self.control.invalidate(Invalidation::ResourceLimit);
-        let was_revoked = self.revoked.swap(true, Ordering::AcqRel);
-        self.ready.store(false, Ordering::Release);
-        self.owner_ready_approved.store(false, Ordering::Release);
-        if !was_revoked {
-            let _ = self.first_trigger.set(resource);
+        let mut won_first_cause = false;
+        let &(winning_reason, winning_trigger) = self.first_cause.get_or_init(|| {
+            won_first_cause = true;
+            (Invalidation::ResourceLimit, resource)
+        });
+        self.revocation_episode.mark_revoking();
+        let rev = self.control.invalidate(winning_reason);
+        if won_first_cause {
             let now_ns = monotonic_now_ns().unwrap_or(0);
-            let logged_reason = self.fatal_reason().unwrap_or(Invalidation::ResourceLimit);
-            self.revocation_log.on_epoch_revoked(
-                self.coverage_epoch,
+            self.revocation_log.activate_episode(
+                Arc::clone(&self.revocation_episode),
                 rev,
-                logged_reason,
-                resource,
+                winning_reason,
+                winning_trigger,
                 now_ns,
             );
         }
+        self.revoked.store(true, Ordering::Release);
+        self.ready.store(false, Ordering::Release);
+        self.owner_ready_approved.store(false, Ordering::Release);
         guard.revoked = true;
         if guard.fatal_reason.is_none() {
-            guard.fatal_reason = self.fatal_reason().or(Some(Invalidation::ResourceLimit));
+            guard.fatal_reason = Some(winning_reason);
         }
         PublicationError::ResourceLimit {
             resource,
@@ -1240,6 +1252,10 @@ impl PublicationRegistry {
         };
         coverage.ack_digest = compute_ack_digest(&self.source, &negotiated_limits, &coverage);
 
+        let revocation_episode = Arc::new(RevocationEpisode::new(
+            self.source.source_uuid,
+            coverage_epoch,
+        ));
         let active = Arc::new(ActiveEpoch {
             coverage_epoch,
             activation_slot_exclusive: s,
@@ -1254,13 +1270,20 @@ impl PublicationRegistry {
             budgets,
             pins: Mutex::new(PinRegistryState::new(self.source_digest, negotiated_limits)),
             revocation_log: Arc::clone(&self.revocation_log),
-            first_trigger: OnceLock::new(),
+            revocation_episode: Arc::clone(&revocation_episode),
+            first_cause: OnceLock::new(),
             revoked: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             owner_ready_approved: AtomicBool::new(false),
         });
         let intake =
             EpochIntake::from_prepared_channels(Arc::clone(&active), intake_tx, control_tx);
+
+        // Install the new epoch's pre-zeroed RevocationEpisode and flush any prior revoked
+        // episode BEFORE exposing the new epoch to callbacks (P2-02).
+        let _ = self
+            .revocation_log
+            .install_epoch_episode(revocation_episode);
 
         // Install epoch and intake atomically under the same lock that sampled S (P1-02).
         guard.last_epoch = coverage_epoch;
@@ -1272,8 +1295,6 @@ impl PublicationRegistry {
         reg_guard.committed = true;
         // Keep active_or_registering at 1 (avoid unbounded growth across re-registrations).
         self.active_or_registering.store(1, Ordering::SeqCst);
-        // Emit one recovery line if the previous epoch was revoked (I2).
-        let _ = self.revocation_log.on_recovered(coverage_epoch);
 
         let ack = RegistrationAck {
             source: self.source,
@@ -1321,11 +1342,13 @@ impl PublicationRegistry {
         self.invalidate_active_with_cause(reason, "registry_invalidate_active")
     }
 
-    /// Closes an owner session (explicit `Close` or owner socket disconnect): revokes its epoch.
-    pub fn close_owner_session(
+    /// Closes an owner session (explicit `Close`, IPC rejection, or owner socket disconnect)
+    /// and revokes its epoch with the specific triggering check name (P2-02).
+    pub fn close_owner_session_with_cause(
         &self,
         session_id: u64,
         reason: Invalidation,
+        trigger: &'static str,
     ) -> Result<bool, PublicationError> {
         let owned_epoch = {
             let mut guard = self
@@ -1342,11 +1365,20 @@ impl PublicationRegistry {
             }
         };
         if let Some(epoch) = owned_epoch {
-            epoch.invalidate_with_cause(reason, "owner_session_closed");
+            epoch.invalidate_with_cause(reason, trigger);
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    /// Closes an owner session using the default `"owner_session_closed"` trigger label.
+    pub fn close_owner_session(
+        &self,
+        session_id: u64,
+        reason: Invalidation,
+    ) -> Result<bool, PublicationError> {
+        self.close_owner_session_with_cause(session_id, reason, "owner_session_closed")
     }
 
     /// Returns whether `session_id` is currently the active manifest owner.

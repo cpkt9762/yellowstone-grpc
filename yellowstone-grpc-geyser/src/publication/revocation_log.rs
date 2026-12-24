@@ -1,17 +1,23 @@
-//! Lock-free revocation WARN suppression, first-cause logging, and 60s summary tracker (I2).
+//! Lock-free revocation WARN suppression, first-cause logging, and 60s summary tracker (I2 / P2-02).
 //!
 //! Guarantees:
-//! - Exactly one WARN line is emitted per revocation transition, including `source`, `epoch`,
-//!   `revocation_epoch`, `reason`, and the first-cause `trigger` check name.
-//! - Subsequent per-callback errors while revoked perform only atomic counter increments and a
-//!   relaxed timestamp load on the fast path (zero locks, zero blocking, zero heap allocations).
-//! - At most one summary WARN line is emitted every 60 seconds while revoked, reporting suppressed
-//!   counts broken down by callback kind.
-//! - Exactly one INFO line is emitted when the source recovers (new epoch registered) or on
-//!   plugin reload/shutdown while revoked, flushing any remaining suppressed counts.
+//! - Exactly one WARN line is emitted per revocation transition, with `reason` and `trigger`
+//!   decided together by the same single first-cause winner as `control.shm`'s `fatal_code`.
+//! - Counters live inside a per-epoch [`RevocationEpisode`] allocated once when the epoch is
+//!   created and published lock-free via [`arc_swap::ArcSwapOption`]:
+//!   - No counter is ever zeroed on revocation initialisation, so callbacks racing between
+//!     `mark_revoking()` and `activate_episode()` are counted on that exact episode without loss.
+//!   - Recovery swaps in a fresh episode for the new epoch, so late `Revoked` callbacks from the
+//!     old epoch are suppressed as stale without polluting the next episode's counters.
+//! - Callback hot path performs only lock-free `ArcSwapOption::load`, atomic increments, and a
+//!   relaxed timestamp compare (zero locks, zero blocking, zero heap allocations).
+//! - At most one summary WARN line is emitted every 60 seconds while revoked, plus one INFO line
+//!   on recovery or reload/shutdown.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
 use solana_shm_accounts::publication::control::format_source_dir_name;
 use solana_shm_accounts::publication::{Invalidation, PublicationError};
 
@@ -100,8 +106,11 @@ impl SuppressedCounts {
 pub enum CallbackLogOutcome {
     /// Non-revoked unexpected error logged directly.
     LoggedNonRevoked,
-    /// Revoked callback error suppressed and counted without emitting a log line.
+    /// Revoked callback error suppressed and counted on the active revoked episode.
     Suppressed,
+    /// Late `Revoked` error from a previously recovered epoch suppressed without touching the
+    /// current healthy epoch's counters (P2-02).
+    SuppressedStaleAfterRecovery,
     /// Revoked callback error triggered the at-most-once-per-60s summary line.
     EmittedSummary {
         epoch: u64,
@@ -120,24 +129,35 @@ pub struct RevocationFlushSummary {
     pub episode_total: u64,
 }
 
-/// Source-scoped, lock-free revocation logging and callback WARN suppression tracker.
+/// Per-epoch lock-free counter and summary state (P2-02).
+///
+/// Allocated once when an [`crate::publication::ActiveEpoch`] is created with all counters at 0.
+/// Counters are never reset in-place on revocation initialisation, eliminating lost counts when
+/// callbacks race with revocation startup and preventing cross-episode bleed across recovery.
 #[derive(Debug)]
-pub struct RevocationLogTracker {
+pub struct RevocationEpisode {
     source_uuid: [u8; 16],
-    revoked_epoch: AtomicU64,
-    revoked_reason_code: AtomicU64,
+    coverage_epoch: u64,
+    /// Set to `true` BEFORE `control.invalidate` so racing callbacks immediately identify that
+    /// this epoch is revoking and attribute counts to this episode.
+    revoking: AtomicBool,
+    /// Set to `true` once recovery or reload/shutdown has closed and flushed this episode.
+    closed: AtomicBool,
+    reason_code: AtomicU64,
     last_summary_mono_ns: AtomicU64,
     suppressed: [AtomicU64; CALLBACK_ERROR_KIND_COUNT],
     episode_suppressed_total: AtomicU64,
 }
 
-impl RevocationLogTracker {
+impl RevocationEpisode {
     #[must_use]
-    pub const fn new(source_uuid: [u8; 16]) -> Self {
+    pub const fn new(source_uuid: [u8; 16], coverage_epoch: u64) -> Self {
         Self {
             source_uuid,
-            revoked_epoch: AtomicU64::new(0),
-            revoked_reason_code: AtomicU64::new(0),
+            coverage_epoch,
+            revoking: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            reason_code: AtomicU64::new(0),
             last_summary_mono_ns: AtomicU64::new(0),
             suppressed: [
                 AtomicU64::new(0),
@@ -154,185 +174,37 @@ impl RevocationLogTracker {
         }
     }
 
-    /// Records a first-time revocation transition for `coverage_epoch` and emits the one-time
-    /// first-cause WARN line containing source, epoch, revocation_epoch, reason, and trigger.
-    pub fn on_epoch_revoked(
-        &self,
-        coverage_epoch: u64,
-        revocation_epoch: u64,
-        reason: Invalidation,
-        trigger: &'static str,
-        now_mono_ns: u64,
-    ) {
-        // Flush any unemitted counts from an earlier revoked epoch before starting a new episode.
-        let prev_epoch = self.revoked_epoch.load(Ordering::Acquire);
-        if prev_epoch != 0 && prev_epoch != coverage_epoch {
-            let _ = self.on_shutdown_or_reload_inner("superseded_revoked_epoch");
-        }
-
-        for counter in &self.suppressed {
-            counter.store(0, Ordering::Release);
-        }
-        self.episode_suppressed_total.store(0, Ordering::Release);
-        self.revoked_reason_code
-            .store(reason.code(), Ordering::Release);
-        self.last_summary_mono_ns
-            .store(now_mono_ns, Ordering::Release);
-        self.revoked_epoch.store(coverage_epoch, Ordering::Release);
-
-        log::warn!(
-            "ls-b publication revoked: source={} epoch={} revocation_epoch={} reason={:?} trigger={}",
-            format_source_dir_name(&self.source_uuid),
-            coverage_epoch,
-            revocation_epoch,
-            reason,
-            trigger,
-        );
+    /// Marks this episode as entering revocation BEFORE `control.shm` is flipped to `Invalid`.
+    pub fn mark_revoking(&self) {
+        self.revoking.store(true, Ordering::Release);
     }
 
-    /// Reports a callback error on the hot path with zero locks and zero per-callback allocations.
-    pub fn report_callback_error(
-        &self,
-        kind: CallbackErrorKind,
-        err: &PublicationError,
-        now_mono_ns: u64,
-    ) -> CallbackLogOutcome {
-        let revoked_ep = self.revoked_epoch.load(Ordering::Acquire);
-        let is_revoked_err = matches!(err, PublicationError::Revoked { .. });
-        if !is_revoked_err && revoked_ep == 0 {
-            log::warn!(
-                "ls-b publication {} intake failed: source={} err={err}",
-                kind.as_str(),
-                format_source_dir_name(&self.source_uuid),
-            );
-            return CallbackLogOutcome::LoggedNonRevoked;
-        }
-
-        // Lock-free atomic count increment (zero blocking, zero allocation).
-        self.suppressed[kind as usize].fetch_add(1, Ordering::Relaxed);
-        self.episode_suppressed_total
-            .fetch_add(1, Ordering::Relaxed);
-
-        if let Some((epoch, reason, window, episode_total)) =
-            self.try_claim_summary_window(now_mono_ns)
-        {
-            self.log_summary_line(epoch, reason, window, episode_total);
-            return CallbackLogOutcome::EmittedSummary {
-                epoch,
-                reason,
-                window,
-                episode_total,
-            };
-        }
-
-        CallbackLogOutcome::Suppressed
+    #[must_use]
+    pub fn is_revoking(&self) -> bool {
+        self.revoking.load(Ordering::Acquire)
     }
 
-    /// Periodic worker-side check so suppressed counts flush at the 60s cadence even if callbacks
-    /// become sparse while revoked. Shares the exact same CAS timestamp gate as callback reports.
-    pub fn maybe_emit_periodic_summary(&self, now_mono_ns: u64) -> Option<SuppressedCounts> {
-        let (epoch, reason, window, episode_total) = self.try_claim_summary_window(now_mono_ns)?;
-        self.log_summary_line(epoch, reason, window, episode_total);
-        Some(window)
+    #[must_use]
+    pub const fn coverage_epoch(&self) -> u64 {
+        self.coverage_epoch
     }
 
-    /// Emits one recovery INFO line when a new coverage epoch is registered after revocation.
-    pub fn on_recovered(&self, new_epoch: u64) -> Option<RevocationFlushSummary> {
-        let prev_epoch = self.revoked_epoch.swap(0, Ordering::AcqRel);
-        if prev_epoch == 0 {
-            return None;
-        }
-        let reason = Invalidation::from_code(self.revoked_reason_code.swap(0, Ordering::AcqRel));
-        self.last_summary_mono_ns.store(0, Ordering::Release);
-        let remaining = self.drain_window_counts();
-        let episode_total = self.episode_suppressed_total.swap(0, Ordering::AcqRel);
-        log::info!(
-            "ls-b publication recovered: source={} prev_epoch={} new_epoch={} prev_reason={:?} suppressed_since_last_summary={} suppressed_total={} by_kind=(account={}, bank_status={}, dead_slot={}, cleared_bank={}, tx={}, entry={}, block_meta={}, block_footer={}, clock={})",
-            format_source_dir_name(&self.source_uuid),
-            prev_epoch,
-            new_epoch,
-            reason,
-            remaining.total(),
-            episode_total,
-            remaining.account,
-            remaining.bank_status,
-            remaining.dead_slot,
-            remaining.cleared_bank,
-            remaining.transaction,
-            remaining.entry,
-            remaining.block_meta,
-            remaining.block_footer,
-            remaining.clock,
-        );
-        Some(RevocationFlushSummary {
-            epoch: prev_epoch,
-            reason,
-            remaining,
-            episode_total,
-        })
-    }
-
-    /// Emits one reload/shutdown INFO line if the producer is unloading while revoked.
-    pub fn on_shutdown_or_reload(&self) -> Option<RevocationFlushSummary> {
-        self.on_shutdown_or_reload_inner("reload_or_shutdown")
-    }
-
-    fn on_shutdown_or_reload_inner(&self, phase: &'static str) -> Option<RevocationFlushSummary> {
-        let prev_epoch = self.revoked_epoch.swap(0, Ordering::AcqRel);
-        if prev_epoch == 0 {
-            return None;
-        }
-        let reason = Invalidation::from_code(self.revoked_reason_code.swap(0, Ordering::AcqRel));
-        self.last_summary_mono_ns.store(0, Ordering::Release);
-        let remaining = self.drain_window_counts();
-        let episode_total = self.episode_suppressed_total.swap(0, Ordering::AcqRel);
-        log::info!(
-            "ls-b publication {} while revoked: source={} epoch={} reason={:?} suppressed_since_last_summary={} suppressed_total={} by_kind=(account={}, bank_status={}, dead_slot={}, cleared_bank={}, tx={}, entry={}, block_meta={}, block_footer={}, clock={})",
-            phase,
-            format_source_dir_name(&self.source_uuid),
-            prev_epoch,
-            reason,
-            remaining.total(),
-            episode_total,
-            remaining.account,
-            remaining.bank_status,
-            remaining.dead_slot,
-            remaining.cleared_bank,
-            remaining.transaction,
-            remaining.entry,
-            remaining.block_meta,
-            remaining.block_footer,
-            remaining.clock,
-        );
-        Some(RevocationFlushSummary {
-            epoch: prev_epoch,
-            reason,
-            remaining,
-            episode_total,
-        })
-    }
-
-    /// Returns current suppressed total for the active revoked episode (lock-free diagnostic).
     #[must_use]
     pub fn episode_suppressed_total(&self) -> u64 {
         self.episode_suppressed_total.load(Ordering::Relaxed)
     }
 
-    /// Returns currently tracked revoked epoch (`0` when not in revoked suppression).
-    #[must_use]
-    pub fn revoked_epoch(&self) -> u64 {
-        self.revoked_epoch.load(Ordering::Acquire)
+    fn record_suppressed(&self, kind: CallbackErrorKind) {
+        self.suppressed[kind as usize].fetch_add(1, Ordering::Relaxed);
+        self.episode_suppressed_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn try_claim_summary_window(
         &self,
         now_mono_ns: u64,
     ) -> Option<(u64, Option<Invalidation>, SuppressedCounts, u64)> {
-        if now_mono_ns == 0 {
-            return None;
-        }
-        let epoch = self.revoked_epoch.load(Ordering::Acquire);
-        if epoch == 0 {
+        if now_mono_ns == 0 || self.closed.load(Ordering::Acquire) {
             return None;
         }
         let last_ns = self.last_summary_mono_ns.load(Ordering::Relaxed);
@@ -359,9 +231,9 @@ impl RevocationLogTracker {
         if window.total() == 0 {
             return None;
         }
-        let reason = Invalidation::from_code(self.revoked_reason_code.load(Ordering::Acquire));
+        let reason = Invalidation::from_code(self.reason_code.load(Ordering::Acquire));
         let episode_total = self.episode_suppressed_total.load(Ordering::Relaxed);
-        Some((epoch, reason, window, episode_total))
+        Some((self.coverage_epoch, reason, window, episode_total))
     }
 
     fn drain_window_counts(&self) -> SuppressedCounts {
@@ -374,7 +246,6 @@ impl RevocationLogTracker {
 
     fn log_summary_line(
         &self,
-        epoch: u64,
         reason: Option<Invalidation>,
         window: SuppressedCounts,
         episode_total: u64,
@@ -382,7 +253,7 @@ impl RevocationLogTracker {
         log::warn!(
             "ls-b publication revoked summary: source={} epoch={} reason={:?} suppressed_window={} suppressed_total={} by_kind=(account={}, bank_status={}, dead_slot={}, cleared_bank={}, tx={}, entry={}, block_meta={}, block_footer={}, clock={})",
             format_source_dir_name(&self.source_uuid),
-            epoch,
+            self.coverage_epoch,
             reason,
             window.total(),
             episode_total,
@@ -399,19 +270,259 @@ impl RevocationLogTracker {
     }
 }
 
+/// Source-scoped, lock-free revocation logging and callback WARN suppression tracker.
+#[derive(Debug)]
+pub struct RevocationLogTracker {
+    source_uuid: [u8; 16],
+    /// Pre-allocated episode of the currently installed epoch (set on registration).
+    current_epoch_episode: ArcSwapOption<RevocationEpisode>,
+    /// Activated revoked episode (set on first-cause revocation transition; cleared on recovery/shutdown).
+    current_revoked: ArcSwapOption<RevocationEpisode>,
+}
+
+impl RevocationLogTracker {
+    #[must_use]
+    pub fn new(source_uuid: [u8; 16]) -> Self {
+        Self {
+            source_uuid,
+            current_epoch_episode: ArcSwapOption::empty(),
+            current_revoked: ArcSwapOption::empty(),
+        }
+    }
+
+    /// Registers a brand-new healthy epoch's pre-zeroed [`RevocationEpisode`] and emits one
+    /// recovery INFO line if an earlier episode was revoked (P2-02).
+    pub fn install_epoch_episode(
+        &self,
+        new_episode: Arc<RevocationEpisode>,
+    ) -> Option<RevocationFlushSummary> {
+        let new_epoch = new_episode.coverage_epoch();
+        // Install the new healthy episode FIRST, then swap out and flush any prior revoked
+        // episode so late callbacks from the old epoch can never land in `new_episode`.
+        self.current_epoch_episode.store(Some(new_episode));
+        let prev = self.current_revoked.swap(None)?;
+        Some(Self::flush_episode(
+            &prev,
+            FlushPhase::Recovered { new_epoch },
+        ))
+    }
+
+    /// Activates `episode` on the single winning first-cause revocation transition and emits the
+    /// one-time WARN line containing `source`, `epoch`, `revocation_epoch`, `reason`, and `trigger`.
+    ///
+    /// Never zeroes `episode`'s counters so any callbacks that raced between `mark_revoking()` and
+    /// `activate_episode()` are preserved intact (P2-02).
+    pub fn activate_episode(
+        &self,
+        episode: Arc<RevocationEpisode>,
+        revocation_epoch: u64,
+        reason: Invalidation,
+        trigger: &'static str,
+        now_mono_ns: u64,
+    ) {
+        episode.mark_revoking();
+        episode.reason_code.store(reason.code(), Ordering::Release);
+        if now_mono_ns != 0 {
+            let _ = episode.last_summary_mono_ns.compare_exchange(
+                0,
+                now_mono_ns,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+
+        let coverage_epoch = episode.coverage_epoch();
+        let prev = self.current_revoked.swap(Some(episode));
+        if let Some(prev_ep) = prev {
+            if prev_ep.coverage_epoch() != coverage_epoch {
+                let _ = Self::flush_episode(
+                    &prev_ep,
+                    FlushPhase::ShutdownOrReload("superseded_revoked_epoch"),
+                );
+            }
+        }
+
+        log::warn!(
+            "ls-b publication revoked: source={} epoch={} revocation_epoch={} reason={:?} trigger={}",
+            format_source_dir_name(&self.source_uuid),
+            coverage_epoch,
+            revocation_epoch,
+            reason,
+            trigger,
+        );
+    }
+
+    /// Reports a callback error on the hot path with zero locks and zero per-callback allocations.
+    pub fn report_callback_error(
+        &self,
+        kind: CallbackErrorKind,
+        err: &PublicationError,
+        now_mono_ns: u64,
+    ) -> CallbackLogOutcome {
+        let cur_revoked = self.current_revoked.load();
+        if let Some(ep) = cur_revoked.as_ref() {
+            ep.record_suppressed(kind);
+            if let Some((epoch, reason, window, episode_total)) =
+                ep.try_claim_summary_window(now_mono_ns)
+            {
+                ep.log_summary_line(reason, window, episode_total);
+                return CallbackLogOutcome::EmittedSummary {
+                    epoch,
+                    reason,
+                    window,
+                    episode_total,
+                };
+            }
+            return CallbackLogOutcome::Suppressed;
+        }
+
+        if matches!(err, PublicationError::Revoked { .. }) {
+            // Either the current epoch is mid-initialisation (`mark_revoking()` already set before
+            // `control.invalidate`, `activate_episode()` not yet finished) OR this is a late
+            // `Revoked` error from a previously recovered epoch.
+            let cur_epoch = self.current_epoch_episode.load();
+            if let Some(ep) = cur_epoch.as_ref() {
+                if ep.is_revoking() && !ep.closed.load(Ordering::Acquire) {
+                    ep.record_suppressed(kind);
+                    if let Some((epoch, reason, window, episode_total)) =
+                        ep.try_claim_summary_window(now_mono_ns)
+                    {
+                        ep.log_summary_line(reason, window, episode_total);
+                        return CallbackLogOutcome::EmittedSummary {
+                            epoch,
+                            reason,
+                            window,
+                            episode_total,
+                        };
+                    }
+                    return CallbackLogOutcome::Suppressed;
+                }
+            }
+            // Stale `Revoked` error from an older recovered epoch: suppress without touching the
+            // new healthy epoch's counters!
+            return CallbackLogOutcome::SuppressedStaleAfterRecovery;
+        }
+
+        log::warn!(
+            "ls-b publication {} intake failed: source={} err={err}",
+            kind.as_str(),
+            format_source_dir_name(&self.source_uuid),
+        );
+        CallbackLogOutcome::LoggedNonRevoked
+    }
+
+    /// Periodic worker-side check so suppressed counts flush at the 60s cadence even if callbacks
+    /// become sparse while revoked. Shares the exact same CAS timestamp gate as callback reports.
+    pub fn maybe_emit_periodic_summary(&self, now_mono_ns: u64) -> Option<SuppressedCounts> {
+        let cur_revoked = self.current_revoked.load();
+        let ep = cur_revoked.as_ref()?;
+        let (_epoch, reason, window, episode_total) = ep.try_claim_summary_window(now_mono_ns)?;
+        ep.log_summary_line(reason, window, episode_total);
+        Some(window)
+    }
+
+    /// Emits one reload/shutdown INFO line if the producer is unloading while revoked.
+    pub fn on_shutdown_or_reload(&self) -> Option<RevocationFlushSummary> {
+        self.current_epoch_episode.store(None);
+        let prev = self.current_revoked.swap(None)?;
+        Some(Self::flush_episode(
+            &prev,
+            FlushPhase::ShutdownOrReload("reload_or_shutdown"),
+        ))
+    }
+
+    /// Returns current suppressed total for the active revoked episode (lock-free diagnostic).
+    #[must_use]
+    pub fn episode_suppressed_total(&self) -> u64 {
+        let cur = self.current_revoked.load();
+        cur.as_ref().map_or(0, |ep| ep.episode_suppressed_total())
+    }
+
+    /// Returns currently tracked revoked epoch (`0` when not in revoked suppression).
+    #[must_use]
+    pub fn revoked_epoch(&self) -> u64 {
+        let cur = self.current_revoked.load();
+        cur.as_ref().map_or(0, |ep| ep.coverage_epoch())
+    }
+
+    fn flush_episode(ep: &RevocationEpisode, phase: FlushPhase) -> RevocationFlushSummary {
+        ep.closed.store(true, Ordering::Release);
+        let reason = Invalidation::from_code(ep.reason_code.load(Ordering::Acquire));
+        let remaining = ep.drain_window_counts();
+        let episode_total = ep.episode_suppressed_total.load(Ordering::Acquire);
+        match phase {
+            FlushPhase::Recovered { new_epoch } => {
+                log::info!(
+                    "ls-b publication recovered: source={} prev_epoch={} new_epoch={} prev_reason={:?} suppressed_since_last_summary={} suppressed_total={} by_kind=(account={}, bank_status={}, dead_slot={}, cleared_bank={}, tx={}, entry={}, block_meta={}, block_footer={}, clock={})",
+                    format_source_dir_name(&ep.source_uuid),
+                    ep.coverage_epoch,
+                    new_epoch,
+                    reason,
+                    remaining.total(),
+                    episode_total,
+                    remaining.account,
+                    remaining.bank_status,
+                    remaining.dead_slot,
+                    remaining.cleared_bank,
+                    remaining.transaction,
+                    remaining.entry,
+                    remaining.block_meta,
+                    remaining.block_footer,
+                    remaining.clock,
+                );
+            }
+            FlushPhase::ShutdownOrReload(label) => {
+                log::info!(
+                    "ls-b publication {} while revoked: source={} epoch={} reason={:?} suppressed_since_last_summary={} suppressed_total={} by_kind=(account={}, bank_status={}, dead_slot={}, cleared_bank={}, tx={}, entry={}, block_meta={}, block_footer={}, clock={})",
+                    label,
+                    format_source_dir_name(&ep.source_uuid),
+                    ep.coverage_epoch,
+                    reason,
+                    remaining.total(),
+                    episode_total,
+                    remaining.account,
+                    remaining.bank_status,
+                    remaining.dead_slot,
+                    remaining.cleared_bank,
+                    remaining.transaction,
+                    remaining.entry,
+                    remaining.block_meta,
+                    remaining.block_footer,
+                    remaining.clock,
+                );
+            }
+        }
+        RevocationFlushSummary {
+            epoch: ep.coverage_epoch,
+            reason,
+            remaining,
+            episode_total,
+        }
+    }
+}
+
+enum FlushPhase {
+    Recovered { new_epoch: u64 },
+    ShutdownOrReload(&'static str),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn suppresses_per_callback_warns_emits_at_most_once_per_60s_and_flushes_on_recovery() {
-        let tracker = RevocationLogTracker::new([0xab; 16]);
+        let src = [0xab; 16];
+        let tracker = RevocationLogTracker::new(src);
+        let ep1 = Arc::new(RevocationEpisode::new(src, 1));
+        assert_eq!(tracker.install_epoch_episode(Arc::clone(&ep1)), None);
+
         let t0: u64 = 1_000_000_000;
-        tracker.on_epoch_revoked(
-            1,
+        tracker.activate_episode(
+            Arc::clone(&ep1),
             2,
             Invalidation::SourceConflict,
-            "bootstrap_verified_publication",
+            "bootstrap_verified_completion",
             t0,
         );
         assert_eq!(tracker.revoked_epoch(), 1);
@@ -478,22 +589,148 @@ mod tests {
             None
         );
 
-        // Recovery flushes remaining counts and clears revoked state.
-        let flushed = tracker.on_recovered(2).expect("recovery summary");
+        // Recovery installs epoch 2's fresh episode, flushes remaining counts, and clears revoked.
+        let ep2 = Arc::new(RevocationEpisode::new(src, 2));
+        let flushed = tracker
+            .install_epoch_episode(Arc::clone(&ep2))
+            .expect("recovery summary");
         assert_eq!(flushed.epoch, 1);
         assert_eq!(flushed.reason, Some(Invalidation::SourceConflict));
         assert_eq!(flushed.remaining.clock, 1);
         assert_eq!(flushed.remaining.total(), 1);
         assert_eq!(flushed.episode_total, 1003);
         assert_eq!(tracker.revoked_epoch(), 0);
-        assert_eq!(tracker.on_recovered(3), None);
+
+        let ep3 = Arc::new(RevocationEpisode::new(src, 3));
+        assert_eq!(tracker.install_epoch_episode(ep3), None);
+    }
+
+    #[test]
+    fn p2_02_callback_racing_initialisation_is_not_lost() {
+        let src = [0x11; 16];
+        let tracker = RevocationLogTracker::new(src);
+        let ep1 = Arc::new(RevocationEpisode::new(src, 1));
+        assert_eq!(tracker.install_epoch_episode(Arc::clone(&ep1)), None);
+
+        // Step 1 of revocation: mark_revoking() runs before control.invalidate().
+        ep1.mark_revoking();
+
+        // Callback races BEFORE activate_episode() finishes!
+        let revoked_err = PublicationError::Revoked {
+            reason: Invalidation::DeadFork,
+            revocation_epoch: 2,
+        };
+        let t0: u64 = 2_000_000_000;
+        assert_eq!(
+            tracker.report_callback_error(CallbackErrorKind::Account, &revoked_err, t0),
+            CallbackLogOutcome::Suppressed
+        );
+        assert_eq!(
+            tracker.report_callback_error(CallbackErrorKind::BankStatus, &revoked_err, t0 + 10),
+            CallbackLogOutcome::Suppressed
+        );
+
+        // Now activate_episode() completes — MUST NOT zero out the 2 racing counts!
+        tracker.activate_episode(
+            Arc::clone(&ep1),
+            2,
+            Invalidation::DeadFork,
+            "dead_slot_not_proven_unrelated_to_published",
+            t0 + 20,
+        );
+        assert_eq!(tracker.episode_suppressed_total(), 2);
+
+        // Recovery must report both racing callbacks intact.
+        let ep2 = Arc::new(RevocationEpisode::new(src, 2));
+        let flushed = tracker
+            .install_epoch_episode(ep2)
+            .expect("recovery summary includes racing callbacks");
+        assert_eq!(flushed.remaining.account, 1);
+        assert_eq!(flushed.remaining.bank_status, 1);
+        assert_eq!(flushed.episode_total, 2);
+    }
+
+    #[test]
+    fn p2_02_late_callback_during_recovery_does_not_bleed_into_next_episode() {
+        let src = [0x22; 16];
+        let tracker = RevocationLogTracker::new(src);
+        let ep1 = Arc::new(RevocationEpisode::new(src, 1));
+        assert_eq!(tracker.install_epoch_episode(Arc::clone(&ep1)), None);
+
+        let t0: u64 = 3_000_000_000;
+        tracker.activate_episode(
+            Arc::clone(&ep1),
+            2,
+            Invalidation::LateData,
+            "account_intake_after_fence_closed",
+            t0,
+        );
+
+        let err1 = PublicationError::Revoked {
+            reason: Invalidation::LateData,
+            revocation_epoch: 2,
+        };
+        assert_eq!(
+            tracker.report_callback_error(CallbackErrorKind::Account, &err1, t0 + 100),
+            CallbackLogOutcome::Suppressed
+        );
+
+        // Epoch 2 registers and recovers.
+        let ep2 = Arc::new(RevocationEpisode::new(src, 2));
+        let flushed1 = tracker
+            .install_epoch_episode(Arc::clone(&ep2))
+            .expect("flush epoch 1");
+        assert_eq!(flushed1.episode_total, 1);
+        assert_eq!(tracker.revoked_epoch(), 0);
+
+        // Late callback from epoch 1 arrives AFTER recovery while epoch 2 is healthy.
+        assert_eq!(
+            tracker.report_callback_error(CallbackErrorKind::Account, &err1, t0 + 200),
+            CallbackLogOutcome::SuppressedStaleAfterRecovery
+        );
+        assert_eq!(ep2.episode_suppressed_total(), 0);
+
+        // If epoch 2 later revokes, its counts MUST start cleanly at 0 (no bleed from epoch 1).
+        tracker.activate_episode(
+            Arc::clone(&ep2),
+            2,
+            Invalidation::ResourceLimit,
+            "intake_bytes_budget_exhausted",
+            t0 + 500,
+        );
+        assert_eq!(tracker.episode_suppressed_total(), 0);
+        let err2 = PublicationError::Revoked {
+            reason: Invalidation::ResourceLimit,
+            revocation_epoch: 2,
+        };
+        assert_eq!(
+            tracker.report_callback_error(CallbackErrorKind::DeadSlot, &err2, t0 + 600),
+            CallbackLogOutcome::Suppressed
+        );
+        let flushed2 = tracker
+            .on_shutdown_or_reload()
+            .expect("flush epoch 2 on shutdown");
+        assert_eq!(flushed2.epoch, 2);
+        assert_eq!(flushed2.remaining.account, 0);
+        assert_eq!(flushed2.remaining.dead_slot, 1);
+        assert_eq!(flushed2.episode_total, 1);
     }
 
     #[test]
     fn shutdown_or_reload_while_revoked_flushes_once() {
-        let tracker = RevocationLogTracker::new([0xcd; 16]);
+        let src = [0xcd; 16];
+        let tracker = RevocationLogTracker::new(src);
+        let ep3 = Arc::new(RevocationEpisode::new(src, 3));
+        assert_eq!(tracker.install_epoch_episode(Arc::clone(&ep3)), None);
+
         let t0: u64 = 5_000_000_000;
-        tracker.on_epoch_revoked(3, 2, Invalidation::DeadFork, "dead_slot_affects_chain", t0);
+        tracker.activate_episode(
+            ep3,
+            2,
+            Invalidation::DeadFork,
+            "dead_slot_affects_chain",
+            t0,
+        );
 
         let err = PublicationError::Revoked {
             reason: Invalidation::DeadFork,

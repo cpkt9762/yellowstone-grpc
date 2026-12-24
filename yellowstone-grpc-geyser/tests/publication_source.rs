@@ -6661,3 +6661,147 @@ fn p1_01_channel_loss_blocks_bootstrap_root_parent_resolution() {
     assert!(ep.is_revoked());
     assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
 }
+
+#[test]
+fn p2_02_concurrent_revocation_winner_aligns_reason_trigger_and_control_fatal_code() {
+    let td = TestDir::new("p2-02-race");
+    let producer = start_producer(
+        &td,
+        98,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let manifest = standard_manifest();
+    let mut prev_epoch = 0u64;
+
+    for _ in 0..32 {
+        let ack = register_epoch(
+            &producer,
+            manifest.clone(),
+            prev_epoch,
+            Limits::hard_limits(),
+        );
+        prev_epoch = ack.coverage.coverage_epoch;
+        let ep = producer.active_epoch().expect("active epoch");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let ep_a = Arc::clone(&ep);
+        let b_a = Arc::clone(&barrier);
+        let t_a = std::thread::spawn(move || {
+            b_a.wait();
+            ep_a.invalidate_with_cause(Invalidation::DeadFork, "race_trigger_dead_fork");
+        });
+
+        let ep_b = Arc::clone(&ep);
+        let b_b = Arc::clone(&barrier);
+        let t_b = std::thread::spawn(move || {
+            b_b.wait();
+            ep_b.invalidate_with_cause(Invalidation::LateData, "race_trigger_late_data");
+        });
+
+        t_a.join().expect("thread A");
+        t_b.join().expect("thread B");
+
+        let reason = ep.fatal_reason().expect("fatal_reason must be set");
+        let trigger = ep.fatal_trigger().expect("fatal_trigger must be set");
+        let ctrl_code = ep.control_snapshot().fatal_code;
+        assert_eq!(ctrl_code, reason.code());
+        match (reason, trigger) {
+            (Invalidation::DeadFork, "race_trigger_dead_fork")
+            | (Invalidation::LateData, "race_trigger_late_data") => {}
+            other => panic!("mismatched first-cause (reason, trigger) pair: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn p2_02_distinct_ipc_rejection_points_record_specific_triggers() {
+    let td = TestDir::new("p2-02-ipc-triggers");
+    let mut lim = Limits::hard_limits();
+    lim.control_frame_bytes = 2048;
+    let producer = start_producer(
+        &td,
+        99,
+        lim,
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        true,
+    );
+    let manifest = standard_manifest();
+    let source_digest = producer.registry().source_digest();
+    let mut prev_epoch = 0u64;
+
+    // Helper: connect owner via IPC and register a fresh epoch (consumes request_id 1 and 2).
+    let connect_and_register = |prev_ep: u64| -> (IpcControlClient, u64) {
+        let mut client =
+            IpcControlClient::connect(&td.sock_path, Duration::from_secs(2)).expect("ipc connect");
+        let _ = client.hello().expect("Hello req_id=1");
+        let ack = client
+            .register_manifest(source_digest, prev_ep, lim, &manifest)
+            .expect("RegisterManifest req_id=2");
+        (client, ack.coverage.coverage_epoch)
+    };
+
+    // 1. Out-of-order request_id (replay request_id = 2 instead of 3).
+    {
+        let (mut c, ep_num) = connect_and_register(prev_epoch);
+        prev_epoch = ep_num;
+        let bad_hdr = make_ipc_header(IpcOpcode::Close.as_u16(), 2, 0, ep_num);
+        let (resp_hdr, _) = c.send_raw_frame(&bad_hdr, &[]).expect("error frame");
+        assert_eq!(resp_hdr.opcode, 0xffff);
+        let ep = producer.active_epoch().expect("active epoch");
+        assert_eq!(ep.fatal_trigger(), Some("ipc_request_id_out_of_order"));
+    }
+
+    // 2. Unknown opcode (0x00fe with valid request_id = 3).
+    {
+        let (mut c, ep_num) = connect_and_register(prev_epoch);
+        prev_epoch = ep_num;
+        let bad_hdr = make_ipc_header(0x00fe, 3, 0, ep_num);
+        let (resp_hdr, _) = c.send_raw_frame(&bad_hdr, &[]).expect("error frame");
+        assert_eq!(resp_hdr.opcode, 0xffff);
+        let ep = producer.active_epoch().expect("active epoch");
+        assert_eq!(ep.fatal_trigger(), Some("ipc_unknown_opcode"));
+    }
+
+    // 3. Invalid IPC header magic (corrupt first byte).
+    {
+        let (mut c, ep_num) = connect_and_register(prev_epoch);
+        prev_epoch = ep_num;
+        let mut bad_hdr = make_ipc_header(IpcOpcode::Close.as_u16(), 3, 0, ep_num);
+        bad_hdr.magic[0] = b'X';
+        let (resp_hdr, _) = c.send_raw_frame(&bad_hdr, &[]).expect("error frame");
+        assert_eq!(resp_hdr.opcode, 0xffff);
+        let ep = producer.active_epoch().expect("active epoch");
+        assert_eq!(
+            ep.fatal_trigger(),
+            Some("ipc_invalid_header_magic_or_version")
+        );
+    }
+
+    // 4. Truncated FinishBaseline payload (request_id = 3, payload_len = 4).
+    {
+        let (mut c, ep_num) = connect_and_register(prev_epoch);
+        prev_epoch = ep_num;
+        let bad_hdr = make_ipc_header(IpcOpcode::FinishBaseline.as_u16(), 3, 4, ep_num);
+        let (resp_hdr, _) = c
+            .send_raw_frame(&bad_hdr, &[1, 2, 3, 4])
+            .expect("error frame");
+        assert_eq!(resp_hdr.opcode, 0xffff);
+        let ep = producer.active_epoch().expect("active epoch");
+        assert_eq!(
+            ep.fatal_trigger(),
+            Some("ipc_finish_baseline_decode_failed")
+        );
+    }
+
+    // 5. Explicit owner Close.
+    {
+        let (mut c, ep_num) = connect_and_register(prev_epoch);
+        c.close(ep_num).expect("explicit owner Close");
+        let ep = producer.active_epoch().expect("active epoch");
+        assert_eq!(ep.fatal_trigger(), Some("ipc_owner_explicit_close"));
+    }
+}

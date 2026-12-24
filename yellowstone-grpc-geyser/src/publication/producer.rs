@@ -800,8 +800,10 @@ impl IpcBackend for PublicationProducer {
         self.get_bank_anchor(slot)
     }
 
-    fn on_owner_closed(&self, session_id: u64, reason: Invalidation) {
-        let _ = self.registry.close_owner_session(session_id, reason);
+    fn on_owner_closed(&self, session_id: u64, reason: Invalidation, trigger: &'static str) {
+        let _ = self
+            .registry
+            .close_owner_session_with_cause(session_id, reason, trigger);
     }
 
     fn on_reader_disconnected(&self, session_id: u64) {

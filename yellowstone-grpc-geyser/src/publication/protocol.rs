@@ -126,8 +126,10 @@ pub trait IpcBackend: Send + Sync + 'static {
         ))
     }
 
-    fn on_owner_closed(&self, session_id: u64, reason: Invalidation) {
-        let _ = self.registry().close_owner_session(session_id, reason);
+    fn on_owner_closed(&self, session_id: u64, reason: Invalidation, trigger: &'static str) {
+        let _ = self
+            .registry()
+            .close_owner_session_with_cause(session_id, reason, trigger);
     }
 
     fn on_reader_disconnected(&self, session_id: u64) {
@@ -312,7 +314,11 @@ fn handle_connection(
             Ok(None) => continue,
             Err(PublicationError::UnsupportedFormat { .. }) => {
                 if matches!(role, SessionRole::Owner(_)) {
-                    backend.on_owner_closed(session_id, Invalidation::SourceGap);
+                    backend.on_owner_closed(
+                        session_id,
+                        Invalidation::SourceGap,
+                        "ipc_invalid_header_magic_or_version",
+                    );
                 }
                 let _ = send_error(
                     &mut stream,
@@ -326,7 +332,11 @@ fn handle_connection(
             }
             Err(PublicationError::InvalidLength { .. }) => {
                 if matches!(role, SessionRole::Owner(_)) {
-                    backend.on_owner_closed(session_id, Invalidation::SourceGap);
+                    backend.on_owner_closed(
+                        session_id,
+                        Invalidation::SourceGap,
+                        "ipc_frame_length_exceeds_limit",
+                    );
                 }
                 let _ = send_error(
                     &mut stream,
@@ -343,7 +353,11 @@ fn handle_connection(
 
         if hdr.request_id != expected_req_id {
             if matches!(role, SessionRole::Owner(_)) {
-                backend.on_owner_closed(session_id, Invalidation::SourceGap);
+                backend.on_owner_closed(
+                    session_id,
+                    Invalidation::SourceGap,
+                    "ipc_request_id_out_of_order",
+                );
             }
             let _ = send_error(
                 &mut stream,
@@ -362,7 +376,7 @@ fn handle_connection(
 
         let Ok(opcode) = IpcOpcode::from_u16(hdr.opcode) else {
             if matches!(role, SessionRole::Owner(_)) {
-                backend.on_owner_closed(session_id, Invalidation::SourceGap);
+                backend.on_owner_closed(session_id, Invalidation::SourceGap, "ipc_unknown_opcode");
             }
             let _ = send_error(
                 &mut stream,
@@ -376,6 +390,13 @@ fn handle_connection(
         };
 
         let Ok(payload_len) = usize::try_from(hdr.payload_len) else {
+            if matches!(role, SessionRole::Owner(_)) {
+                backend.on_owner_closed(
+                    session_id,
+                    Invalidation::SourceGap,
+                    "ipc_payload_length_overflow",
+                );
+            }
             let _ = send_error(
                 &mut stream,
                 hdr.request_id,
@@ -493,6 +514,13 @@ fn handle_connection(
         // Exact-length payload read (fails closed on EOF / short read / timeout).
         let mut payload = vec![0u8; payload_len];
         if payload_len > 0 && stream.read_exact(&mut payload).is_err() {
+            if matches!(role, SessionRole::Owner(_)) {
+                backend.on_owner_closed(
+                    session_id,
+                    Invalidation::SourceChanged,
+                    "ipc_payload_read_failed",
+                );
+            }
             break;
         }
 
@@ -515,7 +543,11 @@ fn handle_connection(
 
     match role {
         SessionRole::Owner(_) => {
-            backend.on_owner_closed(session_id, Invalidation::SourceChanged);
+            backend.on_owner_closed(
+                session_id,
+                Invalidation::SourceChanged,
+                "ipc_owner_connection_disconnected",
+            );
         }
         SessionRole::Reader { .. } => {
             backend.on_reader_disconnected(session_id);
@@ -672,7 +704,11 @@ fn dispatch_request(
                         Invalidation::SourceGap
                     };
                     if matches!(*role, SessionRole::Owner(_)) {
-                        backend.on_owner_closed(session_id, inv);
+                        backend.on_owner_closed(
+                            session_id,
+                            inv,
+                            "ipc_submit_baseline_decode_failed",
+                        );
                     }
                     let _ = send_error(
                         stream,
@@ -733,7 +769,11 @@ fn dispatch_request(
             } = match decode_finish_baseline_payload(&payload) {
                 Ok(v) => v,
                 Err((code, msg)) => {
-                    backend.on_owner_closed(session_id, Invalidation::SourceGap);
+                    backend.on_owner_closed(
+                        session_id,
+                        Invalidation::SourceGap,
+                        "ipc_finish_baseline_decode_failed",
+                    );
                     let _ = send_error(
                         stream,
                         hdr.request_id,
@@ -1069,7 +1109,11 @@ fn dispatch_request(
             match *role {
                 SessionRole::Owner(_) => {
                     // Revoke owner epoch BEFORE sending Close ACK (§2.2.2).
-                    backend.on_owner_closed(session_id, Invalidation::SourceChanged);
+                    backend.on_owner_closed(
+                        session_id,
+                        Invalidation::SourceChanged,
+                        "ipc_owner_explicit_close",
+                    );
                     *role = SessionRole::Unassigned;
                 }
                 SessionRole::Reader { .. } => {
