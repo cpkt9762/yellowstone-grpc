@@ -194,6 +194,28 @@ impl BankAccumulator {
             .or_else(|| self.processed.and_then(|(p, _, _)| p))
     }
 
+    /// Returns the declared `parent_slot` only when all observed callbacks agree.
+    /// Returns `Err(())` if any two observed callbacks disagree (must never be silently retired).
+    fn consistent_declared_parent_slot(&self) -> Result<Option<u64>, ()> {
+        let mut found: Option<u64> = None;
+        let candidates = [
+            self.blockmeta.map(|(m, _)| m.parent_slot),
+            self.receipt.map(|r| r.parent_slot),
+            self.created_bank.and_then(|(p, _, _)| p),
+            self.processed.and_then(|(p, _, _)| p),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if let Some(prev) = found {
+                if prev != cand {
+                    return Err(());
+                }
+            } else {
+                found = Some(cand);
+            }
+        }
+        Ok(found)
+    }
+
     fn charge_delta(&mut self, bytes: u64, per_bank_cap: u64) -> Result<(), PublicationError> {
         let Some(next) = self.bank_delta_bytes.checked_add(bytes) else {
             return Err(PublicationError::ArithmeticOverflow {
@@ -781,12 +803,26 @@ impl BankManager {
         // Check known authoritative winner on admission of late data (P1-04).
         if let Some(&winner_bid) = self.authoritative_by_slot.get(&key.0) {
             if winner_bid != key.1 {
-                self.retire_bank(key, RetiredReason::Abandoned)?;
+                self.retire_proven_closure(
+                    &[key],
+                    RetiredReason::Abandoned,
+                    (
+                        Invalidation::ForkSuperseded,
+                        "abandoned_bank_in_published_or_baseline_chain",
+                    ),
+                )?;
                 return Ok(false);
             }
         }
         if is_abandoned(&self.roots, key) {
-            self.retire_bank(key, RetiredReason::Abandoned)?;
+            self.retire_proven_closure(
+                &[key],
+                RetiredReason::Abandoned,
+                (
+                    Invalidation::ForkSuperseded,
+                    "rooted_bank_abandoned_published_or_baseline_chain",
+                ),
+            )?;
             return Ok(false);
         }
         Ok(true)
@@ -1348,7 +1384,7 @@ impl BankManager {
                 "confirmed_bank_superseded_published_or_baseline_chain",
             ));
         }
-        // Retire unpublished sibling losers at this slot.
+        // Retire unpublished sibling losers at this slot together with their exact descendants.
         let losers: Vec<BankKey> = self
             .pending
             .keys()
@@ -1356,9 +1392,14 @@ impl BankManager {
             .copied()
             .filter(|&(s, b)| s == slot && b != bank_id)
             .collect();
-        for loser in losers {
-            self.retire_bank_and_descendants(loser, RetiredReason::Abandoned)?;
-        }
+        self.retire_proven_closure(
+            &losers,
+            RetiredReason::Abandoned,
+            (
+                Invalidation::ForkSuperseded,
+                "confirmed_bank_superseded_published_or_baseline_chain",
+            ),
+        )?;
         Ok(())
     }
 
@@ -1412,41 +1453,48 @@ impl BankManager {
             );
         }
 
-        // Check whether published or baseline chain is on a losing fork for `(parent_slot, slot]`.
-        let published_abandoned = self
-            .published_chain
-            .iter()
-            .any(|&bk| is_abandoned(&self.roots, bk));
-        let baseline_abandoned = self
-            .baseline_anchors
-            .iter()
-            .any(|&bk| is_abandoned(&self.roots, bk));
-        if published_abandoned || baseline_abandoned {
+        // Check whether any protected bank (published, baseline, or normalization ancestor closure)
+        // is on a losing fork for `(parent_slot, slot]`.
+        let protected = self.collect_published_and_baseline_ancestors();
+        if protected.iter().any(|&bk| is_abandoned(&self.roots, bk)) {
             return Err(self.fail_epoch(
                 Invalidation::ForkSuperseded,
                 "rooted_bank_abandoned_published_or_baseline_chain",
             ));
         }
 
-        // Immediately retire provably abandoned unpublished pending/completed banks (§2.2.4 / §2.2.5).
-        let abandoned_pending: Vec<BankKey> = self
+        // Immediately retire provably abandoned unpublished pending/completed banks together with
+        // their full proven descendant closure (D2 / §2.2.4 / §2.2.5).
+        let winner_hash = self.known_blockhash((slot, bank_id));
+        let mut abandoned_seeds: Vec<BankKey> = self
             .pending
             .keys()
+            .chain(self.completed.keys())
             .copied()
             .filter(|&bk| is_abandoned(&self.roots, bk))
             .collect();
-        for bk in abandoned_pending {
-            self.retire_bank(bk, RetiredReason::Abandoned)?;
+        for (&pk, acc) in &self.pending {
+            let Ok(Some(ps)) = acc.consistent_declared_parent_slot() else {
+                continue;
+            };
+            if self.is_slot_skipped(ps) {
+                abandoned_seeds.push(pk);
+            } else if ps == slot {
+                if let (Some(wh), Some((meta, _))) = (winner_hash, acc.blockmeta) {
+                    if meta.parent_last_blockhash != wh {
+                        abandoned_seeds.push(pk);
+                    }
+                }
+            }
         }
-        let abandoned_completed: Vec<BankKey> = self
-            .completed
-            .keys()
-            .copied()
-            .filter(|&bk| !self.published_chain.contains(&bk) && is_abandoned(&self.roots, bk))
-            .collect();
-        for bk in abandoned_completed {
-            self.retire_bank_and_descendants(bk, RetiredReason::Abandoned)?;
-        }
+        self.retire_proven_closure(
+            &abandoned_seeds,
+            RetiredReason::Abandoned,
+            (
+                Invalidation::ForkSuperseded,
+                "rooted_bank_abandoned_published_or_baseline_chain",
+            ),
+        )?;
 
         // P1-08: once Ready, a Rooted bank on the published chain proves every strictly earlier
         // bank is finalized and can be safely reclaimed behind this proven GC floor.
@@ -1523,9 +1571,14 @@ impl BankManager {
             ));
         }
 
-        for bk in affected_banks {
-            self.retire_bank_and_descendants(bk, RetiredReason::Dead)?;
-        }
+        self.retire_proven_closure(
+            &affected_banks,
+            RetiredReason::Dead,
+            (
+                Invalidation::DeadFork,
+                "dead_slot_not_proven_unrelated_to_published",
+            ),
+        )?;
         Ok(())
     }
 
@@ -1538,7 +1591,14 @@ impl BankManager {
                 "cleared_bank_in_published_or_baseline_ancestors",
             ));
         }
-        self.retire_bank_and_descendants(target, RetiredReason::Cleared)?;
+        self.retire_proven_closure(
+            &[target],
+            RetiredReason::Cleared,
+            (
+                Invalidation::ClearedBank,
+                "cleared_bank_in_published_or_baseline_ancestors",
+            ),
+        )?;
         Ok(())
     }
 
@@ -1602,109 +1662,206 @@ impl BankManager {
         })
     }
 
-    fn retire_bank(&mut self, key: BankKey, reason: RetiredReason) -> Result<(), PublicationError> {
-        self.pending.remove(&key);
-        self.completed.remove(&key);
-        self.intake.remove_gate(key.0, key.1);
-        if !self.retired.contains_key(&key) {
-            let entry_ticket = match self.epoch.budgets.root_retired_entries.reserve(1) {
-                Ok(t) => t,
-                Err(_) => {
-                    return Err(self.fail_epoch(
-                        Invalidation::ResourceLimit,
-                        "root_retired_entries_budget_exhausted_on_retire",
-                    ));
-                }
-            };
-            self.retired.insert(
-                key,
-                RetiredEntry {
-                    reason,
-                    _entry_ticket: entry_ticket,
-                },
-            );
-        }
-        Ok(())
+    fn known_blockhash(&self, key: BankKey) -> Option<[u8; 32]> {
+        self.completed
+            .get(&key)
+            .map(|d| d.bank.last_blockhash)
+            .or_else(|| {
+                self.pending
+                    .get(&key)
+                    .and_then(|acc| acc.blockmeta.map(|(m, _)| m.last_blockhash))
+            })
+            .or_else(|| {
+                self.published_by_slot
+                    .get(&key.0)
+                    .and_then(|&(pub_bid, hash)| (pub_bid == key.1).then_some(hash))
+            })
     }
 
-    /// Retires `root_target` and all of its completed AND pending descendants (P1-05).
-    fn retire_bank_and_descendants(
-        &mut self,
-        root_target: BankKey,
+    fn is_slot_skipped(&self, slot: u64) -> bool {
+        slot.checked_add(1).is_some_and(|next| {
+            self.roots
+                .range(next..)
+                .any(|(_, r)| r.parent_slot.is_some_and(|p| p < slot))
+        })
+    }
+
+    /// Computes the full proven descendant closure of `seeds` purely read-only BEFORE freeing any
+    /// parent metadata (D2).
+    ///
+    /// Ambiguous parent relationships are never included:
+    /// - For `RetiredReason::Abandoned`, pending children are included ONLY when `cur.0` is an
+    ///   entirely skipped slot (no canonical bank can exist at `cur.0`) OR when `cur` has a known
+    ///   unique `last_blockhash` matching the child's `BlockMeta.parent_last_blockhash` with no
+    ///   other bank at `cur.0` sharing that hash.
+    /// - Banks with contradicting `parent_slot` across callbacks are never silently retired.
+    fn collect_retirement_closure(
+        &self,
+        seeds: &[BankKey],
         reason: RetiredReason,
-    ) -> Result<(), PublicationError> {
-        let mut queue = vec![root_target];
-        let mut visited = BTreeSet::new();
+    ) -> BTreeSet<BankKey> {
+        let mut closure = BTreeSet::new();
+        let mut queue: Vec<BankKey> = seeds.to_vec();
         while let Some(cur) = queue.pop() {
-            if !visited.insert(cur) {
+            if !closure.insert(cur) {
                 continue;
             }
-            let cur_hash = self
-                .completed
-                .get(&cur)
-                .map(|d| d.bank.last_blockhash)
-                .or_else(|| {
-                    self.pending
-                        .get(&cur)
-                        .and_then(|acc| acc.blockmeta.map(|(m, _)| m.last_blockhash))
-                });
-            let other_live_at_cur_slot = self
-                .completed
-                .keys()
-                .chain(self.pending.keys())
-                .any(|&(s, b)| s == cur.0 && b != cur.1);
+            let cur_hash = self.known_blockhash(cur);
+            let slot_fully_excluded = match reason {
+                RetiredReason::Dead => self.dead_slots.contains(&cur.0),
+                RetiredReason::Abandoned => self.is_slot_skipped(cur.0),
+                RetiredReason::Cleared => false,
+            };
+            let hash_ambiguous = cur_hash.is_some_and(|h| {
+                self.completed
+                    .iter()
+                    .any(|(&(s, b), d)| s == cur.0 && b != cur.1 && d.bank.last_blockhash == h)
+                    || self.pending.iter().any(|(&(s, b), acc)| {
+                        s == cur.0
+                            && b != cur.1
+                            && acc.blockmeta.is_some_and(|(m, _)| m.last_blockhash == h)
+                    })
+                    || self
+                        .published_by_slot
+                        .get(&cur.0)
+                        .is_some_and(|&(pub_bid, pub_hash)| pub_bid != cur.1 && pub_hash == h)
+            });
 
-            // 1. Completed descendants that explicitly link to `cur`.
-            let completed_children: Vec<BankKey> = self
-                .completed
-                .iter()
-                .filter_map(|(&k, d)| {
-                    ((d.bank.flags & BANK_FLAG_PARENT_ID_PRESENT) != 0
-                        && d.bank.parent_slot == cur.0
-                        && d.bank.parent_bank_id == cur.1)
-                        .then_some(k)
-                })
-                .collect();
-            queue.extend(completed_children);
+            // 1. Completed descendants explicitly linked by `(parent_slot, parent_bank_id)`.
+            for (&k, d) in &self.completed {
+                if (d.bank.flags & BANK_FLAG_PARENT_ID_PRESENT) != 0
+                    && d.bank.parent_slot == cur.0
+                    && d.bank.parent_bank_id == cur.1
+                {
+                    queue.push(k);
+                }
+            }
 
-            // 2. Lineage descendants recorded via `lineage_parents`.
-            let lineage_children: Vec<BankKey> = self
-                .lineage_parents
-                .iter()
-                .filter_map(|(&child, &parent)| (parent == cur).then_some(child))
-                .collect();
-            queue.extend(lineage_children);
+            // 2. Lineage descendants explicitly linked via `lineage_parents`.
+            for (&child, &parent) in &self.lineage_parents {
+                if parent == cur {
+                    queue.push(child);
+                }
+            }
 
-            // 3. Pending descendants (P1-05): cover pending children whose parent is `cur`.
-            let pending_children: Vec<BankKey> = self
-                .pending
-                .iter()
-                .filter_map(|(&pk, acc)| {
-                    if pk == cur {
-                        return None;
-                    }
-                    if acc.declared_parent_slot() != Some(cur.0) {
-                        return None;
-                    }
-                    if reason == RetiredReason::Dead {
-                        return Some(pk);
-                    }
+            // 3. Pending descendants with proven parent link (no weak `!other_live_at_cur_slot`
+            //    fallback for Abandoned; ambiguous children remain pending).
+            for (&pk, acc) in &self.pending {
+                if pk == cur {
+                    continue;
+                }
+                let Ok(Some(parent_slot)) = acc.consistent_declared_parent_slot() else {
+                    continue;
+                };
+                if parent_slot != cur.0 {
+                    continue;
+                }
+                let is_proven_child = if slot_fully_excluded {
+                    true
+                } else {
                     match (
                         acc.blockmeta.map(|(m, _)| m.parent_last_blockhash),
                         cur_hash,
                     ) {
                         (Some(child_parent_hash), Some(target_hash)) => {
-                            (child_parent_hash == target_hash).then_some(pk)
+                            !hash_ambiguous && child_parent_hash == target_hash
                         }
-                        _ => (!other_live_at_cur_slot).then_some(pk),
+                        _ => {
+                            reason == RetiredReason::Cleared
+                                && !self
+                                    .completed
+                                    .keys()
+                                    .chain(self.pending.keys())
+                                    .any(|&(s, b)| s == cur.0 && b != cur.1)
+                        }
                     }
-                })
-                .collect();
-            queue.extend(pending_children);
+                };
+                if is_proven_child {
+                    queue.push(pk);
+                }
+            }
+        }
+        closure
+    }
 
-            self.retire_bank(cur, reason)?;
+    /// Atomically retires `seeds` and their proven descendant closure (D2):
+    /// 1. Computes the full closure BEFORE freeing any parent metadata;
+    /// 2. Checks that NO published, baseline, or normalization reference is inside the closure
+    ///    (revoking with `protected_conflict` if any is);
+    /// 3. Reserves ALL tombstone budget tickets BEFORE mutating `pending`/`completed`/`intake`;
+    /// 4. Commits tombstones and removes retired banks/gates infallibly.
+    fn retire_proven_closure(
+        &mut self,
+        seeds: &[BankKey],
+        reason: RetiredReason,
+        protected_conflict: (Invalidation, &'static str),
+    ) -> Result<(), PublicationError> {
+        if seeds.is_empty() {
+            return Ok(());
+        }
+        let closure = self.collect_retirement_closure(seeds, reason);
+        let protected = self.collect_published_and_baseline_ancestors();
+        if closure.iter().any(|bk| protected.contains(bk)) {
+            return Err(self.fail_epoch(protected_conflict.0, protected_conflict.1));
+        }
+
+        // Reserve all new tombstone tickets up front so budget exhaustion never leaves partial
+        // deletions across pending/completed/gates.
+        let mut reserved: Vec<(BankKey, BudgetTicket)> = Vec::new();
+        for &key in &closure {
+            if !self.retired.contains_key(&key) {
+                let ticket = match self.epoch.budgets.root_retired_entries.reserve(1) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        drop(reserved);
+                        return Err(self.fail_epoch(
+                            Invalidation::ResourceLimit,
+                            "root_retired_entries_budget_exhausted_on_retire",
+                        ));
+                    }
+                };
+                reserved.push((key, ticket));
+            }
+        }
+
+        // Infallible commit phase.
+        for (key, ticket) in reserved {
+            self.retired.insert(
+                key,
+                RetiredEntry {
+                    reason,
+                    _entry_ticket: ticket,
+                },
+            );
+        }
+        for key in closure {
+            self.pending.remove(&key);
+            self.completed.remove(&key);
+            self.intake.remove_gate(key.0, key.1);
         }
         Ok(())
+    }
+
+    fn is_pending_parent_proven_abandoned(&self, key: BankKey) -> bool {
+        let Some(acc) = self.pending.get(&key) else {
+            return false;
+        };
+        let Ok(Some(parent_slot)) = acc.consistent_declared_parent_slot() else {
+            return false;
+        };
+        if self.is_slot_skipped(parent_slot) {
+            return true;
+        }
+        if let Some((meta, _)) = acc.blockmeta {
+            if let Some(&winner_bid) = self.authoritative_by_slot.get(&parent_slot) {
+                if let Some(winner_hash) = self.known_blockhash((parent_slot, winner_bid)) {
+                    if meta.parent_last_blockhash != winner_hash {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn try_complete_bank_or_empty(
@@ -1726,15 +1883,29 @@ impl BankManager {
             return Ok(None);
         }
 
-        // P1-04: re-check known authoritative winner on completion path of late data.
+        // P1-04 / D2: re-check known authoritative winner and abandoned parent edges on completion.
         if let Some(&winner_bid) = self.authoritative_by_slot.get(&key.0) {
             if winner_bid != key.1 {
-                self.retire_bank_and_descendants(key, RetiredReason::Abandoned)?;
+                self.retire_proven_closure(
+                    &[key],
+                    RetiredReason::Abandoned,
+                    (
+                        Invalidation::ForkSuperseded,
+                        "abandoned_bank_in_published_or_baseline_chain",
+                    ),
+                )?;
                 return Ok(None);
             }
         }
-        if is_abandoned(&self.roots, key) {
-            self.retire_bank_and_descendants(key, RetiredReason::Abandoned)?;
+        if is_abandoned(&self.roots, key) || self.is_pending_parent_proven_abandoned(key) {
+            self.retire_proven_closure(
+                &[key],
+                RetiredReason::Abandoned,
+                (
+                    Invalidation::ForkSuperseded,
+                    "rooted_bank_abandoned_published_or_baseline_chain",
+                ),
+            )?;
             return Ok(None);
         }
 
@@ -2387,4 +2558,304 @@ fn accounts_identically_equal(a: &OwnedAccountRecord, b: &OwnedAccountRecord) ->
         && ra.state == rb.state
         && ra.flags == rb.flags
         && a.data == b.data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::publication::budget::ExtraBudgetCaps;
+    use crate::publication::registry::{
+        PublicationRegistry, PublicationRegistryConfig, RegisterManifest,
+    };
+    use solana_shm_accounts::publication::control::{current_euid, monotonic_now_ns};
+    use solana_shm_accounts::publication::identity::{ManifestEntry, SourceRecord};
+    use solana_shm_accounts::publication::layout::{
+        Limits, PresencePolicy, SourceClass, CLOCK_SYSVAR_KEY, FORMAT_MAJOR, FORMAT_MINOR,
+    };
+
+    struct UnitTestDir(std::path::PathBuf);
+
+    impl Drop for UnitTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_bank_manager(tag: &str, extra_caps: ExtraBudgetCaps) -> (BankManager, UnitTestDir) {
+        let base_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-data/publication-v2");
+        std::fs::create_dir_all(&base_root).expect("create test-data base dir");
+        let base = base_root.join(format!(
+            "lsb-bank-unit-{}-{}-{}",
+            tag,
+            std::process::id(),
+            monotonic_now_ns().expect("mono")
+        ));
+        let source = SourceRecord {
+            major: FORMAT_MAJOR,
+            minor: FORMAT_MINOR,
+            flags: 0,
+            source_uuid: [0x33; 16],
+            os_boot_id: [0x44; 16],
+            genesis_hash: [0x55; 32],
+            validator_identity: [0x66; 32],
+            validator_git: [0x77; 20],
+            plugin_git: [0x88; 20],
+            build_manifest_hash: [0x99; 32],
+            runtime_profile_hash: [0u8; 32],
+            deployment_binding_hash: [0xaa; 32],
+            source_start_mono_ns: 1,
+        };
+        let registry = PublicationRegistry::new(PublicationRegistryConfig {
+            data_root: base.clone(),
+            consumer_uid: current_euid(),
+            source,
+            configured_limits: Limits::hard_limits(),
+            extra_caps,
+        })
+        .expect("registry");
+        registry.observe_callback(99);
+        let mut manifest = vec![
+            ManifestEntry {
+                key: [0x01; 32],
+                roles: 1,
+                max_data_len: 64,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: SourceClass::AmmState,
+            },
+            ManifestEntry {
+                key: CLOCK_SYSVAR_KEY,
+                roles: 1 << 13,
+                max_data_len: 40,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: SourceClass::ProgramAndRuntime,
+            },
+        ];
+        manifest.sort_by_key(|e| e.key);
+        let bundle = registry
+            .register_for_session(
+                None,
+                RegisterManifest {
+                    request_id: 1,
+                    expected_source_digest: registry.source_digest(),
+                    previous_epoch: 0,
+                    requested_limits: Limits::hard_limits(),
+                    manifest,
+                },
+            )
+            .expect("register");
+        let mgr = BankManager::new(
+            bundle.epoch,
+            bundle.intake,
+            DEFAULT_COMPLETION_DEADLINE_NS,
+            DEFAULT_FENCE_DRAIN_DEADLINE_NS,
+        );
+        (mgr, UnitTestDir(base))
+    }
+
+    #[test]
+    fn rooted_pending_loser_closure_retires_exact_descendants_and_keeps_ambiguous() {
+        let (mut mgr, _dir) = test_bank_manager("closure", ExtraBudgetCaps::hard_caps());
+        let t0: u64 = 1_000_000_000;
+
+        // Pending loser L=(101, 1010) with BlockMeta hash [0x11; 32].
+        mgr.on_created_bank(101, 1010, Some(100), 1, t0, t0)
+            .expect("cb L");
+        mgr.on_block_meta(
+            BankMeta {
+                slot: 101,
+                bank_id: 1010,
+                parent_slot: 100,
+                last_blockhash: [0x11; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 10,
+            },
+            2,
+            t0 + 10,
+        )
+        .expect("meta L");
+
+        // Child D=(103, 1030) explicitly linked to L via (101, [0x11; 32]), with hash [0x33; 32].
+        mgr.on_created_bank(103, 1030, Some(101), 3, t0 + 20, t0 + 20)
+            .expect("cb D");
+        mgr.on_block_meta(
+            BankMeta {
+                slot: 103,
+                bank_id: 1030,
+                parent_slot: 101,
+                last_blockhash: [0x33; 32],
+                parent_last_blockhash: [0x11; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 30,
+            },
+            4,
+            t0 + 30,
+        )
+        .expect("meta D");
+
+        // Grandchild G=(105, 1050) explicitly linked to D via (103, [0x33; 32]).
+        mgr.on_created_bank(105, 1050, Some(103), 5, t0 + 40, t0 + 40)
+            .expect("cb G");
+        mgr.on_block_meta(
+            BankMeta {
+                slot: 105,
+                bank_id: 1050,
+                parent_slot: 103,
+                last_blockhash: [0x55; 32],
+                parent_last_blockhash: [0x33; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 50,
+            },
+            6,
+            t0 + 50,
+        )
+        .expect("meta G");
+
+        // Ambiguous bank U=(105, 1051) has ONLY CreatedBank(parent=103) without BlockMeta hash.
+        // Slot 103 is NOT skipped, so U could descend from another bank at slot 103; must stay pending!
+        mgr.on_created_bank(105, 1051, Some(103), 7, t0 + 60, t0 + 60)
+            .expect("cb U");
+
+        // Rooted W=(102, 1020) skips slot 101 (parent=100).
+        mgr.on_rooted(102, 1020, Some(100), 8).expect("rooted W");
+
+        assert!(mgr.is_retired((101, 1010)), "L must be retired");
+        assert!(mgr.is_retired((103, 1030)), "D must be retired");
+        assert!(
+            mgr.is_retired((105, 1050)),
+            "G must be retired via D's hash before D metadata is freed"
+        );
+        assert!(
+            !mgr.is_retired((105, 1051)),
+            "ambiguous U without BlockMeta at non-skipped parent slot 103 must NOT be retired"
+        );
+        assert_eq!(mgr.pending_count(), 1);
+        assert!(!mgr.epoch().is_revoked());
+    }
+
+    #[test]
+    fn retire_proven_closure_budget_exhaustion_is_atomic() {
+        // Allow only 2 entries total: 1 for RootRecord(102), leaving 1 slot (not enough for 2 tombstones).
+        let caps = ExtraBudgetCaps {
+            root_retired_entries: 2,
+            ..ExtraBudgetCaps::hard_caps()
+        };
+        let (mut mgr, _dir) = test_bank_manager("budget-atomic", caps);
+        let t0: u64 = 2_000_000_000;
+
+        mgr.on_created_bank(101, 1010, Some(100), 1, t0, t0)
+            .expect("cb L");
+        mgr.on_block_meta(
+            BankMeta {
+                slot: 101,
+                bank_id: 1010,
+                parent_slot: 100,
+                last_blockhash: [0x11; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 10,
+            },
+            2,
+            t0 + 10,
+        )
+        .expect("meta L");
+        mgr.on_created_bank(103, 1030, Some(101), 3, t0 + 20, t0 + 20)
+            .expect("cb D");
+        mgr.on_block_meta(
+            BankMeta {
+                slot: 103,
+                bank_id: 1030,
+                parent_slot: 101,
+                last_blockhash: [0x33; 32],
+                parent_last_blockhash: [0x11; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 30,
+            },
+            4,
+            t0 + 30,
+        )
+        .expect("meta D");
+
+        let err = mgr
+            .on_rooted(102, 1020, Some(100), 5)
+            .expect_err("must fail with ResourceLimit when closure exceeds tombstone budget");
+        assert!(matches!(
+            err,
+            PublicationError::Revoked {
+                reason: Invalidation::ResourceLimit,
+                ..
+            }
+        ));
+        assert_eq!(
+            mgr.epoch().fatal_reason(),
+            Some(Invalidation::ResourceLimit)
+        );
+        // Neither bank was partially deleted or partially retired; reserved ticket was refunded.
+        assert!(!mgr.is_retired((101, 1010)));
+        assert!(!mgr.is_retired((103, 1030)));
+        assert_eq!(mgr.pending_count(), 2);
+        assert_eq!(mgr.epoch().budgets.root_retired_entries.used(), 1);
+    }
+
+    #[test]
+    fn retire_proven_closure_revokes_if_protected_descendant_in_closure() {
+        let (mut mgr, _dir) = test_bank_manager("protected", ExtraBudgetCaps::hard_caps());
+        let t0: u64 = 3_000_000_000;
+
+        mgr.on_created_bank(101, 1010, Some(100), 1, t0, t0)
+            .expect("cb L");
+        mgr.on_block_meta(
+            BankMeta {
+                slot: 101,
+                bank_id: 1010,
+                parent_slot: 100,
+                last_blockhash: [0x11; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 10,
+            },
+            2,
+            t0 + 10,
+        )
+        .expect("meta L");
+        mgr.on_created_bank(103, 1030, Some(101), 3, t0 + 20, t0 + 20)
+            .expect("cb D");
+        mgr.on_block_meta(
+            BankMeta {
+                slot: 103,
+                bank_id: 1030,
+                parent_slot: 101,
+                last_blockhash: [0x33; 32],
+                parent_last_blockhash: [0x11; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 30,
+            },
+            4,
+            t0 + 30,
+        )
+        .expect("meta D");
+        // Mark descendant D=(103, 1030) as a protected normalization reference.
+        mgr.mark_normalization_chain(&[(103, 1030)]);
+
+        let err = mgr
+            .on_rooted(102, 1020, Some(100), 5)
+            .expect_err("protected descendant inside closure must revoke with ForkSuperseded");
+        assert!(matches!(
+            err,
+            PublicationError::Revoked {
+                reason: Invalidation::ForkSuperseded,
+                ..
+            }
+        ));
+        assert!(!mgr.is_retired((101, 1010)));
+        assert!(!mgr.is_retired((103, 1030)));
+    }
 }

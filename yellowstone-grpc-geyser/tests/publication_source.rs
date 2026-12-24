@@ -280,7 +280,7 @@ type ExtraAccountSpec<'a> = (
 );
 
 #[allow(clippy::too_many_arguments)]
-fn complete_bank_events(
+fn feed_bank_events_without_receipt(
     producer: &PublicationProducer,
     slot: u64,
     bank_id: u64,
@@ -290,9 +290,8 @@ fn complete_bank_events(
     extra_accounts: &[ExtraAccountSpec<'_>],
     tx_count: u64,
     entries_count: u64,
-    rooted: bool,
     mono_ns: u64,
-) {
+) -> ReconstructionReceipt {
     producer
         .on_created_bank(slot, bank_id, Some(parent_slot), mono_ns)
         .expect("created bank");
@@ -354,7 +353,7 @@ fn complete_bank_events(
     producer
         .on_processed(slot, bank_id, Some(parent_slot), mono_ns + 310)
         .expect("processed");
-    let receipt = ReconstructionReceipt {
+    ReconstructionReceipt {
         slot,
         bank_id,
         parent_slot,
@@ -373,7 +372,35 @@ fn complete_bank_events(
             entries_count,
         ),
         footer_digest: [0u8; 32],
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_bank_events(
+    producer: &PublicationProducer,
+    slot: u64,
+    bank_id: u64,
+    parent_slot: u64,
+    last_bh: [u8; 32],
+    parent_bh: [u8; 32],
+    extra_accounts: &[ExtraAccountSpec<'_>],
+    tx_count: u64,
+    entries_count: u64,
+    rooted: bool,
+    mono_ns: u64,
+) {
+    let receipt = feed_bank_events_without_receipt(
+        producer,
+        slot,
+        bank_id,
+        parent_slot,
+        last_bh,
+        parent_bh,
+        extra_accounts,
+        tx_count,
+        entries_count,
+        mono_ns,
+    );
     producer.on_reconstructed(receipt).expect("reconstructed");
     if rooted {
         producer
@@ -8701,4 +8728,228 @@ fn d1_bank_failure_context_captured_on_completion_and_fence_deadlines() {
         // Commit or drop guard cleanly after revocation (epoch already revoked).
         drop(held_guard);
     }
+}
+
+#[test]
+fn rooted_pending_loser_retires_descendants_before_deadline() {
+    let td = TestDir::new("e1-rooted-pending-closure");
+    let producer = start_producer(
+        &td,
+        104,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    // 1. Bootstrap and publish H=(100, 100) as generation 1.
+    let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+    let epoch = ack.coverage.coverage_epoch;
+    let gen1 = read_generation_page(&producer, epoch, 1);
+    assert_eq!(gen1.bank().slot, 100);
+    assert_eq!(gen1.bank().bank_id, 100);
+
+    let t0 = now_ns() + 50_000;
+    let hash_l = [0x11; 32];
+    let hash_d = [0x33; 32];
+    let hash_w = [0x22; 32];
+    let hash_c = [0x44; 32];
+    let hash_105 = [0x55; 32];
+
+    // 2. L=(101, 1010) on parent H: CreatedBank, 4 sysvars, BlockMeta(hash L), own Processed,
+    //    distinct loser account write, intentionally WITHOUT ReconstructionReceipt.
+    let _unsent_l_receipt = feed_bank_events_without_receipt(
+        &producer,
+        101,
+        1010,
+        100,
+        hash_l,
+        [100u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            999,
+            true,
+            9,
+            &[0xde, 0xad, 0x01],
+            50,
+            None,
+        )],
+        0,
+        0,
+        t0,
+    );
+    producer.flush().expect("flush L");
+    let st_l = producer
+        .query_bank_status((101, 1010))
+        .expect("q L")
+        .expect("ep");
+    assert!(!st_l.target_completed && !st_l.target_retired);
+    assert_eq!(st_l.pending_count, 1);
+
+    // 3. D=(103, 1030) with parent (101, hash L), complete data INCLUDING receipt.
+    let d_first = t0 + 10_000;
+    complete_bank_events(
+        &producer,
+        103,
+        1030,
+        101,
+        hash_d,
+        hash_l,
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            888,
+            true,
+            9,
+            &[0xde, 0xad, 0x03],
+            51,
+            None,
+        )],
+        0,
+        0,
+        false,
+        d_first,
+    );
+    let st_d = producer
+        .query_bank_status((103, 1030))
+        .expect("q D")
+        .expect("ep");
+    assert!(
+        !st_d.target_completed && !st_d.target_retired,
+        "D must remain pending while parent L is not completed"
+    );
+    assert_eq!(st_d.pending_count, 2);
+
+    // 4. W=(102, 1020) on parent H with canonical write + Rooted(102, parent=100).
+    complete_bank_events(
+        &producer,
+        102,
+        1020,
+        100,
+        hash_w,
+        [100u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            200,
+            true,
+            9,
+            &[0xca, 0xfe, 0x02],
+            60,
+            None,
+        )],
+        0,
+        0,
+        true,
+        t0 + 20_000,
+    );
+    let snap2 = producer.control_snapshot().expect("ctrl 2");
+    assert_eq!(snap2.state, Some(ControlState::Ready));
+    assert_eq!(snap2.latest_generation, 2);
+
+    let st_l_after = producer
+        .query_bank_status((101, 1010))
+        .expect("q L after")
+        .expect("ep");
+    let st_d_after = producer
+        .query_bank_status((103, 1030))
+        .expect("q D after")
+        .expect("ep");
+    assert!(
+        st_l_after.target_retired && !st_l_after.target_completed,
+        "L must be retired and never completed"
+    );
+    assert!(
+        st_d_after.target_retired && !st_d_after.target_completed,
+        "D must be retired together with L's descendant closure"
+    );
+    assert_eq!(st_d_after.pending_count, 0);
+
+    let gen2 = read_generation_page(&producer, epoch, 2);
+    assert_eq!(gen2.bank().slot, 102);
+    assert_eq!(gen2.bank().bank_id, 1020);
+    assert_eq!(
+        gen2.completion().parent_publication_id,
+        gen1.publication().publication_id
+    );
+
+    // 5. C=(104, 1040) on parent W without Rooted -> publishes gen 3 with canonical H->W->C state.
+    complete_bank_events(
+        &producer,
+        104,
+        1040,
+        102,
+        hash_c,
+        hash_w,
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            300,
+            true,
+            9,
+            &[0xca, 0xfe, 0x04],
+            61,
+            None,
+        )],
+        0,
+        0,
+        false,
+        t0 + 30_000,
+    );
+    let snap3 = producer.control_snapshot().expect("ctrl 3");
+    assert_eq!(snap3.state, Some(ControlState::Ready));
+    assert_eq!(snap3.latest_generation, 3);
+    let gen3 = read_generation_page(&producer, epoch, 3);
+    assert_eq!(gen3.bank().slot, 104);
+    assert_eq!(gen3.bank().bank_id, 1040);
+    assert_eq!(
+        gen3.completion().parent_publication_id,
+        gen2.publication().publication_id
+    );
+    let acct3 = gen3
+        .accounts()
+        .iter()
+        .find(|a| a.record.key == [0x01; 32])
+        .expect("key 0x01 in gen3");
+    assert_eq!(acct3.record.lamports, 300);
+    assert_eq!(acct3.data, &[0xca, 0xfe, 0x04]);
+
+    // 6. Advance virtual time past D's 15s deadline -> must stay Ready, and 105 publishes gen 4.
+    producer
+        .tick_deadlines_at(d_first + 15_000_000_000)
+        .expect("tick past D deadline");
+    let snap_after_tick = producer.control_snapshot().expect("ctrl after tick");
+    assert_eq!(snap_after_tick.state, Some(ControlState::Ready));
+    assert_eq!(snap_after_tick.fatal_code, 0);
+
+    complete_bank_events(
+        &producer,
+        105,
+        1050,
+        104,
+        hash_105,
+        hash_c,
+        &[],
+        0,
+        0,
+        false,
+        t0 + 40_000,
+    );
+    let snap4 = producer.control_snapshot().expect("ctrl 4");
+    assert_eq!(snap4.state, Some(ControlState::Ready));
+    assert_eq!(snap4.latest_generation, 4);
+    let gen4 = read_generation_page(&producer, epoch, 4);
+    assert_eq!(gen4.bank().slot, 105);
+    assert_eq!(gen4.bank().bank_id, 1050);
+    assert_eq!(
+        gen4.completion().parent_publication_id,
+        gen3.publication().publication_id
+    );
+    let acct4 = gen4
+        .accounts()
+        .iter()
+        .find(|a| a.record.key == [0x01; 32])
+        .expect("key 0x01 in gen4");
+    assert_eq!(acct4.record.lamports, 300);
+    assert_eq!(acct4.data, &[0xca, 0xfe, 0x04]);
 }
