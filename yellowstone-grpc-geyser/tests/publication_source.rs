@@ -33,9 +33,10 @@ use solana_shm_accounts::publication::identity::{
     domain_hash, raw_sha256, BaselineBatchRecord, ManifestEntry, OwnedBaselineBatch, SourceRecord,
 };
 use solana_shm_accounts::publication::layout::{
-    AccountSourceKind, AccountState, ControlState, IpcOpcode, Limits, PresencePolicy, SourceClass,
-    ACCOUNT_FLAG_RAW_TOMBSTONE, BANK_FLAG_FOOTER_PRESENT, BANK_FLAG_FOOTER_REQUIRED,
-    BANK_FLAG_PARENT_ID_PRESENT, CLOCK_SYSVAR_KEY, FORMAT_MAJOR, FORMAT_MINOR, SYSVAR_OWNER,
+    AccountSourceKind, AccountState, CompletionKind, ControlState, IpcOpcode, Limits,
+    PresencePolicy, SourceClass, ACCOUNT_FLAG_RAW_TOMBSTONE, BANK_FLAG_FOOTER_PRESENT,
+    BANK_FLAG_FOOTER_REQUIRED, BANK_FLAG_PARENT_ID_PRESENT, CLOCK_SYSVAR_KEY, FORMAT_MAJOR,
+    FORMAT_MINOR, SYSVAR_OWNER,
 };
 use solana_shm_accounts::publication::{
     FrozenAccountRef, Invalidation, IpcErrorCode, LsManifest, PublicationClient,
@@ -58,7 +59,8 @@ use yellowstone_grpc_geyser::publication::protocol::make_ipc_header;
 use yellowstone_grpc_geyser::publication::{
     hash_block_footer_proto, hash_block_meta_fields, BankMeta, BaselineBatch, BorrowedAccount,
     IpcControlClient, OwnedAccount, ProducerTimingConfig, PublicationProducer,
-    PublicationRegistryConfig, ReconstructionReceipt, RegisterManifest, RegistrationAck,
+    PublicationRegistryConfig, PublicationTimingRecord, ReconstructionReceipt, RegisterManifest,
+    RegistrationAck,
 };
 use yellowstone_grpc_geyser::tracked_history::HistoryRegistry;
 use yellowstone_grpc_proto::prelude::*;
@@ -2773,6 +2775,7 @@ fn completion_deadline_does_not_extend_on_progress() {
         completion_deadline_ns: 50_000_000, // 50ms
         fence_drain_deadline_ns: 1_000_000_000,
         heartbeat_interval_ns: 50_000_000,
+        ..ProducerTimingConfig::default()
     };
     let producer = start_producer(
         &td,
@@ -4594,6 +4597,7 @@ fn p1_06_fixed_deadlines_reject_last_item_at_and_after_deadline() {
             completion_deadline_ns: 50_000_000, // 50ms fixed deadline
             fence_drain_deadline_ns: 1_000_000_000,
             heartbeat_interval_ns: 100_000_000,
+            ..ProducerTimingConfig::default()
         };
         let producer = start_producer(
             &td,
@@ -4670,6 +4674,7 @@ fn p1_06_fixed_deadlines_reject_last_item_at_and_after_deadline() {
             completion_deadline_ns: 15_000_000_000,
             fence_drain_deadline_ns: 40_000_000, // 40ms fence drain deadline
             heartbeat_interval_ns: 100_000_000,
+            ..ProducerTimingConfig::default()
         };
         let producer = start_producer(
             &td,
@@ -7427,4 +7432,474 @@ fn explicit_close_then_fresh_process_reregister_advances_epoch_and_keeps_guards(
     let snap3 = producer.control_snapshot().expect("ctrl epoch 3");
     assert_eq!(snap3.state, Some(ControlState::CatchingUp));
     assert_eq!(snap3.latest_generation, 0);
+}
+
+// ===========================================================================
+// C9: Producer-side per-generation timing diagnostics
+// ===========================================================================
+
+fn read_generation_bytes(producer: &PublicationProducer, epoch: u64, generation: u64) -> Vec<u8> {
+    let dir = producer
+        .registry()
+        .data_root()
+        .join(format_source_dir_name(
+            &producer.registry().source().source_uuid,
+        ))
+        .join(format_coverage_dir_name(epoch));
+    fs::read(dir.join(format_generation_file_name(generation))).expect("read generation file bytes")
+}
+
+/// Runs a deterministic bootstrap (gen 1 at slot 100) plus `descendant_count` descendants
+/// (slots 101..=100+descendant_count) using a caller-supplied anchor timestamp `t0`, returning
+/// `(generation, raw_file_bytes)` captured immediately after each generation publishes (before
+/// unpinned intermediate generations are reclaimed by subsequent publishes).
+fn run_deterministic_bootstrap_and_descendants(
+    producer: &PublicationProducer,
+    t0: u64,
+    descendant_count: u64,
+) -> Vec<(u64, Vec<u8>)> {
+    let limits = Limits::hard_limits();
+    producer.observe_callback(97);
+    let manifest = standard_manifest();
+    let ack = register_epoch(producer, manifest.clone(), 0, limits);
+    assert_eq!(ack.coverage.activation_slot_exclusive, 97);
+
+    complete_bank_events(
+        producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
+    complete_bank_events(
+        producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            42,
+            true,
+            9,
+            &[0x00, 0x01, 0xfe],
+            11,
+            None,
+        )],
+        0,
+        0,
+        true,
+        t0 + 10_000,
+    );
+    complete_bank_events(
+        producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 20_000,
+    );
+
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        98,
+        98,
+        98,
+        0,
+        &manifest[0..1],
+        &[Some(([0x02; 32], 41, true, 9, vec![0x00, 0x01, 0xfd]))],
+    );
+    let b1 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        1,
+        99,
+        99,
+        98,
+        1,
+        &manifest[1..2],
+        &[None],
+    );
+    let b2 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        2,
+        99,
+        99,
+        98,
+        2,
+        &manifest[2..3],
+        &[Some((SYSVAR_OWNER, 1, false, 0, clock_data(99)))],
+    );
+    let owned_batches = vec![
+        OwnedBaselineBatch {
+            record: b0.record,
+            raw_request: b0.raw_request.clone(),
+            raw_response: b0.raw_response.clone(),
+        },
+        OwnedBaselineBatch {
+            record: b1.record,
+            raw_request: b1.raw_request.clone(),
+            raw_response: b1.raw_response.clone(),
+        },
+        OwnedBaselineBatch {
+            record: b2.record,
+            raw_request: b2.raw_request.clone(),
+            raw_response: b2.raw_response.clone(),
+        },
+    ];
+    let baseline_digest = compute_baselines_digest(&owned_batches).expect("baseline digest");
+    producer.submit_baseline(b0).expect("submit b0");
+    producer.submit_baseline(b1).expect("submit b1");
+    producer.submit_baseline(b2).expect("submit b2");
+    let ready = producer
+        .finish_baseline_checked(ack.coverage.ack_digest, 3, baseline_digest)
+        .expect("finish baseline");
+    assert_eq!(ready.first_generation, 1);
+
+    let mut published_files = Vec::with_capacity((1 + descendant_count) as usize);
+    published_files.push((1, read_generation_bytes(producer, 1, 1)));
+
+    for step in 1..=descendant_count {
+        let slot = 100 + step;
+        let parent_slot = slot - 1;
+        let payload = vec![step as u8; 16 + (step as usize) * 8];
+        complete_bank_events(
+            producer,
+            slot,
+            slot,
+            parent_slot,
+            [slot as u8; 32],
+            [parent_slot as u8; 32],
+            &[(
+                [0x01; 32],
+                [0x02; 32],
+                100 + step,
+                false,
+                9,
+                &payload,
+                100 + step,
+                None,
+            )],
+            0,
+            0,
+            false,
+            t0 + 20_000 + step * 10_000,
+        );
+        let gen_num = 1 + step;
+        published_files.push((gen_num, read_generation_bytes(producer, 1, gen_num)));
+    }
+    producer.flush().expect("flush descendants");
+    published_files
+}
+
+#[test]
+fn c9_diagnostic_timing_enabled_records_monotonic_bootstrap_and_descendants() {
+    let td = TestDir::new("c9-timing-on");
+    let timing = ProducerTimingConfig {
+        diagnostic_timing: true,
+        ..ProducerTimingConfig::default()
+    };
+    let producer = start_producer(
+        &td,
+        111,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        timing,
+        false,
+    );
+
+    let (sink_tx, sink_rx) = crossbeam_channel::bounded::<PublicationTimingRecord>(16);
+    producer
+        .set_timing_sink_for_test(Some(sink_tx))
+        .expect("attach test timing sink");
+
+    let descendant_count = 3u64;
+    let t0 = now_ns();
+    let published_files =
+        run_deterministic_bootstrap_and_descendants(&producer, t0, descendant_count);
+
+    let snap = producer.control_snapshot().expect("ctrl snapshot");
+    assert_eq!(snap.state, Some(ControlState::Ready));
+    assert_eq!(snap.latest_generation, 1 + descendant_count);
+
+    let mut records = Vec::new();
+    while let Ok(rec) = sink_rx.try_recv() {
+        records.push(rec);
+    }
+    assert_eq!(
+        records.len(),
+        (1 + descendant_count) as usize,
+        "expected N+1 timing records for 1 bootstrap + {descendant_count} descendants"
+    );
+
+    let expected_source_uuid = producer.registry().source().source_uuid;
+    for (idx, (rec, (file_gen, raw_bytes))) in
+        records.iter().zip(published_files.iter()).enumerate()
+    {
+        let expected_gen = (idx as u64) + 1;
+        assert_eq!(*file_gen, expected_gen);
+        let expected_slot = 100 + (idx as u64);
+        let expected_kind = if idx == 0 {
+            CompletionKind::BootstrapRoot
+        } else {
+            CompletionKind::Descendant
+        };
+        let page = PublicationCodec::decode(raw_bytes).expect("decode published generation page");
+
+        assert_eq!(rec.source_uuid, expected_source_uuid);
+        assert_eq!(rec.coverage_epoch, 1);
+        assert_eq!(rec.generation, expected_gen);
+        assert_eq!(rec.publication_id, page.identity().publication_id);
+        assert_eq!(rec.slot, expected_slot);
+        assert_eq!(rec.bank_id, expected_slot);
+        assert_eq!(rec.completion_kind, expected_kind);
+        assert_eq!(rec.file_len, page.header().file_len);
+        assert!(rec.scratch_est_bytes > 0);
+
+        if idx == 0 {
+            // Anchor bank 100 only changed Clock (40 bytes).
+            assert_eq!(rec.changed_keys, 1);
+            assert_eq!(rec.changed_data_bytes, 40);
+        } else {
+            // Descendant bank changed Clock (40 bytes) + key [0x01; 32] (16 + idx*8 bytes).
+            assert_eq!(rec.changed_keys, 2);
+            assert_eq!(rec.changed_data_bytes, 40 + 16 + (idx as u64) * 8);
+        }
+
+        let t_begin = rec.t_begin.expect("t_begin measured");
+        let t_wire = rec.t_wire.expect("t_wire measured");
+        let t_completion_verified = rec
+            .t_completion_verified
+            .expect("t_completion_verified measured");
+        let t_encoded = rec.t_encoded.expect("t_encoded measured");
+        let t_file_done = rec.t_file_done.expect("t_file_done measured");
+        let t_acl_done = rec.t_acl_done.expect("t_acl_done measured");
+        let t_release_before = rec.t_release_before.expect("t_release_before measured");
+        let t_release_after = rec.t_release_after.expect("t_release_after measured");
+
+        assert_eq!(t_wire, page.publication().published_mono_ns);
+        assert!(
+            t_begin <= t_completion_verified
+                && t_completion_verified <= t_encoded
+                && t_encoded <= t_file_done
+                && t_file_done <= t_acl_done
+                && t_acl_done <= t_release_before
+                && t_release_before <= t_release_after,
+            "non-monotonic timing record at gen {expected_gen}: {rec}"
+        );
+        assert!(
+            t_begin <= t_wire && t_wire <= t_encoded,
+            "t_wire ({t_wire}) outside [t_begin={t_begin}, t_encoded={t_encoded}] at gen {expected_gen}"
+        );
+
+        let formatted = rec.to_string();
+        assert!(!formatted.contains("unmeasured"), "{formatted}");
+        assert!(formatted.contains(&format!("generation={expected_gen} ")));
+        assert!(formatted.contains(&format!("slot={expected_slot} ")));
+    }
+}
+
+#[test]
+fn c9_diagnostic_timing_disabled_emits_no_records() {
+    let td = TestDir::new("c9-timing-off");
+    let producer = start_producer(
+        &td,
+        112,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+
+    let (sink_tx, sink_rx) = crossbeam_channel::bounded::<PublicationTimingRecord>(16);
+    producer
+        .set_timing_sink_for_test(Some(sink_tx))
+        .expect("attach test timing sink");
+
+    let t0 = now_ns();
+    let _published = run_deterministic_bootstrap_and_descendants(&producer, t0, 2);
+
+    let snap = producer.control_snapshot().expect("ctrl snapshot");
+    assert_eq!(snap.state, Some(ControlState::Ready));
+    assert_eq!(snap.latest_generation, 3);
+    assert!(
+        sink_rx.try_recv().is_err(),
+        "disabled diagnostic_timing must produce zero timing records"
+    );
+}
+
+#[test]
+fn c9_diagnostic_timing_preserves_published_output_equivalence() {
+    // Note on byte-identity: the producer samples real `CLOCK_MONOTONIC` for `seal_mono_ns`
+    // (inside BankManager) and `published_mono_ns` (inside finish_baseline_in_worker /
+    // try_publish_descendants), and those two fields feed `normalization_path_digest` /
+    // `baseline_root_digest` (on BootstrapRoot), `completion_digest`, `publication_id`,
+    // descendant `parent_publication_id`, `body_sha256`, and `header_sha256`. Because the harness
+    // uses the real monotonic clock (which cannot and must not be mocked or moved), two separate
+    // runs cannot be whole-file byte-identical. We therefore feed identical deterministic inputs
+    // and assert that:
+    //  1. Every non-clock header and publication/source/coverage/bank/completion/limits/manifest/
+    //     accounts/key_counts/baselines/clock field is strictly equal across all generations;
+    //  2. Raw file lengths and every non-clock-dependent raw byte slice of the published files are
+    //     byte-identical.
+    let td_off = TestDir::new("c9-eq-off");
+    let td_on = TestDir::new("c9-eq-on");
+    let prod_off = start_producer(
+        &td_off,
+        113,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let prod_on = start_producer(
+        &td_on,
+        113,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig {
+            diagnostic_timing: true,
+            ..ProducerTimingConfig::default()
+        },
+        false,
+    );
+
+    let t0 = now_ns();
+    let files_off = run_deterministic_bootstrap_and_descendants(&prod_off, t0, 2);
+    let files_on = run_deterministic_bootstrap_and_descendants(&prod_on, t0, 2);
+    assert_eq!(files_off.len(), files_on.len());
+
+    for ((gen_off, raw_off), (gen_on, raw_on)) in files_off.iter().zip(files_on.iter()) {
+        assert_eq!(gen_off, gen_on);
+        let gen = *gen_off;
+        assert_eq!(
+            raw_off.len(),
+            raw_on.len(),
+            "gen {gen} file length mismatch"
+        );
+
+        let page_off = PublicationCodec::decode(raw_off).expect("decode off page");
+        let page_on = PublicationCodec::decode(raw_on).expect("decode on page");
+
+        // Header equality (all fields except hashes derived from live monotonic timestamps).
+        let mut h_off = *page_off.header();
+        let mut h_on = *page_on.header();
+        h_off.body_sha256 = [0u8; 32];
+        h_on.body_sha256 = [0u8; 32];
+        h_off.header_sha256 = [0u8; 32];
+        h_on.header_sha256 = [0u8; 32];
+        assert_eq!(h_off, h_on, "gen {gen} header layout/fields differ");
+
+        // Publication record equality (all fields except live published_mono_ns & derived digests).
+        let mut p_off = *page_off.publication();
+        let mut p_on = *page_on.publication();
+        p_off.published_mono_ns = 0;
+        p_on.published_mono_ns = 0;
+        p_off.completion_digest = [0u8; 32];
+        p_on.completion_digest = [0u8; 32];
+        p_off.publication_id = [0u8; 32];
+        p_on.publication_id = [0u8; 32];
+        assert_eq!(p_off, p_on, "gen {gen} publication record fields differ");
+
+        assert_eq!(page_off.source(), page_on.source());
+        assert_eq!(page_off.coverage(), page_on.coverage());
+        assert_eq!(page_off.bank(), page_on.bank());
+        assert_eq!(page_off.limits(), page_on.limits());
+        assert_eq!(page_off.manifest(), page_on.manifest());
+        assert_eq!(page_off.accounts(), page_on.accounts());
+        assert_eq!(page_off.key_counts(), page_on.key_counts());
+        assert_eq!(page_off.baselines(), page_on.baselines());
+        assert_eq!(page_off.clock(), page_on.clock());
+
+        // Completion record equality (all fields except live seal_mono_ns and digests derived
+        // directly from live timestamps: normalization_path_digest/baseline_root_digest on
+        // BootstrapRoot, and parent_publication_id on Descendant).
+        let mut c_off = *page_off.completion();
+        let mut c_on = *page_on.completion();
+        c_off.seal_mono_ns = 0;
+        c_on.seal_mono_ns = 0;
+        if gen > 1 {
+            c_off.parent_publication_id = [0u8; 32];
+            c_on.parent_publication_id = [0u8; 32];
+        } else {
+            c_off.normalization_path_digest = [0u8; 32];
+            c_on.normalization_path_digest = [0u8; 32];
+            c_off.baseline_root_digest = [0u8; 32];
+            c_on.baseline_root_digest = [0u8; 32];
+        }
+        assert_eq!(c_off, c_on, "gen {gen} completion record fields differ");
+
+        // Non-clock raw file regions are byte-identical:
+        // [source_offset..completion_offset] covers Source256 + Coverage256 + Bank256.
+        let src_off = page_off.header().source_offset as usize;
+        let comp_off = page_off.header().completion_offset as usize;
+        assert_eq!(
+            &raw_off[src_off..comp_off],
+            &raw_on[src_off..comp_off],
+            "gen {gen} source/coverage/bank bytes differ"
+        );
+        // [limits_offset..tail] covers Limits + Manifest + Accounts + KeyCounts + Baselines + Blobs
+        // (stopping before normalization_path_offset on BootstrapRoot because PathProof embeds
+        // live seal_mono_ns; reaching EOF on Descendant).
+        let lim_off = page_off.header().limits_offset as usize;
+        let end_off = if page_off.header().normalization_path_len > 0 {
+            page_off.header().normalization_path_offset as usize
+        } else {
+            raw_off.len()
+        };
+        assert_eq!(
+            &raw_off[lim_off..end_off],
+            &raw_on[lim_off..end_off],
+            "gen {gen} limits/tables/payload bytes differ"
+        );
+    }
+}
+
+#[test]
+fn c9_diagnostic_timing_format_emits_unmeasured_on_clock_failure() {
+    let rec = PublicationTimingRecord {
+        source_uuid: [0xab; 16],
+        coverage_epoch: 2,
+        generation: 7,
+        publication_id: [0xcd; 32],
+        slot: 500,
+        bank_id: 500,
+        completion_kind: CompletionKind::Descendant,
+        file_len: 4096,
+        changed_keys: 2,
+        changed_data_bytes: 128,
+        scratch_est_bytes: 16384,
+        t_begin: Some(1000),
+        t_wire: Some(1010),
+        t_completion_verified: None,
+        t_encoded: Some(1050),
+        t_file_done: None,
+        t_acl_done: Some(1100),
+        t_release_before: None,
+        t_release_after: Some(1120),
+    };
+    let line = rec.to_string();
+    assert_eq!(
+        line,
+        "source_uuid=abababababababababababababababab \
+         coverage_epoch=2 generation=7 \
+         publication_id=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd \
+         slot=500 bank_id=500 completion_kind=descendant file_len=4096 \
+         changed_keys=2 changed_data_bytes=128 scratch_est_bytes=16384 \
+         t_begin=1000 t_wire=1010 t_completion_verified=unmeasured t_encoded=1050 \
+         t_file_done=unmeasured t_acl_done=1100 t_release_before=unmeasured t_release_after=1120"
+    );
 }

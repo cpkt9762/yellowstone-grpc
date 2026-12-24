@@ -202,7 +202,10 @@ impl GeyserPlugin for Plugin {
                     let producer = crate::publication::PublicationProducer::start(
                         reg_cfg,
                         Some(pub_cfg.control_socket.clone()),
-                        crate::publication::ProducerTimingConfig::default(),
+                        crate::publication::ProducerTimingConfig {
+                            diagnostic_timing: pub_cfg.diagnostic_timing,
+                            ..crate::publication::ProducerTimingConfig::default()
+                        },
                     )
                     .map_err(|error| {
                         GeyserPluginError::Custom(

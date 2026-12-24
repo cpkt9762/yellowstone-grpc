@@ -1,5 +1,6 @@
 //! Single-threaded LS-B publication producer loop, frozen §2.2.6 public interface, and IPC wiring.
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -41,8 +42,8 @@ use crate::publication::protocol::{
     PublicationIpcServer, ReadyAck,
 };
 use crate::publication::registry::{
-    ActiveEpoch, PublicationRegistry, PublicationRegistryConfig, RegisterManifest,
-    RegisteredEpochBundle, RegistrationAck,
+    ActiveEpoch, PublicationRegistry, PublicationRegistryConfig, PublishRegistryTimings,
+    RegisterManifest, RegisteredEpochBundle, RegistrationAck,
 };
 use crate::publication::revocation_log::{CallbackErrorKind, CallbackLogOutcome};
 
@@ -52,6 +53,9 @@ pub struct ProducerTimingConfig {
     pub completion_deadline_ns: u64,
     pub fence_drain_deadline_ns: u64,
     pub heartbeat_interval_ns: u64,
+    /// When `true`, emit one `lsb_pub_timing` diagnostic log line per published generation (C9).
+    /// Defaults to `false` (zero extra clock reads, allocations, or log emissions).
+    pub diagnostic_timing: bool,
 }
 
 impl Default for ProducerTimingConfig {
@@ -60,7 +64,117 @@ impl Default for ProducerTimingConfig {
             completion_deadline_ns: DEFAULT_COMPLETION_DEADLINE_NS,
             fence_drain_deadline_ns: DEFAULT_FENCE_DRAIN_DEADLINE_NS,
             heartbeat_interval_ns: 100_000_000, // 100ms per spec §2.1.6 (500ms timeout)
+            diagnostic_timing: false,
         }
+    }
+}
+
+/// Per-generation producer timing diagnostic record (C9; off by default).
+///
+/// Emitted once per successfully published generation (`BootstrapRoot` or `Descendant`) via
+/// `log::info!(target: "lsb_pub_timing", "{record}")` strictly after the head Release-store
+/// and outside every lock. Contains no account data and no secrets.
+///
+/// Stable single-line `key=value` format (space-separated):
+/// ```text
+/// source_uuid=<32-hex> coverage_epoch=<u64> generation=<u64> publication_id=<64-hex>
+/// slot=<u64> bank_id=<u64> completion_kind=<bootstrap_root|descendant> file_len=<u64>
+/// changed_keys=<u64> changed_data_bytes=<u64> scratch_est_bytes=<u64>
+/// t_begin=<u64|unmeasured> t_wire=<u64|unmeasured> t_completion_verified=<u64|unmeasured>
+/// t_encoded=<u64|unmeasured> t_file_done=<u64|unmeasured> t_acl_done=<u64|unmeasured>
+/// t_release_before=<u64|unmeasured> t_release_after=<u64|unmeasured>
+/// ```
+///
+/// Any diagnostic `CLOCK_MONOTONIC` read failure is represented as `None` and formatted as
+/// `unmeasured` (never `0`), without revoking the epoch or changing publication behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicationTimingRecord {
+    pub source_uuid: [u8; 16],
+    pub coverage_epoch: u64,
+    pub generation: u64,
+    pub publication_id: [u8; 32],
+    pub slot: u64,
+    pub bank_id: u64,
+    pub completion_kind: CompletionKind,
+    pub file_len: u64,
+    pub changed_keys: u64,
+    pub changed_data_bytes: u64,
+    pub scratch_est_bytes: u64,
+    pub t_begin: Option<u64>,
+    pub t_wire: Option<u64>,
+    pub t_completion_verified: Option<u64>,
+    pub t_encoded: Option<u64>,
+    pub t_file_done: Option<u64>,
+    pub t_acl_done: Option<u64>,
+    pub t_release_before: Option<u64>,
+    pub t_release_after: Option<u64>,
+}
+
+struct HexBytes<const N: usize>([u8; N]);
+
+impl<const N: usize> fmt::Display for HexBytes<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+struct TimingValue(Option<u64>);
+
+impl fmt::Display for TimingValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(ns) => write!(f, "{ns}"),
+            None => f.write_str("unmeasured"),
+        }
+    }
+}
+
+const fn completion_kind_label(kind: CompletionKind) -> &'static str {
+    match kind {
+        CompletionKind::BootstrapRoot => "bootstrap_root",
+        CompletionKind::Descendant => "descendant",
+        CompletionKind::DeltaProof => "delta_proof",
+    }
+}
+
+impl fmt::Display for PublicationTimingRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "source_uuid={} coverage_epoch={} generation={} publication_id={} slot={} bank_id={} completion_kind={} file_len={} changed_keys={} changed_data_bytes={} scratch_est_bytes={} t_begin={} t_wire={} t_completion_verified={} t_encoded={} t_file_done={} t_acl_done={} t_release_before={} t_release_after={}",
+            HexBytes(self.source_uuid),
+            self.coverage_epoch,
+            self.generation,
+            HexBytes(self.publication_id),
+            self.slot,
+            self.bank_id,
+            completion_kind_label(self.completion_kind),
+            self.file_len,
+            self.changed_keys,
+            self.changed_data_bytes,
+            self.scratch_est_bytes,
+            TimingValue(self.t_begin),
+            TimingValue(self.t_wire),
+            TimingValue(self.t_completion_verified),
+            TimingValue(self.t_encoded),
+            TimingValue(self.t_file_done),
+            TimingValue(self.t_acl_done),
+            TimingValue(self.t_release_before),
+            TimingValue(self.t_release_after),
+        )
+    }
+}
+
+fn emit_publication_timing(
+    record: &PublicationTimingRecord,
+    test_sink: Option<&Sender<PublicationTimingRecord>>,
+) {
+    log::info!(target: "lsb_pub_timing", "{record}");
+    if let Some(sink) = test_sink {
+        let _ = sink.try_send(*record);
     }
 }
 
@@ -127,6 +241,10 @@ enum WorkerCommand {
         reply: Sender<()>,
     },
     Flush {
+        reply: Sender<()>,
+    },
+    SetTimingSinkForTest {
+        sink: Option<Sender<PublicationTimingRecord>>,
         reply: Sender<()>,
     },
     Shutdown,
@@ -635,6 +753,29 @@ impl PublicationProducer {
             })
     }
 
+    /// Attaches a bounded test-only sink that receives each emitted [`PublicationTimingRecord`]
+    /// directly from the same struct logged to `lsb_pub_timing`. Never called in production.
+    #[doc(hidden)]
+    pub fn set_timing_sink_for_test(
+        &self,
+        sink: Option<Sender<PublicationTimingRecord>>,
+    ) -> Result<(), PublicationError> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .send(WorkerCommand::SetTimingSinkForTest {
+                sink,
+                reply: reply_tx,
+            })
+            .map_err(|_| PublicationError::SourceUnhealthy {
+                reason: "producer worker stopped",
+            })?;
+        reply_rx
+            .recv()
+            .map_err(|_| PublicationError::SourceUnhealthy {
+                reason: "producer worker dropped timing sink reply",
+            })
+    }
+
     /// Stops IPC server, invalidates active epoch (`SourceChanged`), and joins worker thread.
     pub fn shutdown(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
@@ -873,6 +1014,7 @@ fn run_producer_worker(
 ) {
     let mut state: Option<WorkerEpochState> = None;
     let mut ancestry_ledger = SourceAncestryLedger::with_loss_state(ancestry_loss);
+    let mut timing_sink: Option<Sender<PublicationTimingRecord>> = None;
     // Keep the default 20 ms idle select timeout for production (100 ms heartbeat interval),
     // while scaling down for shorter test intervals so idle waits do not outpace the interval.
     let idle_select_timeout =
@@ -903,6 +1045,7 @@ fn run_producer_worker(
                     &mut ancestry_ledger,
                     cmd,
                     timing,
+                    &mut timing_sink,
                 ) {
                     break;
                 }
@@ -922,7 +1065,7 @@ fn run_producer_worker(
             // Drain control & intake non-blockingly before waiting, publishing at most one
             // descendant generation per outer iteration. If one was published, return to the loop
             // top immediately to pick up the next ready descendant without sleeping in `select`.
-            if drain_epoch_queues(&registry, st, timing) {
+            if drain_epoch_queues(&registry, st, timing, timing_sink.as_ref()) {
                 continue;
             }
 
@@ -932,7 +1075,7 @@ fn run_producer_worker(
                     let _ = registry.revocation_log().maybe_emit_periodic_summary(now);
                 }
                 let _ = st.bank_mgr.poll_pending_and_deadlines(now);
-                if try_publish_descendants(&registry, st, timing, 1) {
+                if try_publish_descendants(&registry, st, timing, 1, timing_sink.as_ref()) {
                     continue;
                 }
             }
@@ -954,6 +1097,7 @@ fn run_producer_worker(
                             &mut ancestry_ledger,
                             cmd,
                             timing,
+                            &mut timing_sink,
                         ) {
                             break;
                         }
@@ -983,7 +1127,13 @@ fn run_producer_worker(
                             {
                                 continue;
                             }
-                            let _ = try_publish_descendants(&registry, st, timing, 1);
+                            let _ = try_publish_descendants(
+                                &registry,
+                                st,
+                                timing,
+                                1,
+                                timing_sink.as_ref(),
+                            );
                         }
                     }
                 }
@@ -993,7 +1143,8 @@ fn run_producer_worker(
                     if drain_intake_bounded(st, timing, INTAKE_BOUNDED_MAX_EVENTS)
                         == IntakeDrainOutcome::Empty
                     {
-                        let _ = try_publish_descendants(&registry, st, timing, 1);
+                        let _ =
+                            try_publish_descendants(&registry, st, timing, 1, timing_sink.as_ref());
                     }
                 }
                 Ok(_) | Err(_) => {}
@@ -1014,6 +1165,7 @@ fn run_producer_worker(
                                 &mut ancestry_ledger,
                                 cmd,
                                 timing,
+                                &mut timing_sink,
                             ) {
                                 break;
                             }
@@ -1090,6 +1242,7 @@ fn drain_epoch_queues(
     registry: &PublicationRegistry,
     st: &mut WorkerEpochState,
     timing: ProducerTimingConfig,
+    timing_sink: Option<&Sender<PublicationTimingRecord>>,
 ) -> bool {
     drain_intake_only(st, timing);
     while let Ok(ev) = st.control_rx.try_recv() {
@@ -1106,7 +1259,7 @@ fn drain_epoch_queues(
     };
     maybe_update_heartbeat(st, timing, now);
     let _ = st.bank_mgr.poll_pending_and_deadlines(now);
-    try_publish_descendants(registry, st, timing, 1)
+    try_publish_descendants(registry, st, timing, 1, timing_sink)
 }
 
 fn handle_worker_command(
@@ -1116,6 +1269,7 @@ fn handle_worker_command(
     ancestry_ledger: &mut SourceAncestryLedger,
     cmd: WorkerCommand,
     timing: ProducerTimingConfig,
+    timing_sink: &mut Option<Sender<PublicationTimingRecord>>,
 ) -> bool {
     match cmd {
         WorkerCommand::InstallEpoch {
@@ -1163,7 +1317,7 @@ fn handle_worker_command(
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
                     // Synchronous command path keeps full intake drain with stride heartbeat refreshes.
-                    let _ = drain_epoch_queues(registry, st, timing);
+                    let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
                     st.baseline
                         .submit_batch(&st.epoch, &mut st.bank_mgr, batch, raw_ticket)
                 }
@@ -1184,7 +1338,7 @@ fn handle_worker_command(
         } => {
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
-                    let _ = drain_epoch_queues(registry, st, timing);
+                    let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
                     st.pending_finish = Some((batch_count, baseline_digest));
                     finish_baseline_in_worker(
                         registry,
@@ -1194,6 +1348,7 @@ fn handle_worker_command(
                         timing,
                         ack_digest,
                         Some((batch_count, baseline_digest)),
+                        timing_sink.as_ref(),
                     )
                 }
                 _ => Err((
@@ -1211,7 +1366,7 @@ fn handle_worker_command(
         } => {
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
-                    let _ = drain_epoch_queues(registry, st, timing);
+                    let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
                     match st.baseline.submitted_summary() {
                         Ok(summary) => {
                             st.pending_finish = Some(summary);
@@ -1223,6 +1378,7 @@ fn handle_worker_command(
                                 timing,
                                 ack_digest,
                                 Some(summary),
+                                timing_sink.as_ref(),
                             )
                         }
                         Err(e) => Err(e),
@@ -1243,7 +1399,7 @@ fn handle_worker_command(
         } => {
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
-                    let _ = drain_epoch_queues(registry, st, timing);
+                    let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
                     let pending = st.pending_finish;
                     finish_baseline_in_worker(
                         registry,
@@ -1253,6 +1409,7 @@ fn handle_worker_command(
                         timing,
                         ack_digest,
                         pending,
+                        timing_sink.as_ref(),
                     )
                 }
                 _ => Err((
@@ -1266,7 +1423,7 @@ fn handle_worker_command(
         WorkerCommand::GetBankAnchor { slot, reply } => {
             let res = match state.as_mut() {
                 Some(st) => {
-                    let _ = drain_epoch_queues(registry, st, timing);
+                    let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
                     if let Some(root) = st.bank_mgr.root_for_slot(slot) {
                         if let Some(delta) = st.bank_mgr.completed((slot, root.bank_id)) {
                             Ok(BankAnchorAck {
@@ -1296,7 +1453,7 @@ fn handle_worker_command(
         }
         WorkerCommand::QueryBankStatus { key, reply } => {
             let res = state.as_mut().map(|st| {
-                let _ = drain_epoch_queues(registry, st, timing);
+                let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
                 let summary = st.bank_mgr.completed(key).map(|d| CompletedBankSummary {
                     completion: d.completion,
                     key_counts: d.key_counts.clone(),
@@ -1314,9 +1471,9 @@ fn handle_worker_command(
         }
         WorkerCommand::TickNow { now_mono_ns, reply } => {
             if let Some(st) = state.as_mut() {
-                let _ = drain_epoch_queues(registry, st, timing);
+                let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
                 let _ = st.bank_mgr.poll_pending_and_deadlines(now_mono_ns);
-                while try_publish_descendants(registry, st, timing, 1) {}
+                while try_publish_descendants(registry, st, timing, 1, timing_sink.as_ref()) {}
             }
             let _ = reply.send(());
             true
@@ -1325,9 +1482,14 @@ fn handle_worker_command(
             if let Some(st) = state.as_mut() {
                 // Synchronous Flush keeps full drain semantics while stepping through
                 // ready descendants one generation at a time with heartbeat refreshes.
-                let _ = drain_epoch_queues(registry, st, timing);
-                while try_publish_descendants(registry, st, timing, 1) {}
+                let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
+                while try_publish_descendants(registry, st, timing, 1, timing_sink.as_ref()) {}
             }
+            let _ = reply.send(());
+            true
+        }
+        WorkerCommand::SetTimingSinkForTest { sink, reply } => {
+            *timing_sink = sink;
             let _ = reply.send(());
             true
         }
@@ -1335,6 +1497,7 @@ fn handle_worker_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_baseline_in_worker(
     registry: &PublicationRegistry,
     st: &mut WorkerEpochState,
@@ -1343,6 +1506,7 @@ fn finish_baseline_in_worker(
     timing: ProducerTimingConfig,
     ack_digest: [u8; 32],
     checked_args: Option<(u32, [u8; 32])>,
+    timing_sink: Option<&Sender<PublicationTimingRecord>>,
 ) -> Result<ReadyAck, (IpcErrorCode, String)> {
     if st.epoch.is_revoked() {
         let reason = st
@@ -1375,6 +1539,12 @@ fn finish_baseline_in_worker(
         }
     };
 
+    let t_begin = if timing.diagnostic_timing {
+        monotonic_now_ns().ok()
+    } else {
+        None
+    };
+
     let now_mono_ns = monotonic_now_ns().map_err(|_| {
         st.epoch.invalidate_with_cause(
             Invalidation::SourceUnhealthy,
@@ -1397,6 +1567,7 @@ fn finish_baseline_in_worker(
         verified,
         accounts: normalized_accounts,
         accounts_ticket,
+        timing: build_timing,
     } = st.baseline.build_bootstrap_publication(
         &st.epoch,
         *registry.source(),
@@ -1406,6 +1577,7 @@ fn finish_baseline_in_worker(
         baseline_digest,
         now_mono_ns,
         publish_seq,
+        timing.diagnostic_timing,
     )?;
 
     // P1-05: process any newly admitted revocation obligations before publishing BootstrapRoot.
@@ -1447,9 +1619,12 @@ fn finish_baseline_in_worker(
     }
 
     let coverage = *verified.validated().coverage();
+    let mut reg_timing = timing
+        .diagnostic_timing
+        .then(PublishRegistryTimings::default);
     let identity = st
         .epoch
-        .publish_verified(verified)
+        .publish_verified_with_timing(verified, reg_timing.as_mut())
         .map_err(map_pub_err_to_ipc)?;
 
     // P1-07: release decoded baseline accounts now that BootstrapRoot is published.
@@ -1475,6 +1650,31 @@ fn finish_baseline_in_worker(
         _accounts_ticket: accounts_ticket,
     });
 
+    if let (Some(bt), Some(rt)) = (build_timing, reg_timing) {
+        let record = PublicationTimingRecord {
+            source_uuid: identity.source_uuid,
+            coverage_epoch: identity.coverage_epoch,
+            generation: identity.generation,
+            publication_id: identity.publication_id,
+            slot: bt.slot,
+            bank_id: bt.bank_id,
+            completion_kind: CompletionKind::BootstrapRoot,
+            file_len: rt.file_len,
+            changed_keys: bt.changed_keys,
+            changed_data_bytes: bt.changed_data_bytes,
+            scratch_est_bytes: bt.scratch_est_bytes,
+            t_begin,
+            t_wire: Some(now_mono_ns),
+            t_completion_verified: bt.t_completion_verified,
+            t_encoded: bt.t_encoded,
+            t_file_done: rt.t_file_done,
+            t_acl_done: rt.t_acl_done,
+            t_release_before: rt.t_release_before,
+            t_release_after: rt.t_release_after,
+        };
+        emit_publication_timing(&record, timing_sink);
+    }
+
     // P1-15 (strict policy): do NOT publish successor Descendants before returning the
     // FinishBaseline/PollReady ACK so the client observes `latest_generation == first_generation`
     // and can immediately pin & verify BootstrapRoot + PathProof. Subsequent worker ticks will
@@ -1497,6 +1697,7 @@ fn try_publish_descendants(
     st: &mut WorkerEpochState,
     timing: ProducerTimingConfig,
     max_generations: usize,
+    timing_sink: Option<&Sender<PublicationTimingRecord>>,
 ) -> bool {
     let mut published_any = false;
     let mut published_count = 0usize;
@@ -1527,6 +1728,26 @@ fn try_publish_descendants(
         let child_key = children[0];
         let Some(child_delta) = st.bank_mgr.completed(child_key) else {
             return published_any;
+        };
+        let t_begin = if timing.diagnostic_timing {
+            monotonic_now_ns().ok()
+        } else {
+            None
+        };
+        let diag_ctx = if timing.diagnostic_timing {
+            let changed_keys = child_delta.delta_accounts.len() as u64;
+            let changed_data_bytes = child_delta
+                .delta_accounts
+                .iter()
+                .fold(0u64, |sum, a| sum.saturating_add(a.data.len() as u64));
+            Some((
+                child_delta.bank.slot,
+                child_delta.bank.bank_id,
+                changed_keys,
+                changed_data_bytes,
+            ))
+        } else {
+            None
         };
 
         // P1-07: charge EVERY simultaneously live copy during Descendant construction,
@@ -1735,6 +1956,11 @@ fn try_publish_descendants(
                 return published_any;
             }
         };
+        let t_completion_verified = if timing.diagnostic_timing {
+            monotonic_now_ns().ok()
+        } else {
+            None
+        };
         let inputs = PublicationInputs {
             generation: next_gen,
             source: *registry.source(),
@@ -1769,7 +1995,18 @@ fn try_publish_descendants(
                 return published_any;
             }
         };
-        let identity = match st.epoch.publish_verified(verified) {
+        let t_encoded = if timing.diagnostic_timing {
+            monotonic_now_ns().ok()
+        } else {
+            None
+        };
+        let mut reg_timing = timing
+            .diagnostic_timing
+            .then(PublishRegistryTimings::default);
+        let identity = match st
+            .epoch
+            .publish_verified_with_timing(verified, reg_timing.as_mut())
+        {
             Ok(id) => id,
             Err(err) => {
                 if !st.epoch.is_revoked() {
@@ -1817,6 +2054,33 @@ fn try_publish_descendants(
             return published_any;
         };
         maybe_update_heartbeat(st, timing, after_publish_ns);
+
+        if let (Some((slot, bank_id, changed_keys, changed_data_bytes)), Some(rt)) =
+            (diag_ctx, reg_timing)
+        {
+            let record = PublicationTimingRecord {
+                source_uuid: identity.source_uuid,
+                coverage_epoch: identity.coverage_epoch,
+                generation: identity.generation,
+                publication_id: identity.publication_id,
+                slot,
+                bank_id,
+                completion_kind: CompletionKind::Descendant,
+                file_len: rt.file_len,
+                changed_keys,
+                changed_data_bytes,
+                scratch_est_bytes: scratch_est,
+                t_begin,
+                t_wire: Some(now_mono_ns),
+                t_completion_verified,
+                t_encoded,
+                t_file_done: rt.t_file_done,
+                t_acl_done: rt.t_acl_done,
+                t_release_before: rt.t_release_before,
+                t_release_after: rt.t_release_after,
+            };
+            emit_publication_timing(&record, timing_sink);
+        }
     }
     published_any
 }

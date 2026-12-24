@@ -9,6 +9,7 @@ use solana_shm_accounts::publication::codec::{
     compute_baselines_digest, CompletionFacts, PublicationInputs, VerifiedCompletion,
     VerifiedPublication,
 };
+use solana_shm_accounts::publication::control::monotonic_now_ns;
 use solana_shm_accounts::publication::identity::{
     raw_sha256, AccountRecord, OwnedAccountRecord, OwnedBaselineBatch, PathProof, SourceRecord,
     EMPTY_DATA_SHA256,
@@ -49,6 +50,19 @@ pub struct BaselineStore {
     next_key_index: u32,
 }
 
+/// Diagnostic timestamps and sizing metadata captured during
+/// [`BaselineStore::build_bootstrap_publication`] when `diagnostic_timing` is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootstrapBuildTimings {
+    pub slot: u64,
+    pub bank_id: u64,
+    pub changed_keys: u64,
+    pub changed_data_bytes: u64,
+    pub scratch_est_bytes: u64,
+    pub t_completion_verified: Option<u64>,
+    pub t_encoded: Option<u64>,
+}
+
 /// Normalized bootstrap output returned by [`BaselineStore::build_bootstrap_publication`].
 pub struct NormalizedBootstrap {
     pub anchor_key: BankKey,
@@ -56,6 +70,7 @@ pub struct NormalizedBootstrap {
     pub verified: VerifiedPublication,
     pub accounts: Vec<Arc<OwnedAccountRecord>>,
     pub accounts_ticket: BudgetTicket,
+    pub timing: Option<BootstrapBuildTimings>,
 }
 
 impl BaselineStore {
@@ -391,6 +406,7 @@ impl BaselineStore {
         expected_baseline_digest: [u8; 32],
         now_mono_ns: u64,
         publish_ingress_high_seq: u64,
+        collect_timing: bool,
     ) -> Result<NormalizedBootstrap, (IpcErrorCode, String)> {
         if epoch.is_revoked() {
             let reason = epoch.fatal_reason().unwrap_or(Invalidation::SourceChanged);
@@ -793,6 +809,11 @@ impl BaselineStore {
             );
             map_pub_err_to_ipc(err)
         })?;
+        let t_completion_verified = if collect_timing {
+            monotonic_now_ns().ok()
+        } else {
+            None
+        };
 
         // Reserve persistent retained budget for PublishedHeadState's shared Arc accounts (P1-07).
         let shared_accounts: Vec<Arc<OwnedAccountRecord>> =
@@ -868,6 +889,25 @@ impl BaselineStore {
             );
             map_pub_err_to_ipc(err)
         })?;
+        let timing = if collect_timing {
+            let t_encoded = monotonic_now_ns().ok();
+            let changed_keys = f_delta.delta_accounts.len() as u64;
+            let changed_data_bytes = f_delta
+                .delta_accounts
+                .iter()
+                .fold(0u64, |sum, a| sum.saturating_add(a.data.len() as u64));
+            Some(BootstrapBuildTimings {
+                slot: f_bank.slot,
+                bank_id: f_bank.bank_id,
+                changed_keys,
+                changed_data_bytes,
+                scratch_est_bytes: live_copies_bytes,
+                t_completion_verified,
+                t_encoded,
+            })
+        } else {
+            None
+        };
 
         Ok(NormalizedBootstrap {
             anchor_key: f_key,
@@ -875,6 +915,7 @@ impl BaselineStore {
             verified,
             accounts: shared_accounts,
             accounts_ticket,
+            timing,
         })
     }
 }

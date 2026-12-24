@@ -82,6 +82,8 @@ pub struct ConfigPublication {
     pub node_binding: ConfigPublicationNodeBinding,
     #[serde(default)]
     pub limits: Option<ConfigPublicationLimits>,
+    #[serde(default)]
+    pub diagnostic_timing: bool,
 }
 
 impl ConfigPublication {
@@ -1280,11 +1282,51 @@ mod tests {
         let config: super::Config = serde_json::from_str(&json).unwrap();
         let pub_cfg = config.publication.expect("publication section");
         assert!(!pub_cfg.enabled);
+        assert!(!pub_cfg.diagnostic_timing);
         assert_eq!(
             pub_cfg.control_socket,
             Path::new("/run/solana-tsw/lsb-v2/control.sock")
         );
         assert_eq!(pub_cfg.data_root, Path::new("/dev/shm/solana-tsw-lsb-v2"));
+    }
+
+    #[test]
+    fn test_config_publication_diagnostic_timing_opt_in_and_deny_unknown_fields() {
+        let json = minimal_config_json(
+            r#", "publication": {
+                "enabled": true,
+                "diagnostic_timing": true,
+                "consumer_uid": 1000,
+                "node_binding": {
+                    "genesis_hash": "11111111111111111111111111111111",
+                    "validator_identity": "11111111111111111111111111111111",
+                    "validator_git": "0123456789abcdef0123456789abcdef01234567",
+                    "build_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "deployment_binding_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }
+            }"#,
+        );
+        let config: super::Config = serde_json::from_str(&json).unwrap();
+        let pub_cfg = config.publication.expect("publication section");
+        assert!(pub_cfg.enabled);
+        assert!(pub_cfg.diagnostic_timing);
+
+        let unknown_json = minimal_config_json(
+            r#", "publication": {
+                "diagnostic_timing": true,
+                "unexpected_diag_field": 1,
+                "consumer_uid": 1000,
+                "node_binding": {
+                    "genesis_hash": "11111111111111111111111111111111",
+                    "validator_identity": "11111111111111111111111111111111",
+                    "validator_git": "0123456789abcdef0123456789abcdef01234567",
+                    "build_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "deployment_binding_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }
+            }"#,
+        );
+        let err = serde_json::from_str::<super::Config>(&unknown_json).unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
     }
 
     #[test]

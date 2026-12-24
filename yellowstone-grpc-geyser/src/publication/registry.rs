@@ -194,6 +194,20 @@ impl PinRegistryState {
     }
 }
 
+/// Diagnostic `CLOCK_MONOTONIC` timestamps captured inside
+/// [`ActiveEpoch::publish_verified_with_timing`] when `diagnostic_timing` is enabled.
+///
+/// Diagnostic clock failures leave the corresponding field as `None` (`unmeasured`) and never
+/// alter publish ordering, locks, or error behaviour.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PublishRegistryTimings {
+    pub file_len: u64,
+    pub t_file_done: Option<u64>,
+    pub t_acl_done: Option<u64>,
+    pub t_release_before: Option<u64>,
+    pub t_release_after: Option<u64>,
+}
+
 /// Immutable per-epoch registration context, control region handle, budgets, and pin registry.
 #[derive(Debug)]
 pub struct ActiveEpoch {
@@ -390,6 +404,18 @@ impl ActiveEpoch {
         &self,
         verified: VerifiedPublication,
     ) -> Result<PublicationIdentity, PublicationError> {
+        self.publish_verified_with_timing(verified, None)
+    }
+
+    /// Publishes a U1-verified [`VerifiedPublication`] with optional diagnostic timing capture.
+    ///
+    /// Publish ordering, locks, and error paths are identical whether `timing_out` is `Some` or
+    /// `None`. When `timing_out` is `None`, zero diagnostic clock reads are performed.
+    pub(crate) fn publish_verified_with_timing(
+        &self,
+        verified: VerifiedPublication,
+        mut timing_out: Option<&mut PublishRegistryTimings>,
+    ) -> Result<PublicationIdentity, PublicationError> {
         let prepared = PublicationWriter::verify_and_prepare(verified)?;
         let identity = *prepared.identity();
         let file_len = prepared.file_len();
@@ -409,6 +435,10 @@ impl ActiveEpoch {
         }
         if prepared.validated().coverage().manifest_digest != self.control.manifest_digest() {
             return Err(PublicationError::ManifestMismatch);
+        }
+
+        if let Some(t) = timing_out.as_deref_mut() {
+            t.file_len = file_len;
         }
 
         let gen_path = self.generation_path(gen_num);
@@ -488,6 +518,9 @@ impl ActiveEpoch {
                 );
                 return Err(PublicationError::Io(err));
             }
+            if let Some(t) = timing_out.as_deref_mut() {
+                t.t_file_done = monotonic_now_ns().ok();
+            }
             // Ordering: `create_new_private_file` sets 0600 at creation with no later `chmod`;
             // grant the consumer ACL on the open fd before closing to avoid path TOCTOU.
             if let Err(err) = grant_consumer_access(AccessTarget::File(&file), self.consumer_uid) {
@@ -497,6 +530,9 @@ impl ActiveEpoch {
                 return Err(err);
             }
             drop(file);
+            if let Some(t) = timing_out.as_deref_mut() {
+                t.t_acl_done = monotonic_now_ns().ok();
+            }
         }
 
         // Re-check preconditions & install immutable descriptor under the publish lock.
@@ -551,8 +587,14 @@ impl ActiveEpoch {
         guard.latest_generation = gen_num;
         guard.last_publication_id = Some(identity.publication_id);
 
+        if let Some(t) = timing_out.as_deref_mut() {
+            t.t_release_before = monotonic_now_ns().ok();
+        }
         // Release-store latest_generation, and CatchingUp -> Ready for BootstrapRoot.
         self.control.publish_generation(gen_num, is_bootstrap);
+        if let Some(t) = timing_out {
+            t.t_release_after = monotonic_now_ns().ok();
+        }
         if is_bootstrap {
             self.ready.store(true, Ordering::Release);
         }

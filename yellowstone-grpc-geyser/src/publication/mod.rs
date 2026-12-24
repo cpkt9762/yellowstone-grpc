@@ -14,6 +14,7 @@ pub mod revocation_log;
 pub use ingress::{AccountIngress, BankMeta, BorrowedAccount, OwnedAccount, ReconstructionReceipt};
 pub use producer::{
     BankTrackerStatus, CompletedBankSummary, ProducerTimingConfig, PublicationProducer,
+    PublicationTimingRecord,
 };
 pub use protocol::{BankAnchorAck, BaselineBatch, IpcControlClient, ReadyAck};
 pub use registry::{
