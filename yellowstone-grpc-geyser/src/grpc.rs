@@ -1562,7 +1562,7 @@ impl GrpcService {
         });
     }
 
-    fn maybe_update_shm_subscription(
+    pub fn maybe_update_shm_subscription(
         request: &SubscribeRequest,
         shm_state: &arc_swap::ArcSwap<ShmSubscriptionState>,
         shm_path: Option<&str>,
@@ -1638,7 +1638,7 @@ impl GrpcService {
     /// Panics if the legacy [`address`](ConfigGrpc::address) list is set and
     /// [`tls_config`](ConfigGrpc::tls_config) names a certificate or key file that cannot be
     /// read, or if a broadcast channel capacity in `config` is `0`.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub async fn create<St>(
         config: ConfigGrpc,
         is_reload: bool,
@@ -1651,6 +1651,7 @@ impl GrpcService {
         >,
         shm_state: Arc<arc_swap::ArcSwap<ShmSubscriptionState>>,
         shm_path: Option<String>,
+        publication: Option<Arc<crate::publication::PublicationProducer>>,
     ) -> anyhow::Result<GrpcServiceResult>
     where
         St: BatchStream<Item = Message> + Unpin + Send + 'static,
@@ -1936,9 +1937,10 @@ impl GrpcService {
             BankThread::spawn().context("failed to spawn the bank thread")?;
         {
             let broadcast = broadcast.clone();
+            let publication = publication.as_ref().map(Arc::clone);
 
             task_tracker.spawn(async move {
-                Self::block_reconstruction_loop(
+                Self::block_reconstruction_loop_with_publication(
                     BatchStreamUnboundedReceiver::new(block_reconstruction_rx),
                     broadcast,
                     reconstruction_changes_rx,
@@ -1947,6 +1949,7 @@ impl GrpcService {
                     replay_first_available_slot,
                     config.replay_stored_slots,
                     bank_thread,
+                    publication,
                 )
                 .await;
             });
@@ -4172,6 +4175,7 @@ mod tests {
                 std::collections::HashSet::new(),
             )),
             Arc::new(arc_swap::ArcSwap::from_pointee(ShmSubscriptionState::empty())),
+            None,
             None,
         )
         .await

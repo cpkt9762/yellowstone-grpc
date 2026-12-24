@@ -488,6 +488,7 @@ impl<'storage> Iterator for ReplayIter<'storage> {
 pub struct BlockMachineStorage {
     pub(crate) history: Option<Arc<crate::tracked_history::HistoryRegistry>>,
     pub(crate) order_integrity: Option<Arc<crate::order_integrity::OrderIntegrity>>,
+    pub(crate) publication: Option<Arc<crate::publication::PublicationProducer>>,
     // Bank instances still accumulating content, keyed by bank_id.
     banks: FoldHashMap<BankId, BankBuffer>,
     // Every bank_id ever seen for a slot, so the losers can be found once a winner is known.
@@ -564,6 +565,7 @@ impl BlockMachineStorage {
         Self {
             order_integrity: None,
             history: None,
+            publication: None,
             banks: FoldHashMap::with_capacity(replayed_capacity),
             slot_to_banks: FoldHashMap::with_capacity(replayed_capacity),
             discarded_bank_ids: FoldHashMap::new(),
@@ -581,6 +583,24 @@ impl BlockMachineStorage {
             max_slot_seen: 0,
             last_stale_gc_at: 0,
         }
+    }
+
+    pub fn set_history(&mut self, history: Option<Arc<crate::tracked_history::HistoryRegistry>>) {
+        self.history = history;
+    }
+
+    pub fn set_order_integrity(
+        &mut self,
+        order_integrity: Option<Arc<crate::order_integrity::OrderIntegrity>>,
+    ) {
+        self.order_integrity = order_integrity;
+    }
+
+    pub fn set_publication(
+        &mut self,
+        publication: Option<Arc<crate::publication::PublicationProducer>>,
+    ) {
+        self.publication = publication;
     }
 
     pub fn add(&mut self, message: Message) {
@@ -652,6 +672,9 @@ impl BlockMachineStorage {
             .collect();
         if let Some(history) = &self.history {
             history.gc(cutoff);
+        }
+        if let Some(publication) = &self.publication {
+            let _ = publication.on_reconstruction_gc(cutoff);
         }
         for slot in stale_slots {
             if let Some(bank_ids) = self.slot_to_banks.remove(&slot) {
@@ -1028,6 +1051,39 @@ impl BlockMachineStorage {
         if bank.try_seal().is_ok() {
             let bank = self.banks.remove(&bank_id).expect("just verified present");
             let slot = bank.slot;
+            if let Some(publication) = &self.publication {
+                if let Some(ref meta) = bank.blockmeta {
+                    if let (Ok(last_bh), Ok(parent_bh)) = (
+                        crate::publication::decode_blockhash_bs58(&meta.blockhash),
+                        crate::publication::decode_blockhash_bs58(&meta.parent_blockhash),
+                    ) {
+                        let footer_digest = bank.footer.as_ref().map_or([0u8; 32], |f| {
+                            crate::publication::hash_block_footer_proto(&f.block_footer)
+                        });
+                        let receipt = crate::publication::ReconstructionReceipt {
+                            slot,
+                            bank_id,
+                            parent_slot: meta.parent_slot,
+                            sysvar_mask: bank.musthave_sysvar_accounts_bitmask,
+                            footer_required: bank.footer_expected,
+                            footer_present: bank.footer.is_some(),
+                            tx_count: bank.transactions.len() as u64,
+                            entry_count: bank.entries.len() as u64,
+                            blockmeta_digest: crate::publication::hash_block_meta_fields(
+                                slot,
+                                bank_id,
+                                meta.parent_slot,
+                                last_bh,
+                                parent_bh,
+                                meta.executed_transaction_count,
+                                meta.entries_count,
+                            ),
+                            footer_digest,
+                        };
+                        let _ = publication.on_reconstructed(receipt);
+                    }
+                }
+            }
             if let Some(history) = &self.history {
                 history.fence((slot, bank_id));
             }

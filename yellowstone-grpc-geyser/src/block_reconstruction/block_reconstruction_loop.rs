@@ -274,6 +274,33 @@ impl GrpcService {
     ///   in it.
     #[allow(clippy::too_many_arguments)]
     pub async fn block_reconstruction_loop<St>(
+        messages_rx: St,
+        broadcast: SubscriberChannels,
+        index_changes_rx: mpsc::UnboundedReceiver<IndexChange>,
+        relay_tx: mpsc::UnboundedSender<RelayedItem>,
+        replay_stored_slots_rx: Option<mpsc::Receiver<ReplayStoredSlotsRequest>>,
+        replay_first_available_slot: Option<Arc<AtomicU64>>,
+        replay_stored_slots: u64,
+        bank_thread: BankThread,
+    ) where
+        St: BatchStream<Item = BlockReconstructionMessage> + Unpin + Send + 'static,
+    {
+        Self::block_reconstruction_loop_with_publication(
+            messages_rx,
+            broadcast,
+            index_changes_rx,
+            relay_tx,
+            replay_stored_slots_rx,
+            replay_first_available_slot,
+            replay_stored_slots,
+            bank_thread,
+            None,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn block_reconstruction_loop_with_publication<St>(
         mut messages_rx: St,
         broadcast: SubscriberChannels,
         mut index_changes_rx: mpsc::UnboundedReceiver<IndexChange>,
@@ -282,6 +309,7 @@ impl GrpcService {
         replay_first_available_slot: Option<Arc<AtomicU64>>,
         replay_stored_slots: u64,
         bank_thread: BankThread,
+        publication: Option<Arc<crate::publication::PublicationProducer>>,
     ) where
         St: BatchStream<Item = BlockReconstructionMessage> + Unpin + Send + 'static,
     {
@@ -291,6 +319,7 @@ impl GrpcService {
         let mut block_machine = BlockMachineStorage::new(replay_stored_slots as usize);
         block_machine.order_integrity = Some(Arc::clone(&broadcast.order_integrity));
         block_machine.history = Some(Arc::clone(&broadcast.history));
+        block_machine.publication = publication;
         let mut position = BroadcastPosition::default();
 
         const BUFFERED_MESSAGES_CAPACITY: usize = 1024;

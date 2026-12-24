@@ -45,6 +45,8 @@ pub struct Config {
     pub prometheus: Option<ConfigPrometheus>,
     #[serde(default)]
     pub shm: Option<ConfigShm>,
+    #[serde(default)]
+    pub publication: Option<ConfigPublication>,
     /// Collect client filters, processed slot and make it available on prometheus port `/debug_clients`
     #[serde(default)]
     #[deprecated(note = "This option is deprecated and will be removed in future versions.")]
