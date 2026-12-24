@@ -6567,3 +6567,97 @@ fn i2_revocation_captures_first_cause_suppresses_callback_flood_and_flushes_on_r
     assert_eq!(ack2.coverage.coverage_epoch, 2);
     assert_eq!(producer.registry().revocation_log().revoked_epoch(), 0);
 }
+
+#[test]
+fn p1_01_channel_loss_blocks_bootstrap_root_parent_resolution() {
+    let td = TestDir::new("p1-01-channel-loss");
+    let producer = start_producer(
+        &td,
+        97,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let t0 = now_ns();
+    let s_slot: u64 = 550;
+    let s_bank_id: u64 = 550_042;
+    let s_blockhash = [0x55u8; 32];
+    let f_slot: u64 = s_slot + 1;
+    let f_bank_id: u64 = 551_007;
+
+    // Pre-registration: slot S has matching BlockMeta + Rooted in the ledger.
+    producer
+        .close_accounts(BankMeta {
+            slot: s_slot,
+            bank_id: s_bank_id,
+            parent_slot: s_slot - 1,
+            last_blockhash: s_blockhash,
+            parent_last_blockhash: [0x54u8; 32],
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: t0,
+        })
+        .expect("pre-reg blockmeta");
+    producer
+        .on_rooted(s_slot, s_bank_id, Some(s_slot - 1), t0 + 10)
+        .expect("pre-reg rooted");
+    producer.flush().expect("flush pre-reg ledger");
+
+    // Simulate a full-channel drop of a conflicting Rooted / same-hash sibling at slot S.
+    producer.ancestry_loss_state().record_channel_full(s_slot);
+
+    // Register at S = 550 and finish at F = S + 1.
+    let manifest = standard_manifest();
+    let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+    assert_eq!(ack.coverage.activation_slot_exclusive, s_slot);
+
+    complete_bank_events(
+        &producer,
+        f_slot,
+        f_bank_id,
+        s_slot,
+        [0x56u8; 32],
+        s_blockhash,
+        &[],
+        0,
+        0,
+        true,
+        t0 + 10_000,
+    );
+
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        f_slot,
+        f_bank_id,
+        f_slot,
+        0,
+        &manifest[0..3],
+        &[
+            Some(([0x02; 32], 10, false, 0, vec![1])),
+            None,
+            Some((SYSVAR_OWNER, 1, false, 0, clock_data(f_slot))),
+        ],
+    );
+    let owned_batches = vec![OwnedBaselineBatch {
+        record: b0.record,
+        raw_request: b0.raw_request.clone(),
+        raw_response: b0.raw_response.clone(),
+    }];
+    let baseline_digest = compute_baselines_digest(&owned_batches).expect("baseline digest");
+    producer.submit_baseline(b0).expect("submit b0");
+
+    // Sticky channel-loss marker must refuse parent resolution so U1 rejects fail-closed.
+    let (code, detail) = producer
+        .finish_baseline_checked(ack.coverage.ack_digest, 1, baseline_digest)
+        .expect_err("channel loss covering parent slot S must fail closed");
+    assert_eq!(code, IpcErrorCode::InvalidRequest);
+    assert!(
+        detail.contains("parent_id_present=1"),
+        "expected parent_id_present=1 rejection after ledger loss, got: {detail}"
+    );
+    let ep = producer.active_epoch().expect("active epoch");
+    assert!(ep.is_revoked());
+    assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
+}

@@ -22,7 +22,8 @@ use solana_shm_accounts::publication::layout::{
 use solana_shm_accounts::publication::{Invalidation, IpcErrorCode, PublicationError};
 
 use crate::publication::ancestry::{
-    AncestryLedgerEvent, SourceAncestryLedger, SOURCE_ANCESTRY_LEDGER_CHANNEL_CAP,
+    send_ancestry_event, AncestryLedgerEvent, AncestryLossState, SourceAncestryLedger,
+    SOURCE_ANCESTRY_LEDGER_CHANNEL_CAP,
 };
 use crate::publication::bank::{
     BankKey, BankManager, DEFAULT_COMPLETION_DEADLINE_NS, DEFAULT_FENCE_DRAIN_DEADLINE_NS,
@@ -160,6 +161,7 @@ pub struct PublicationProducer {
     registry: Arc<PublicationRegistry>,
     cmd_tx: Sender<WorkerCommand>,
     ledger_tx: Sender<AncestryLedgerEvent>,
+    ancestry_loss: Arc<AncestryLossState>,
     ipc_server: Mutex<Option<PublicationIpcServer>>,
     worker_thread: Mutex<Option<JoinHandle<()>>>,
     stopped: AtomicBool,
@@ -185,18 +187,21 @@ impl PublicationProducer {
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<WorkerCommand>(256);
         let (ledger_tx, ledger_rx) =
             crossbeam_channel::bounded::<AncestryLedgerEvent>(SOURCE_ANCESTRY_LEDGER_CHANNEL_CAP);
+        let ancestry_loss = Arc::new(AncestryLossState::new());
 
         let reg_for_worker = Arc::clone(&registry);
+        let loss_for_worker = Arc::clone(&ancestry_loss);
         let worker_handle = thread::Builder::new()
             .name("solLsbProducer".to_owned())
             .spawn(move || {
-                run_producer_worker(reg_for_worker, cmd_rx, ledger_rx, timing);
+                run_producer_worker(reg_for_worker, cmd_rx, ledger_rx, loss_for_worker, timing);
             })?;
 
         let producer = Arc::new(Self {
             registry,
             cmd_tx,
             ledger_tx,
+            ancestry_loss,
             ipc_server: Mutex::new(None),
             worker_thread: Mutex::new(Some(worker_handle)),
             stopped: AtomicBool::new(false),
@@ -217,6 +222,11 @@ impl PublicationProducer {
     #[must_use]
     pub const fn registry(&self) -> &Arc<PublicationRegistry> {
         &self.registry
+    }
+
+    #[must_use]
+    pub const fn ancestry_loss_state(&self) -> &Arc<AncestryLossState> {
+        &self.ancestry_loss
     }
 
     #[must_use]
@@ -250,7 +260,10 @@ impl PublicationProducer {
     }
 
     fn record_ancestry_event(&self, event: AncestryLedgerEvent) {
-        let _ = self.ledger_tx.try_send(event);
+        // P1-01: never silently ignore channel loss; mark the sticky epoch-independent loss
+        // tracker so `resolve_rooted_parent` fails closed until the window moves strictly past
+        // the affected slots (or permanently on channel disconnect).
+        send_ancestry_event(&self.ledger_tx, &self.ancestry_loss, event);
     }
 
     pub fn close_accounts(&self, meta: BankMeta) -> Result<(), PublicationError> {
@@ -826,10 +839,11 @@ fn run_producer_worker(
     registry: Arc<PublicationRegistry>,
     cmd_rx: Receiver<WorkerCommand>,
     ledger_rx: Receiver<AncestryLedgerEvent>,
+    ancestry_loss: Arc<AncestryLossState>,
     timing: ProducerTimingConfig,
 ) {
     let mut state: Option<WorkerEpochState> = None;
-    let mut ancestry_ledger = SourceAncestryLedger::new();
+    let mut ancestry_ledger = SourceAncestryLedger::with_loss_state(ancestry_loss);
 
     loop {
         let _ = drain_ancestry_ledger(&ledger_rx, &mut ancestry_ledger);
@@ -864,7 +878,8 @@ fn run_producer_worker(
                         if !handle_worker_command(
                             &registry,
                             &mut state,
-                            &ancestry_ledger,
+                            &ledger_rx,
+                            &mut ancestry_ledger,
                             cmd,
                             timing,
                         ) {
@@ -912,7 +927,8 @@ fn run_producer_worker(
                             if !handle_worker_command(
                                 &registry,
                                 &mut state,
-                                &ancestry_ledger,
+                                &ledger_rx,
+                                &mut ancestry_ledger,
                                 cmd,
                                 timing,
                             ) {
@@ -965,7 +981,8 @@ fn drain_epoch_queues(registry: &PublicationRegistry, st: &mut WorkerEpochState)
 fn handle_worker_command(
     registry: &PublicationRegistry,
     state: &mut Option<WorkerEpochState>,
-    ancestry_ledger: &SourceAncestryLedger,
+    ledger_rx: &Receiver<AncestryLedgerEvent>,
+    ancestry_ledger: &mut SourceAncestryLedger,
     cmd: WorkerCommand,
     timing: ProducerTimingConfig,
 ) -> bool {
@@ -1040,6 +1057,7 @@ fn handle_worker_command(
                     finish_baseline_in_worker(
                         registry,
                         st,
+                        ledger_rx,
                         ancestry_ledger,
                         ack_digest,
                         Some((batch_count, baseline_digest)),
@@ -1067,6 +1085,7 @@ fn handle_worker_command(
                             finish_baseline_in_worker(
                                 registry,
                                 st,
+                                ledger_rx,
                                 ancestry_ledger,
                                 ack_digest,
                                 Some(summary),
@@ -1092,7 +1111,14 @@ fn handle_worker_command(
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
                     drain_epoch_queues(registry, st);
                     let pending = st.pending_finish;
-                    finish_baseline_in_worker(registry, st, ancestry_ledger, ack_digest, pending)
+                    finish_baseline_in_worker(
+                        registry,
+                        st,
+                        ledger_rx,
+                        ancestry_ledger,
+                        ack_digest,
+                        pending,
+                    )
                 }
                 _ => Err((
                     IpcErrorCode::CoverageChanged,
@@ -1174,7 +1200,8 @@ fn handle_worker_command(
 fn finish_baseline_in_worker(
     registry: &PublicationRegistry,
     st: &mut WorkerEpochState,
-    ancestry_ledger: &SourceAncestryLedger,
+    ledger_rx: &Receiver<AncestryLedgerEvent>,
+    ancestry_ledger: &mut SourceAncestryLedger,
     ack_digest: [u8; 32],
     checked_args: Option<(u32, [u8; 32])>,
 ) -> Result<ReadyAck, (IpcErrorCode, String)> {
@@ -1221,6 +1248,9 @@ fn finish_baseline_in_worker(
     })?;
     let publish_seq = registry.current_ingress_seq();
 
+    // P1-01: final ledger drain before resolving BootstrapRoot parent identity.
+    let _ = drain_ancestry_ledger(ledger_rx, ancestry_ledger);
+
     // Full simultaneous-copy scratch accounting is enforced inside build_bootstrap_publication (P1-07).
     let NormalizedBootstrap {
         anchor_key: f_key,
@@ -1241,6 +1271,25 @@ fn finish_baseline_in_worker(
 
     // P1-05: process any newly admitted revocation obligations before publishing BootstrapRoot.
     drain_intake_only(st);
+    // P1-01: re-drain and re-verify pre-activation parent completeness right before publish.
+    let _ = drain_ancestry_ledger(ledger_rx, ancestry_ledger);
+    {
+        let bank = verified.validated().bank();
+        if bank.parent_slot <= st.epoch.activation_slot_exclusive
+            && ancestry_ledger.resolve_rooted_parent(bank.parent_slot, bank.parent_last_blockhash)
+                != Some(bank.parent_bank_id)
+        {
+            st.epoch.invalidate_with_cause(
+                Invalidation::ForkUnproven,
+                "bootstrap_parent_ancestry_incomplete_before_publish",
+            );
+            return Err((
+                IpcErrorCode::ForkUnproven,
+                "pre-activation parent ancestry became incomplete or ambiguous before publish"
+                    .to_owned(),
+            ));
+        }
+    }
     if st.epoch.is_revoked() {
         let reason = st
             .epoch
