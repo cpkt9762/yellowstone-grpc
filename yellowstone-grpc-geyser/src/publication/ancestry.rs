@@ -1,4 +1,4 @@
-//! Source-level bounded ancestry ledger for LS-B `BootstrapRoot` parent resolution (I1).
+//! Source-level bounded ancestry ledger for LS-B `BootstrapRoot` parent resolution (I1 / P1-01 / P2-03).
 //!
 //! Lives for the full lifetime of a [`crate::publication::PublicationProducer`] independent of any
 //! registration or coverage epoch. Captures `Rooted` status events and completed `BlockMeta`
@@ -11,9 +11,16 @@
 //!   marker in [`AncestryLossState`] that normal subsequent events cannot clear. While the queried
 //!   slot is covered by any loss marker (or until the 1024-slot root window has moved strictly
 //!   past the highest lost slot), [`SourceAncestryLedger::resolve_rooted_parent`] returns `None`.
-//! - Capacity eviction always removes an entire slot atomically (both `roots` and every sibling
-//!   in `blockmetas` for that slot) and records an unprovable capacity floor so partial sibling
-//!   sets can never exist or prove uniqueness.
+//! - Capacity eviction always runs strictly BEFORE insertion (never exceeding caps transiently)
+//!   and removes an entire slot atomically (both `roots` and every sibling in `blockmetas` for
+//!   that slot), advancing `unprovable_capacity_floor` so partial sibling sets can never exist or
+//!   prove uniqueness.
+//!
+//! Fixed physical memory budget (P2-03):
+//! - Bounded by [`SOURCE_ANCESTRY_LEDGER_MEMORY_BUDGET_BYTES`] (2 MiB) across the pre-allocated
+//!   4096-slot bounded channel, worst-case 50%-occupancy `BTreeMap` nodes for `roots` (max 1025)
+//!   and `blockmetas` (max 4096), and 2-node insert split peaks (computed worst-case bound verified
+//!   at compile time by `const _` assertion and by unit tests).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,16 +34,34 @@ use crossbeam_channel::{Sender, TrySendError};
 /// are evicted automatically.
 pub const SOURCE_ANCESTRY_LEDGER_SLOT_WINDOW: u64 = 1024;
 
-/// Hard upper bound on retained `roots` entries and retained `blockmetas` entries independently.
+/// Hard upper bound on retained `roots` entries (exact inclusive width of the 1024-slot window).
+pub const SOURCE_ANCESTRY_LEDGER_MAX_ROOTS: usize =
+    (SOURCE_ANCESTRY_LEDGER_SLOT_WINDOW as usize) + 1;
+
+/// Hard upper bound on retained `blockmetas` entries across all retained slots.
 ///
-/// Bounds worst-case ledger memory (`<= ~512 KiB` total) even before any `Rooted` event advances
-/// or during multi-bank fork bursts.
+/// Enforced strictly BEFORE insertion via whole-slot eviction so `blockmetas.len()` never exceeds
+/// this cap even transiently.
 pub const SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES: usize = 4096;
 
 /// Bounded lock-free callback-to-worker channel capacity for ancestry ledger events.
 ///
 /// Callbacks push `Copy` events via `try_send` with zero heap allocation and zero blocking.
 pub const SOURCE_ANCESTRY_LEDGER_CHANNEL_CAP: usize = 4096;
+
+/// Standalone source-level fixed physical memory ceiling for the ancestry ledger subsystem
+/// (2 MiB), covering channel pre-allocation, worst-case 50%-occupancy `BTreeMap` nodes for both
+/// `roots` and `blockmetas`, and transient 2-node B-tree split peaks on insert (P2-03).
+pub const SOURCE_ANCESTRY_LEDGER_MEMORY_BUDGET_BYTES: u64 = 2 * 1024 * 1024;
+
+// Rust `std::collections::BTreeMap` uses `B = 6` (`CAPACITY = 11`, worst-case non-root occupancy
+// `MIN_LEN = 5`, up to `2*B = 12` child pointers plus parent/len/allocator metadata per node).
+const BTREE_NODE_CAPACITY: usize = 11;
+const BTREE_NODE_MIN_OCCUPANCY: usize = 5;
+const BTREE_NODE_FIXED_OVERHEAD_BYTES: usize = 12 * std::mem::size_of::<usize>() + 32;
+const BTREE_INSERT_SPLIT_PEAK_NODES: usize = 2;
+const CHANNEL_SLOT_OVERHEAD_BYTES: usize = 64;
+const CHANNEL_CONTROL_OVERHEAD_BYTES: usize = 4096;
 
 /// Non-allocating event fed from producer callbacks into the worker-owned [`SourceAncestryLedger`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +198,59 @@ enum BlockMetaSlotRecord {
     Ambiguous,
 }
 
+const fn btree_worst_case_bytes(entry_count: usize, key_bytes: usize, val_bytes: usize) -> u64 {
+    let node_bytes =
+        BTREE_NODE_CAPACITY * (key_bytes + val_bytes) + BTREE_NODE_FIXED_OVERHEAD_BYTES;
+    let mut total_nodes = 0usize;
+    if entry_count > 0 {
+        // Worst-case 50%-fill leaf nodes (`MIN_LEN = 5`) plus all internal levels above them
+        // (each internal node has at least `B = 6 = MIN_LEN + 1` children).
+        let mut level_nodes = entry_count.div_ceil(BTREE_NODE_MIN_OCCUPANCY);
+        total_nodes += level_nodes;
+        while level_nodes > 1 {
+            level_nodes = level_nodes.div_ceil(BTREE_NODE_MIN_OCCUPANCY + 1);
+            total_nodes += level_nodes;
+        }
+    }
+    let peak_nodes = total_nodes + BTREE_INSERT_SPLIT_PEAK_NODES;
+    (peak_nodes as u64) * (node_bytes as u64)
+}
+
+/// Exact pre-allocated bounded channel bytes (`SOURCE_ANCESTRY_LEDGER_CHANNEL_CAP` slots + control).
+#[must_use]
+pub const fn source_ancestry_channel_prealloc_bytes() -> u64 {
+    let slot_bytes = std::mem::size_of::<AncestryLedgerEvent>() + CHANNEL_SLOT_OVERHEAD_BYTES;
+    (SOURCE_ANCESTRY_LEDGER_CHANNEL_CAP as u64) * (slot_bytes as u64)
+        + (CHANNEL_CONTROL_OVERHEAD_BYTES as u64)
+}
+
+/// Computed worst-case physical memory bound in bytes for the full ancestry ledger subsystem
+/// (pre-allocated channel + full `roots` BTreeMap at 50% fill + full `blockmetas` BTreeMap at
+/// 50% fill + 2-node insert split peaks + struct overhead; P2-03).
+#[must_use]
+pub const fn source_ancestry_ledger_worst_case_bytes() -> u64 {
+    let channel_bytes = source_ancestry_channel_prealloc_bytes();
+    let roots_bytes = btree_worst_case_bytes(
+        SOURCE_ANCESTRY_LEDGER_MAX_ROOTS,
+        std::mem::size_of::<u64>(),
+        std::mem::size_of::<RootSlotRecord>(),
+    );
+    let blockmetas_bytes = btree_worst_case_bytes(
+        SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES,
+        std::mem::size_of::<(u64, u64)>(),
+        std::mem::size_of::<BlockMetaSlotRecord>(),
+    );
+    let structs_bytes = (std::mem::size_of::<SourceAncestryLedger>()
+        + std::mem::size_of::<AncestryLossState>()) as u64;
+    channel_bytes + roots_bytes + blockmetas_bytes + structs_bytes
+}
+
+const _: () = {
+    assert!(
+        source_ancestry_ledger_worst_case_bytes() <= SOURCE_ANCESTRY_LEDGER_MEMORY_BUDGET_BYTES
+    );
+};
+
 /// Bounded, source-level ledger of observed `Rooted` banks and `BlockMeta` identities.
 #[derive(Debug)]
 pub struct SourceAncestryLedger {
@@ -214,6 +292,26 @@ impl SourceAncestryLedger {
         &self.loss_state
     }
 
+    /// Conservative live byte footprint including the pre-allocated channel, current `roots` and
+    /// `blockmetas` BTreeMap nodes (50%-fill worst case + insert split peak), and struct overhead.
+    #[must_use]
+    pub fn live_estimated_bytes_with_channel(&self) -> u64 {
+        let channel_bytes = source_ancestry_channel_prealloc_bytes();
+        let roots_bytes = btree_worst_case_bytes(
+            self.roots.len(),
+            std::mem::size_of::<u64>(),
+            std::mem::size_of::<RootSlotRecord>(),
+        );
+        let blockmetas_bytes = btree_worst_case_bytes(
+            self.blockmetas.len(),
+            std::mem::size_of::<(u64, u64)>(),
+            std::mem::size_of::<BlockMetaSlotRecord>(),
+        );
+        let structs_bytes =
+            (std::mem::size_of::<Self>() + std::mem::size_of::<AncestryLossState>()) as u64;
+        channel_bytes + roots_bytes + blockmetas_bytes + structs_bytes
+    }
+
     pub(crate) fn apply_event(&mut self, event: AncestryLedgerEvent) {
         match event {
             AncestryLedgerEvent::Rooted {
@@ -233,7 +331,9 @@ impl SourceAncestryLedger {
 
     /// Records a `Rooted(slot, bank_id, parent_slot)` observation.
     ///
-    /// Conflicting `Rooted` events at the same slot mark the slot ambiguous (fail closed).
+    /// Evicts strictly BEFORE inserting any new entry so `roots.len()` never transiently exceeds
+    /// [`SOURCE_ANCESTRY_LEDGER_MAX_ROOTS`]. Conflicting `Rooted` events at the same slot mark
+    /// the slot ambiguous (fail closed).
     pub fn record_rooted(&mut self, slot: u64, bank_id: u64, parent_slot: Option<u64>) {
         if self.is_below_floor(slot) {
             return;
@@ -245,17 +345,8 @@ impl SourceAncestryLedger {
             return;
         }
 
-        match self.roots.get_mut(&slot) {
-            None => {
-                self.roots.insert(
-                    slot,
-                    RootSlotRecord::Unique {
-                        bank_id,
-                        parent_slot,
-                    },
-                );
-            }
-            Some(entry) => match *entry {
+        if let Some(entry) = self.roots.get_mut(&slot) {
+            match *entry {
                 RootSlotRecord::Unique {
                     bank_id: cur_bid,
                     parent_slot: cur_parent,
@@ -272,14 +363,28 @@ impl SourceAncestryLedger {
                     }
                 }
                 RootSlotRecord::Ambiguous => {}
-            },
+            }
+            return;
         }
-        self.enforce_capacity_whole_slot();
+
+        // P2-03: evict whole older slots strictly BEFORE insertion so cap is never exceeded.
+        if !self.ensure_root_capacity_before_insert(slot) {
+            return;
+        }
+        self.roots.insert(
+            slot,
+            RootSlotRecord::Unique {
+                bank_id,
+                parent_slot,
+            },
+        );
     }
 
     /// Records a completed `BlockMeta` identity `(slot, bank_id, blockhash, parent_slot, parent_blockhash)`.
     ///
-    /// Conflicting `BlockMeta` payloads for the same `(slot, bank_id)` mark that entry ambiguous.
+    /// Evicts strictly BEFORE inserting any new entry so `blockmetas.len()` never transiently
+    /// exceeds [`SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES`]. Conflicting `BlockMeta` payloads for the
+    /// same `(slot, bank_id)` mark that entry ambiguous.
     pub fn record_blockmeta(
         &mut self,
         slot: u64,
@@ -296,21 +401,24 @@ impl SourceAncestryLedger {
             parent_slot,
             parent_blockhash,
         };
-        match self.blockmetas.get_mut(&(slot, bank_id)) {
-            None => {
-                self.blockmetas
-                    .insert((slot, bank_id), BlockMetaSlotRecord::Unique(incoming));
-            }
-            Some(entry) => match *entry {
+        if let Some(entry) = self.blockmetas.get_mut(&(slot, bank_id)) {
+            match *entry {
                 BlockMetaSlotRecord::Unique(existing) => {
                     if existing != incoming {
                         *entry = BlockMetaSlotRecord::Ambiguous;
                     }
                 }
                 BlockMetaSlotRecord::Ambiguous => {}
-            },
+            }
+            return;
         }
-        self.enforce_capacity_whole_slot();
+
+        // P2-03: evict whole older slots strictly BEFORE insertion so cap is never exceeded.
+        if !self.ensure_blockmeta_capacity_before_insert(slot) {
+            return;
+        }
+        self.blockmetas
+            .insert((slot, bank_id), BlockMetaSlotRecord::Unique(incoming));
     }
 
     /// Resolves a unique rooted parent bank at `parent_slot` whose recorded `BlockMeta` blockhash
@@ -413,16 +521,12 @@ impl SourceAncestryLedger {
         }
     }
 
-    /// Evicts an entire slot atomically from BOTH `roots` and `blockmetas` and advances
-    /// `unprovable_capacity_floor` so a partial sibling set can never survive or be repopulated.
+    /// Evicts an entire slot atomically from BOTH `roots` and `blockmetas` without extra heap
+    /// allocation and advances `unprovable_capacity_floor` so a partial sibling set can never
+    /// survive or be repopulated (P1-01 / P2-03).
     fn evict_whole_slot_for_capacity(&mut self, slot: u64) {
         self.roots.remove(&slot);
-        let keys_to_remove: Vec<(u64, u64)> = self
-            .blockmetas
-            .range((slot, 0)..=(slot, u64::MAX))
-            .map(|(&k, _)| k)
-            .collect();
-        for key in keys_to_remove {
+        while let Some((&key, _)) = self.blockmetas.range((slot, 0)..=(slot, u64::MAX)).next() {
             self.blockmetas.remove(&key);
         }
         self.unprovable_capacity_floor = Some(
@@ -431,19 +535,34 @@ impl SourceAncestryLedger {
         );
     }
 
-    fn enforce_capacity_whole_slot(&mut self) {
-        while self.roots.len() > SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES {
+    fn ensure_root_capacity_before_insert(&mut self, incoming_slot: u64) -> bool {
+        while self.roots.len() >= SOURCE_ANCESTRY_LEDGER_MAX_ROOTS {
             let Some(&oldest_slot) = self.roots.keys().next() else {
                 break;
             };
+            if oldest_slot >= incoming_slot {
+                self.evict_whole_slot_for_capacity(incoming_slot);
+                return false;
+            }
             self.evict_whole_slot_for_capacity(oldest_slot);
         }
-        while self.blockmetas.len() > SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES {
+        !self.is_capacity_unprovable(incoming_slot)
+    }
+
+    fn ensure_blockmeta_capacity_before_insert(&mut self, incoming_slot: u64) -> bool {
+        while self.blockmetas.len() >= SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES {
             let Some(&(oldest_slot, _)) = self.blockmetas.keys().next() else {
                 break;
             };
+            if oldest_slot >= incoming_slot {
+                // Incoming slot itself cannot fit without dropping its own siblings (or is older
+                // than all retained slots): evict the whole incoming slot and mark unprovable.
+                self.evict_whole_slot_for_capacity(incoming_slot);
+                return false;
+            }
             self.evict_whole_slot_for_capacity(oldest_slot);
         }
+        !self.is_capacity_unprovable(incoming_slot)
     }
 }
 
@@ -523,6 +642,7 @@ mod tests {
         let mut unrooted = SourceAncestryLedger::new();
         for i in 0..(SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES as u64 + 25) {
             unrooted.record_blockmeta(10_000 + i, i, [1u8; 32], 9_999 + i, [0u8; 32]);
+            assert!(unrooted.blockmeta_len() <= SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES);
         }
         assert_eq!(unrooted.blockmeta_len(), SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES);
     }
@@ -630,7 +750,8 @@ mod tests {
         let target_slot: u64 = 10_000;
 
         // Slot 10_000 has two same-hash siblings (10_000, 1) and (10_000, 2) plus a Rooted entry.
-        // Previously `pop_first()` would evict only (10_000, 1) and leave (10_000, 2) looking unique!
+        // Whole-slot eviction before insert must remove BOTH siblings together and mark slot 10_000
+        // unprovable rather than leaving (10_000, 2) behind.
         ledger.record_blockmeta(target_slot, 1, [0xaa; 32], target_slot - 1, [0x99; 32]);
         ledger.record_blockmeta(target_slot, 2, [0xaa; 32], target_slot - 1, [0x99; 32]);
         ledger.record_rooted(target_slot, 2, Some(target_slot - 1));
@@ -641,6 +762,7 @@ mod tests {
         for i in 1..=(SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES as u64 - 1) {
             let s = target_slot + i;
             ledger.record_blockmeta(s, s, [0xbb; 32], s - 1, [0xaa; 32]);
+            assert!(ledger.blockmeta_len() <= SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES);
         }
 
         // Whole slot 10_000 must be gone (no surviving sibling (10_000, 2)) and marked unprovable.
@@ -661,5 +783,76 @@ mod tests {
         ledger.record_blockmeta(target_slot, 2, [0xaa; 32], target_slot - 1, [0x99; 32]);
         ledger.record_rooted(target_slot, 2, Some(target_slot - 1));
         assert_eq!(ledger.resolve_rooted_parent(target_slot, [0xaa; 32]), None);
+    }
+
+    #[test]
+    fn p2_03_fixed_byte_budget_covers_full_channel_full_trees_and_pre_insert_eviction() {
+        let worst_case = source_ancestry_ledger_worst_case_bytes();
+        assert!(
+            worst_case <= SOURCE_ANCESTRY_LEDGER_MEMORY_BUDGET_BYTES,
+            "worst_case={worst_case} exceeds budget={SOURCE_ANCESTRY_LEDGER_MEMORY_BUDGET_BYTES}"
+        );
+        assert!(
+            worst_case > 1024 * 1024,
+            "computed bound ({worst_case} B) must honestly include channel + BTreeMap node overhead"
+        );
+
+        // Simultaneously live: full 4096-slot bounded channel + full 1025-root + 4096-blockmeta ledger.
+        let (tx, _rx) =
+            crossbeam_channel::bounded::<AncestryLedgerEvent>(SOURCE_ANCESTRY_LEDGER_CHANNEL_CAP);
+        let loss = Arc::new(AncestryLossState::new());
+        for i in 0..SOURCE_ANCESTRY_LEDGER_CHANNEL_CAP as u64 {
+            send_ancestry_event(
+                &tx,
+                &loss,
+                AncestryLedgerEvent::BlockMeta {
+                    slot: 50_000 + i,
+                    bank_id: i,
+                    blockhash: [0x11; 32],
+                    parent_slot: 49_999 + i,
+                    parent_blockhash: [0x10; 32],
+                },
+            );
+        }
+        assert_eq!(tx.len(), SOURCE_ANCESTRY_LEDGER_CHANNEL_CAP);
+        assert!(!loss.has_loss());
+
+        let mut ledger = SourceAncestryLedger::with_loss_state(Arc::clone(&loss));
+        let base_slot = 100_000u64;
+        // Fill all 1025 roots across the inclusive 1024-slot window and 4096 blockmetas (4 per slot).
+        for offset in 0..SOURCE_ANCESTRY_LEDGER_MAX_ROOTS as u64 {
+            let s = base_slot + offset;
+            ledger.record_rooted(s, s * 10, Some(s - 1));
+            assert!(ledger.rooted_len() <= SOURCE_ANCESTRY_LEDGER_MAX_ROOTS);
+        }
+        assert_eq!(ledger.rooted_len(), SOURCE_ANCESTRY_LEDGER_MAX_ROOTS);
+
+        for idx in 0..SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES as u64 {
+            let s = base_slot + (idx % SOURCE_ANCESTRY_LEDGER_MAX_ROOTS as u64);
+            let bid = idx;
+            ledger.record_blockmeta(s, bid, [0x22; 32], s - 1, [0x21; 32]);
+            assert!(ledger.blockmeta_len() <= SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES);
+        }
+        assert_eq!(ledger.blockmeta_len(), SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES);
+        assert!(ledger.live_estimated_bytes_with_channel() <= worst_case);
+        assert!(
+            ledger.live_estimated_bytes_with_channel()
+                <= SOURCE_ANCESTRY_LEDGER_MEMORY_BUDGET_BYTES
+        );
+
+        // Single-slot sibling storm (> 4096 siblings at one slot) must never exceed cap even
+        // transiently and must evict the overflowing slot whole + mark it unprovable.
+        let mut storm = SourceAncestryLedger::new();
+        let storm_slot = 200_000u64;
+        storm.record_rooted(storm_slot, 0, Some(storm_slot - 1));
+        for bid in 0..=(SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES as u64) {
+            storm.record_blockmeta(storm_slot, bid, [0x33; 32], storm_slot - 1, [0x32; 32]);
+            assert!(storm.blockmeta_len() <= SOURCE_ANCESTRY_LEDGER_MAX_ENTRIES);
+            assert!(storm.rooted_len() <= SOURCE_ANCESTRY_LEDGER_MAX_ROOTS);
+        }
+        assert_eq!(storm.blockmeta_len(), 0);
+        assert_eq!(storm.rooted_len(), 0);
+        assert_eq!(storm.unprovable_capacity_floor(), Some(storm_slot));
+        assert_eq!(storm.resolve_rooted_parent(storm_slot, [0x33; 32]), None);
     }
 }
