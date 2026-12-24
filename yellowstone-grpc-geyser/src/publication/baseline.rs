@@ -19,6 +19,7 @@ use solana_shm_accounts::publication::layout::{
 };
 use solana_shm_accounts::publication::{Invalidation, IpcErrorCode, PublicationError};
 
+use crate::publication::ancestry::SourceAncestryLedger;
 use crate::publication::bank::{BankKey, BankManager};
 use crate::publication::budget::{
     account_payload_charge, vec_capacity_charge, BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES,
@@ -352,6 +353,7 @@ impl BaselineStore {
         epoch: &ActiveEpoch,
         source: SourceRecord,
         bank_mgr: &BankManager,
+        ancestry_ledger: &SourceAncestryLedger,
         expected_batch_count: u32,
         expected_baseline_digest: [u8; 32],
         now_mono_ns: u64,
@@ -677,9 +679,17 @@ impl BaselineStore {
 
         let mut f_bank = f_delta.bank;
         // BootstrapRoot bank record must have parent_id_present = 1 in production publications (§2.1.4).
-        if (f_bank.flags & BANK_FLAG_PARENT_ID_PRESENT) == 0 {
-            if let Some(root_parent) = bank_mgr.root_for_slot(f_bank.parent_slot) {
-                f_bank.parent_bank_id = root_parent.bank_id;
+        // When `F.parent_slot <= activation_slot_exclusive`, resolve `parent_bank_id` from the
+        // source-level bounded ancestry ledger, accepting ONLY a unique rooted bank at
+        // `F.parent_slot` whose recorded BlockMeta `blockhash == F.parent_last_blockhash`.
+        // If absent or ambiguous, leave `parent_id_present = 0` so U1 fails closed.
+        if (f_bank.flags & BANK_FLAG_PARENT_ID_PRESENT) == 0
+            && f_bank.parent_slot <= epoch.activation_slot_exclusive
+        {
+            if let Some(parent_bank_id) = ancestry_ledger
+                .resolve_rooted_parent(f_bank.parent_slot, f_bank.parent_last_blockhash)
+            {
+                f_bank.parent_bank_id = parent_bank_id;
                 f_bank.flags |= BANK_FLAG_PARENT_ID_PRESENT;
             }
         }

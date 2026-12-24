@@ -35,7 +35,7 @@ use solana_shm_accounts::publication::identity::{
 use solana_shm_accounts::publication::layout::{
     AccountSourceKind, AccountState, ControlState, IpcOpcode, Limits, PresencePolicy, SourceClass,
     ACCOUNT_FLAG_RAW_TOMBSTONE, BANK_FLAG_FOOTER_PRESENT, BANK_FLAG_FOOTER_REQUIRED,
-    CLOCK_SYSVAR_KEY, FORMAT_MAJOR, FORMAT_MINOR, SYSVAR_OWNER,
+    BANK_FLAG_PARENT_ID_PRESENT, CLOCK_SYSVAR_KEY, FORMAT_MAJOR, FORMAT_MINOR, SYSVAR_OWNER,
 };
 use solana_shm_accounts::publication::{
     FrozenAccountRef, Invalidation, IpcErrorCode, LsManifest, PublicationClient,
@@ -6140,4 +6140,305 @@ cat "$1"
             .len(),
         64
     );
+}
+
+#[test]
+fn i1_bootstrap_root_resolves_pre_activation_rooted_parent_from_ledger() {
+    let td = TestDir::new("i1-parent-ok");
+    let producer = start_producer(
+        &td,
+        91,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let t0 = now_ns();
+    let s_slot: u64 = 500;
+    let s_bank_id: u64 = 500_042;
+    let s_blockhash = [0x50u8; 32];
+    let f_slot: u64 = s_slot + 1;
+    let f_bank_id: u64 = 501_007;
+    let f_blockhash = [0x51u8; 32];
+
+    // Before registration: competing fork at S (distinct blockhash, unrooted) + winning rooted S.
+    producer
+        .close_accounts(BankMeta {
+            slot: s_slot,
+            bank_id: 500_099,
+            parent_slot: s_slot - 1,
+            last_blockhash: [0x59u8; 32],
+            parent_last_blockhash: [0x49u8; 32],
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: t0,
+        })
+        .expect("pre-reg competing blockmeta");
+    producer
+        .close_accounts(BankMeta {
+            slot: s_slot,
+            bank_id: s_bank_id,
+            parent_slot: s_slot - 1,
+            last_blockhash: s_blockhash,
+            parent_last_blockhash: [0x49u8; 32],
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: t0 + 10,
+        })
+        .expect("pre-reg winning blockmeta");
+    producer
+        .on_rooted(s_slot, s_bank_id, Some(s_slot - 1), t0 + 20)
+        .expect("pre-reg rooted");
+
+    // Register at S = 500.
+    let manifest = standard_manifest();
+    let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+    assert_eq!(ack.coverage.activation_slot_exclusive, s_slot);
+
+    // Finalized slot crosses S immediately at F = S + 1 whose parent is S <= activation_slot_exclusive.
+    complete_bank_events(
+        &producer,
+        f_slot,
+        f_bank_id,
+        s_slot,
+        f_blockhash,
+        s_blockhash,
+        &[([0x01; 32], [0x02; 32], 77, true, 9, &[0xaa, 0xbb], 1, None)],
+        0,
+        0,
+        true,
+        t0 + 10_000,
+    );
+
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        f_slot,
+        f_bank_id,
+        f_slot,
+        0,
+        &manifest[0..3],
+        &[
+            Some(([0x02; 32], 77, true, 9, vec![0xaa, 0xbb])),
+            None,
+            Some((SYSVAR_OWNER, 1, false, 0, clock_data(f_slot))),
+        ],
+    );
+    let owned_batches = vec![OwnedBaselineBatch {
+        record: b0.record,
+        raw_request: b0.raw_request.clone(),
+        raw_response: b0.raw_response.clone(),
+    }];
+    let baseline_digest = compute_baselines_digest(&owned_batches).expect("baseline digest");
+    producer.submit_baseline(b0).expect("submit b0");
+
+    let ready = producer
+        .finish_baseline_checked(ack.coverage.ack_digest, 1, baseline_digest)
+        .expect("BootstrapRoot at F = S + 1 must resolve rooted parent from source ledger");
+    assert_eq!(ready.first_generation, 1);
+    assert_eq!(ready.coverage.anchor_slot, f_slot);
+    assert_eq!(ready.coverage.anchor_bank_id, f_bank_id);
+
+    let page = read_generation_page(&producer, ack.coverage.coverage_epoch, 1);
+    assert_ne!(
+        page.bank().flags & BANK_FLAG_PARENT_ID_PRESENT,
+        0,
+        "BootstrapRoot must set BANK_FLAG_PARENT_ID_PRESENT"
+    );
+    assert_eq!(page.bank().parent_slot, s_slot);
+    assert_eq!(page.bank().parent_bank_id, s_bank_id);
+    assert_eq!(page.bank().parent_last_blockhash, s_blockhash);
+
+    // Verify normal covered DeltaProof descendant S + 2 still resolves parent via covered banks.
+    let next_slot = f_slot + 1;
+    let next_bank_id = 502_009;
+    complete_bank_events(
+        &producer,
+        next_slot,
+        next_bank_id,
+        f_slot,
+        [0x52u8; 32],
+        f_blockhash,
+        &[],
+        0,
+        0,
+        false,
+        t0 + 20_000,
+    );
+    let page2 = read_generation_page(&producer, ack.coverage.coverage_epoch, 2);
+    assert_ne!(page2.bank().flags & BANK_FLAG_PARENT_ID_PRESENT, 0);
+    assert_eq!(page2.bank().parent_slot, f_slot);
+    assert_eq!(page2.bank().parent_bank_id, f_bank_id);
+}
+
+#[test]
+fn i1_bootstrap_root_rejects_unrooted_or_ambiguous_pre_activation_parent() {
+    #[derive(Clone, Copy)]
+    enum NegCase {
+        Unrooted,
+        AmbiguousRoots,
+        AmbiguousDuplicateBlockhash,
+        BlockhashMismatch,
+    }
+
+    for (idx, case) in [
+        NegCase::Unrooted,
+        NegCase::AmbiguousRoots,
+        NegCase::AmbiguousDuplicateBlockhash,
+        NegCase::BlockhashMismatch,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let td = TestDir::new(&format!("i1-parent-neg-{idx}"));
+        let producer = start_producer(
+            &td,
+            92 + idx as u8,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let t0 = now_ns();
+        let s_slot: u64 = 600 + (idx as u64) * 100;
+        let s_bank_id: u64 = s_slot * 10 + 1;
+        let s_blockhash = [0x60u8 + idx as u8; 32];
+        let f_slot: u64 = s_slot + 1;
+        let f_bank_id: u64 = f_slot * 10 + 1;
+
+        match case {
+            NegCase::Unrooted => {
+                producer
+                    .close_accounts(BankMeta {
+                        slot: s_slot,
+                        bank_id: s_bank_id,
+                        parent_slot: s_slot - 1,
+                        last_blockhash: s_blockhash,
+                        parent_last_blockhash: [0x5fu8; 32],
+                        executed_transaction_count: 0,
+                        entries_count: 0,
+                        callback_mono_ns: t0,
+                    })
+                    .expect("pre-reg unrooted blockmeta");
+            }
+            NegCase::AmbiguousRoots => {
+                producer
+                    .close_accounts(BankMeta {
+                        slot: s_slot,
+                        bank_id: s_bank_id,
+                        parent_slot: s_slot - 1,
+                        last_blockhash: s_blockhash,
+                        parent_last_blockhash: [0x5fu8; 32],
+                        executed_transaction_count: 0,
+                        entries_count: 0,
+                        callback_mono_ns: t0,
+                    })
+                    .expect("pre-reg blockmeta");
+                producer
+                    .on_rooted(s_slot, s_bank_id, Some(s_slot - 1), t0 + 10)
+                    .expect("first root");
+                producer
+                    .on_rooted(s_slot, s_bank_id + 1, Some(s_slot - 1), t0 + 20)
+                    .expect("conflicting second root");
+            }
+            NegCase::AmbiguousDuplicateBlockhash => {
+                producer
+                    .close_accounts(BankMeta {
+                        slot: s_slot,
+                        bank_id: s_bank_id,
+                        parent_slot: s_slot - 1,
+                        last_blockhash: s_blockhash,
+                        parent_last_blockhash: [0x5fu8; 32],
+                        executed_transaction_count: 0,
+                        entries_count: 0,
+                        callback_mono_ns: t0,
+                    })
+                    .expect("first blockmeta");
+                producer
+                    .close_accounts(BankMeta {
+                        slot: s_slot,
+                        bank_id: s_bank_id + 1,
+                        parent_slot: s_slot - 1,
+                        last_blockhash: s_blockhash,
+                        parent_last_blockhash: [0x5fu8; 32],
+                        executed_transaction_count: 0,
+                        entries_count: 0,
+                        callback_mono_ns: t0 + 10,
+                    })
+                    .expect("duplicate blockhash sibling blockmeta");
+                producer
+                    .on_rooted(s_slot, s_bank_id, Some(s_slot - 1), t0 + 20)
+                    .expect("root");
+            }
+            NegCase::BlockhashMismatch => {
+                producer
+                    .close_accounts(BankMeta {
+                        slot: s_slot,
+                        bank_id: s_bank_id,
+                        parent_slot: s_slot - 1,
+                        last_blockhash: [0xeeu8; 32],
+                        parent_last_blockhash: [0x5fu8; 32],
+                        executed_transaction_count: 0,
+                        entries_count: 0,
+                        callback_mono_ns: t0,
+                    })
+                    .expect("mismatched blockhash blockmeta");
+                producer
+                    .on_rooted(s_slot, s_bank_id, Some(s_slot - 1), t0 + 10)
+                    .expect("root");
+            }
+        }
+
+        let manifest = standard_manifest();
+        let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+        assert_eq!(ack.coverage.activation_slot_exclusive, s_slot);
+
+        complete_bank_events(
+            &producer,
+            f_slot,
+            f_bank_id,
+            s_slot,
+            [0x70u8 + idx as u8; 32],
+            s_blockhash,
+            &[],
+            0,
+            0,
+            true,
+            t0 + 10_000,
+        );
+
+        let b0 = make_rpc_baseline_batch(
+            ack.coverage.ack_digest,
+            0,
+            f_slot,
+            f_bank_id,
+            f_slot,
+            0,
+            &manifest[0..3],
+            &[
+                Some(([0x02; 32], 10, false, 0, vec![1])),
+                None,
+                Some((SYSVAR_OWNER, 1, false, 0, clock_data(f_slot))),
+            ],
+        );
+        let owned_batches = vec![OwnedBaselineBatch {
+            record: b0.record,
+            raw_request: b0.raw_request.clone(),
+            raw_response: b0.raw_response.clone(),
+        }];
+        let baseline_digest = compute_baselines_digest(&owned_batches).expect("baseline digest");
+        producer.submit_baseline(b0).expect("submit b0");
+
+        let (code, detail) = producer
+            .finish_baseline_checked(ack.coverage.ack_digest, 1, baseline_digest)
+            .expect_err("unproven or ambiguous pre-activation parent must fail closed");
+        assert_eq!(code, IpcErrorCode::InvalidRequest);
+        assert!(
+            detail.contains("parent_id_present=1"),
+            "expected codec parent_id_present=1 rejection, got: {detail}"
+        );
+        let ep = producer.active_epoch().expect("active epoch");
+        assert!(ep.is_revoked());
+        assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
+    }
 }

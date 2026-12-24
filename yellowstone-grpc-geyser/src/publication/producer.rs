@@ -21,6 +21,9 @@ use solana_shm_accounts::publication::layout::{
 };
 use solana_shm_accounts::publication::{Invalidation, IpcErrorCode, PublicationError};
 
+use crate::publication::ancestry::{
+    AncestryLedgerEvent, SourceAncestryLedger, SOURCE_ANCESTRY_LEDGER_CHANNEL_CAP,
+};
 use crate::publication::bank::{
     BankKey, BankManager, DEFAULT_COMPLETION_DEADLINE_NS, DEFAULT_FENCE_DRAIN_DEADLINE_NS,
 };
@@ -155,6 +158,7 @@ struct WorkerEpochState {
 pub struct PublicationProducer {
     registry: Arc<PublicationRegistry>,
     cmd_tx: Sender<WorkerCommand>,
+    ledger_tx: Sender<AncestryLedgerEvent>,
     ipc_server: Mutex<Option<PublicationIpcServer>>,
     worker_thread: Mutex<Option<JoinHandle<()>>>,
     stopped: AtomicBool,
@@ -178,17 +182,20 @@ impl PublicationProducer {
     ) -> Result<Arc<Self>, PublicationError> {
         let registry = Arc::new(PublicationRegistry::new(reg_config)?);
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<WorkerCommand>(256);
+        let (ledger_tx, ledger_rx) =
+            crossbeam_channel::bounded::<AncestryLedgerEvent>(SOURCE_ANCESTRY_LEDGER_CHANNEL_CAP);
 
         let reg_for_worker = Arc::clone(&registry);
         let worker_handle = thread::Builder::new()
             .name("solLsbProducer".to_owned())
             .spawn(move || {
-                run_producer_worker(reg_for_worker, cmd_rx, timing);
+                run_producer_worker(reg_for_worker, cmd_rx, ledger_rx, timing);
             })?;
 
         let producer = Arc::new(Self {
             registry,
             cmd_tx,
+            ledger_tx,
             ipc_server: Mutex::new(None),
             worker_thread: Mutex::new(Some(worker_handle)),
             stopped: AtomicBool::new(false),
@@ -241,7 +248,19 @@ impl PublicationProducer {
         EpochIntake::admit_account_linearized(&self.registry, input)
     }
 
+    fn record_ancestry_event(&self, event: AncestryLedgerEvent) {
+        let _ = self.ledger_tx.try_send(event);
+    }
+
     pub fn close_accounts(&self, meta: BankMeta) -> Result<(), PublicationError> {
+        // Feed source-level bounded ancestry ledger non-blockingly before epoch intake (I1).
+        self.record_ancestry_event(AncestryLedgerEvent::BlockMeta {
+            slot: meta.slot,
+            bank_id: meta.bank_id,
+            blockhash: meta.last_blockhash,
+            parent_slot: meta.parent_slot,
+            parent_blockhash: meta.parent_last_blockhash,
+        });
         EpochIntake::close_accounts_linearized(&self.registry, meta)
     }
 
@@ -410,6 +429,12 @@ impl PublicationProducer {
         parent_slot: Option<u64>,
         callback_mono_ns: u64,
     ) -> Result<(), PublicationError> {
+        // Feed source-level bounded ancestry ledger non-blockingly before epoch intake (I1).
+        self.record_ancestry_event(AncestryLedgerEvent::Rooted {
+            slot,
+            bank_id,
+            parent_slot,
+        });
         EpochIntake::enqueue_rooted_linearized(
             &self.registry,
             slot,
@@ -757,14 +782,30 @@ fn read_monotonic_or_fail(epoch: &ActiveEpoch) -> Option<u64> {
     }
 }
 
+fn drain_ancestry_ledger(
+    ledger_rx: &Receiver<AncestryLedgerEvent>,
+    ancestry_ledger: &mut SourceAncestryLedger,
+) -> bool {
+    loop {
+        match ledger_rx.try_recv() {
+            Ok(ev) => ancestry_ledger.apply_event(ev),
+            Err(crossbeam_channel::TryRecvError::Empty) => return true,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
 fn run_producer_worker(
     registry: Arc<PublicationRegistry>,
     cmd_rx: Receiver<WorkerCommand>,
+    ledger_rx: Receiver<AncestryLedgerEvent>,
     timing: ProducerTimingConfig,
 ) {
     let mut state: Option<WorkerEpochState> = None;
+    let mut ancestry_ledger = SourceAncestryLedger::new();
 
     loop {
+        let _ = drain_ancestry_ledger(&ledger_rx, &mut ancestry_ledger);
         if let Some(ref mut st) = state {
             // Drain control & intake non-blockingly before waiting, so flush/commands observe latest state.
             drain_epoch_queues(&registry, st);
@@ -784,13 +825,26 @@ fn run_producer_worker(
             let idx_cmd = sel.recv(&cmd_rx);
             let idx_ctrl = sel.recv(&st.control_rx);
             let idx_intake = sel.recv(&st.intake_rx);
+            let idx_ledger = sel.recv(&ledger_rx);
 
             match sel.ready_timeout(Duration::from_millis(20)) {
                 Ok(idx) if idx == idx_cmd => {
+                    let _ = drain_ancestry_ledger(&ledger_rx, &mut ancestry_ledger);
                     if let Ok(cmd) = cmd_rx.try_recv() {
-                        if !handle_worker_command(&registry, &mut state, cmd, timing) {
+                        if !handle_worker_command(
+                            &registry,
+                            &mut state,
+                            &ancestry_ledger,
+                            cmd,
+                            timing,
+                        ) {
                             break;
                         }
+                    }
+                }
+                Ok(idx) if idx == idx_ledger => {
+                    if !drain_ancestry_ledger(&ledger_rx, &mut ancestry_ledger) {
+                        break;
                     }
                 }
                 Ok(idx) if idx == idx_ctrl => {
@@ -817,13 +871,34 @@ fn run_producer_worker(
                 Ok(_) | Err(_) => {}
             }
         } else {
-            match cmd_rx.recv() {
-                Ok(cmd) => {
-                    if !handle_worker_command(&registry, &mut state, cmd, timing) {
+            let mut sel = crossbeam_channel::Select::new();
+            let idx_cmd = sel.recv(&cmd_rx);
+            let idx_ledger = sel.recv(&ledger_rx);
+            match sel.ready() {
+                idx if idx == idx_cmd => {
+                    let _ = drain_ancestry_ledger(&ledger_rx, &mut ancestry_ledger);
+                    match cmd_rx.try_recv() {
+                        Ok(cmd) => {
+                            if !handle_worker_command(
+                                &registry,
+                                &mut state,
+                                &ancestry_ledger,
+                                cmd,
+                                timing,
+                            ) {
+                                break;
+                            }
+                        }
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+                        Err(crossbeam_channel::TryRecvError::Empty) => {}
+                    }
+                }
+                idx if idx == idx_ledger => {
+                    if !drain_ancestry_ledger(&ledger_rx, &mut ancestry_ledger) {
                         break;
                     }
                 }
-                Err(_) => break,
+                _ => {}
             }
         }
     }
@@ -860,6 +935,7 @@ fn drain_epoch_queues(registry: &PublicationRegistry, st: &mut WorkerEpochState)
 fn handle_worker_command(
     registry: &PublicationRegistry,
     state: &mut Option<WorkerEpochState>,
+    ancestry_ledger: &SourceAncestryLedger,
     cmd: WorkerCommand,
     timing: ProducerTimingConfig,
 ) -> bool {
@@ -931,6 +1007,7 @@ fn handle_worker_command(
                     finish_baseline_in_worker(
                         registry,
                         st,
+                        ancestry_ledger,
                         ack_digest,
                         Some((batch_count, baseline_digest)),
                     )
@@ -954,7 +1031,13 @@ fn handle_worker_command(
                     match st.baseline.submitted_summary() {
                         Ok(summary) => {
                             st.pending_finish = Some(summary);
-                            finish_baseline_in_worker(registry, st, ack_digest, Some(summary))
+                            finish_baseline_in_worker(
+                                registry,
+                                st,
+                                ancestry_ledger,
+                                ack_digest,
+                                Some(summary),
+                            )
                         }
                         Err(e) => Err(e),
                     }
@@ -976,7 +1059,7 @@ fn handle_worker_command(
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
                     drain_epoch_queues(registry, st);
                     let pending = st.pending_finish;
-                    finish_baseline_in_worker(registry, st, ack_digest, pending)
+                    finish_baseline_in_worker(registry, st, ancestry_ledger, ack_digest, pending)
                 }
                 _ => Err((
                     IpcErrorCode::CoverageChanged,
@@ -1058,6 +1141,7 @@ fn handle_worker_command(
 fn finish_baseline_in_worker(
     registry: &PublicationRegistry,
     st: &mut WorkerEpochState,
+    ancestry_ledger: &SourceAncestryLedger,
     ack_digest: [u8; 32],
     checked_args: Option<(u32, [u8; 32])>,
 ) -> Result<ReadyAck, (IpcErrorCode, String)> {
@@ -1109,6 +1193,7 @@ fn finish_baseline_in_worker(
         &st.epoch,
         *registry.source(),
         &st.bank_mgr,
+        ancestry_ledger,
         batch_count,
         baseline_digest,
         now_mono_ns,
