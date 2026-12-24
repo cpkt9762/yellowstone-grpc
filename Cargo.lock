@@ -5172,8 +5172,7 @@ dependencies = [
  "crossbeam-utils",
  "libc",
  "memmap2",
- "rstest",
- "tempfile",
+ "sha2 0.10.9",
  "thiserror 1.0.69",
 ]
 
@@ -7351,6 +7350,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "lazy_static",
+ "libc",
  "log",
  "moka",
  "notify",

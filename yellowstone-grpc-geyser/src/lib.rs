@@ -16,6 +16,7 @@ pub mod order_integrity;
 pub mod order_protocol;
 pub mod order_stream;
 pub mod plugin;
+pub mod publication;
 pub mod ratelimit;
 pub mod stream;
 pub mod tracked_history;
