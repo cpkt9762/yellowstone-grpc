@@ -94,6 +94,17 @@ pub struct RootRecord {
     _entry_ticket: BudgetTicket,
 }
 
+#[derive(Debug)]
+struct ConfirmedRecord {
+    slot: u64,
+    bank_id: u64,
+    parent_slot: Option<u64>,
+    /// Exact validated parent `(parent_slot, parent_bank_id)` once verified against the
+    /// confirmed bank's `BlockMeta`/hash and unique known parent identity (D3).
+    validated_parent: Option<BankKey>,
+    _entry_ticket: BudgetTicket,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetiredReason {
     Dead,
@@ -244,6 +255,7 @@ pub struct BankManager {
     completed: BTreeMap<BankKey, CompletedDelta>,
     sealed_banks: BTreeSet<BankKey>,
     roots: BTreeMap<u64, RootRecord>,
+    confirmed: BTreeMap<u64, ConfirmedRecord>,
     authoritative_by_slot: BTreeMap<u64, u64>,
     retired: BTreeMap<BankKey, RetiredEntry>,
     dead_slots: BTreeSet<u64>,
@@ -274,6 +286,7 @@ impl BankManager {
             completed: BTreeMap::new(),
             sealed_banks: BTreeSet::new(),
             roots: BTreeMap::new(),
+            confirmed: BTreeMap::new(),
             authoritative_by_slot: BTreeMap::new(),
             retired: BTreeMap::new(),
             dead_slots: BTreeSet::new(),
@@ -814,13 +827,13 @@ impl BankManager {
                 return Ok(false);
             }
         }
-        if is_abandoned(&self.roots, key) {
+        if is_abandoned(&self.roots, key) || is_abandoned_by_confirmed(&self.confirmed, key) {
             self.retire_proven_closure(
                 &[key],
                 RetiredReason::Abandoned,
                 (
                     Invalidation::ForkSuperseded,
-                    "rooted_bank_abandoned_published_or_baseline_chain",
+                    "abandoned_bank_in_published_or_baseline_chain",
                 ),
             )?;
             return Ok(false);
@@ -1051,6 +1064,9 @@ impl BankManager {
                 self.fail_epoch(Invalidation::SourceConflict, "created_bank_parent_conflict")
             );
         }
+        if self.confirmed.contains_key(&slot) {
+            self.revalidate_confirmed_edges()?;
+        }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(callback_mono_ns))
     }
 
@@ -1093,6 +1109,9 @@ impl BankManager {
                 Invalidation::SourceConflict,
                 "processed_bank_parent_conflict",
             ));
+        }
+        if self.confirmed.contains_key(&slot) {
+            self.revalidate_confirmed_edges()?;
         }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(callback_mono_ns))
     }
@@ -1156,6 +1175,9 @@ impl BankManager {
         };
         if let Some((reason, trigger)) = err {
             return Err(self.fail_epoch(reason, trigger));
+        }
+        if !self.confirmed.is_empty() {
+            self.revalidate_confirmed_edges()?;
         }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns.max(meta.callback_mono_ns))
     }
@@ -1349,6 +1371,9 @@ impl BankManager {
         if let Some((reason, trigger)) = err {
             return Err(self.fail_epoch(reason, trigger));
         }
+        if self.confirmed.contains_key(&bank_key.0) {
+            self.revalidate_confirmed_edges()?;
+        }
         self.try_complete_bank_or_empty(bank_key, now_mono_ns)
     }
 
@@ -1356,7 +1381,7 @@ impl BankManager {
         &mut self,
         slot: u64,
         bank_id: u64,
-        _parent_slot: Option<u64>,
+        parent_slot: Option<u64>,
         _ingress_seq: u64,
     ) -> Result<(), PublicationError> {
         if let Some(&existing) = self.authoritative_by_slot.get(&slot) {
@@ -1366,25 +1391,95 @@ impl BankManager {
                     "conflicting_confirmed_authoritative_bank",
                 ));
             }
-        } else {
-            self.authoritative_by_slot.insert(slot, bank_id);
         }
-        // If published chain included a different bank at this slot, supersede immediately.
-        let published_loser = self
-            .published_chain
-            .iter()
-            .any(|&(s, b)| s == slot && b != bank_id);
-        let baseline_loser = self
-            .baseline_anchors
-            .iter()
-            .any(|&(s, b)| s == slot && b != bank_id);
-        if published_loser || baseline_loser {
+
+        if parent_slot.is_some_and(|p| p >= slot) {
+            return Err(self.fail_epoch(
+                Invalidation::SourceConflict,
+                "confirmed_parent_slot_not_less_than_slot",
+            ));
+        }
+
+        // Cross-check against any existing RootRecord / ConfirmedRecord at this slot before
+        // checking protected chain or allocating budget (preserves ForkUnproven/ForkSuperseded
+        // priority over ResourceLimit).
+        let already_rooted = if let Some(existing_root) = self.roots.get(&slot) {
+            if existing_root.bank_id != bank_id
+                || (existing_root.parent_slot.is_some()
+                    && parent_slot.is_some()
+                    && existing_root.parent_slot != parent_slot)
+            {
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "conflicting_confirmed_authoritative_bank",
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        if let Some(existing_conf) = self.confirmed.get(&slot) {
+            if existing_conf.bank_id != bank_id {
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "conflicting_confirmed_authoritative_bank",
+                ));
+            }
+            if existing_conf.parent_slot.is_some()
+                && parent_slot.is_some()
+                && existing_conf.parent_slot != parent_slot
+            {
+                return Err(self.fail_epoch(
+                    Invalidation::SourceConflict,
+                    "conflicting_confirmed_parent_slot",
+                ));
+            }
+        }
+
+        // If any protected bank (published, baseline, or normalization ancestor closure) is
+        // superseded at `slot` or strictly skipped by `(parent_slot, slot)`, revoke immediately.
+        let protected = self.collect_published_and_baseline_ancestors();
+        let supersedes_protected = protected.iter().any(|&(s, b)| {
+            (s == slot && b != bank_id) || parent_slot.is_some_and(|p| p < s && s < slot)
+        });
+        if supersedes_protected {
             return Err(self.fail_epoch(
                 Invalidation::ForkSuperseded,
                 "confirmed_bank_superseded_published_or_baseline_chain",
             ));
         }
-        // Retire unpublished sibling losers at this slot together with their exact descendants.
+
+        self.authoritative_by_slot.entry(slot).or_insert(bank_id);
+
+        if !already_rooted {
+            if let Some(existing_conf) = self.confirmed.get_mut(&slot) {
+                if existing_conf.parent_slot.is_none() && parent_slot.is_some() {
+                    existing_conf.parent_slot = parent_slot;
+                }
+            } else {
+                let entry_ticket = match self.epoch.budgets.root_retired_entries.reserve(1) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        return Err(self.fail_epoch(
+                            Invalidation::ResourceLimit,
+                            "root_retired_entries_budget_exhausted_on_confirmed",
+                        ));
+                    }
+                };
+                self.confirmed.insert(
+                    slot,
+                    ConfirmedRecord {
+                        slot,
+                        bank_id,
+                        parent_slot,
+                        validated_parent: None,
+                        _entry_ticket: entry_ticket,
+                    },
+                );
+            }
+        }
+
+        // Retire unpublished sibling losers at `slot` together with their exact descendants.
         let losers: Vec<BankKey> = self
             .pending
             .keys()
@@ -1400,6 +1495,228 @@ impl BankManager {
                 "confirmed_bank_superseded_published_or_baseline_chain",
             ),
         )?;
+
+        // Validate Confirmed parent edges against BlockMeta/hash and known exact parent identity,
+        // retiring proven skipped-range losers and their exact descendants when evidence suffices.
+        if !self.confirmed.is_empty() {
+            self.revalidate_confirmed_edges()?;
+        }
+        Ok(())
+    }
+
+    /// Validates recorded `ConfirmedRecord` parent edges against each confirmed bank's
+    /// `BlockMeta`/hash and unique known exact parent identity (D3).
+    ///
+    /// - Insufficient evidence (no `parent_slot`, missing `BlockMeta`, or parent not yet
+    ///   completed/published) keeps pending banks untouched and retries on subsequent arrivals.
+    /// - Contradiction (parent_slot mismatch, parent hash conflict against published/authoritative
+    ///   bank, or multiple banks at `parent_slot` sharing `parent_last_blockhash`) revokes.
+    /// - Validated skip range `(parent_slot, slot)` retires unpublished banks in that range and
+    ///   their exact descendant closure under D2's atomic closure rules.
+    fn revalidate_confirmed_edges(&mut self) -> Result<(), PublicationError> {
+        let conf_slots: Vec<u64> = self.confirmed.keys().copied().collect();
+        for conf_slot in conf_slots {
+            let Some((slot, bank_id, parent_slot_opt, prev_validated)) = self
+                .confirmed
+                .get(&conf_slot)
+                .map(|r| (r.slot, r.bank_id, r.parent_slot, r.validated_parent))
+            else {
+                continue;
+            };
+            let Some(confirmed_parent_slot) = parent_slot_opt else {
+                continue;
+            };
+            if confirmed_parent_slot >= slot {
+                return Err(self.fail_epoch(
+                    Invalidation::SourceConflict,
+                    "confirmed_parent_slot_not_less_than_slot",
+                ));
+            }
+
+            // 1. Cross-check against the confirmed bank's own callbacks / BlockMeta / CompletedDelta.
+            let (meta_parent_hash, completed_parent_id) =
+                if let Some(delta) = self.completed.get(&(slot, bank_id)) {
+                    if delta.bank.parent_slot != confirmed_parent_slot {
+                        return Err(self.fail_epoch(
+                            Invalidation::SourceConflict,
+                            "confirmed_parent_slot_mismatch_with_blockmeta",
+                        ));
+                    }
+                    let cid = ((delta.bank.flags & BANK_FLAG_PARENT_ID_PRESENT) != 0)
+                        .then_some(delta.bank.parent_bank_id);
+                    (delta.bank.parent_last_blockhash, cid)
+                } else if let Some(acc) = self.pending.get(&(slot, bank_id)) {
+                    match acc.consistent_declared_parent_slot() {
+                        Err(()) => {
+                            return Err(self.fail_epoch(
+                                Invalidation::SourceConflict,
+                                "confirmed_bank_parent_slot_conflict",
+                            ));
+                        }
+                        Ok(Some(decl_p)) if decl_p != confirmed_parent_slot => {
+                            return Err(self.fail_epoch(
+                                Invalidation::SourceConflict,
+                                "confirmed_parent_slot_mismatch_with_blockmeta",
+                            ));
+                        }
+                        Ok(_) => {}
+                    }
+                    let Some((meta, _)) = acc.blockmeta else {
+                        // Insufficient evidence: BlockMeta/hash not yet observed.
+                        continue;
+                    };
+                    (meta.parent_last_blockhash, None)
+                } else {
+                    // Insufficient evidence: Confirmed arrived before bank metadata.
+                    continue;
+                };
+
+            // 2. Resolve exact parent identity at `(confirmed_parent_slot, meta_parent_hash)`.
+            let mut known_matches = BTreeSet::new();
+            for (&(s, b), d) in &self.completed {
+                if s == confirmed_parent_slot && d.bank.last_blockhash == meta_parent_hash {
+                    known_matches.insert(b);
+                }
+            }
+            if let Some(&(pub_bid, pub_hash)) = self.published_by_slot.get(&confirmed_parent_slot) {
+                if pub_hash == meta_parent_hash {
+                    known_matches.insert(pub_bid);
+                }
+            }
+            let mut all_live_matches = known_matches.clone();
+            for (&(s, b), acc) in &self.pending {
+                if s == confirmed_parent_slot
+                    && acc
+                        .blockmeta
+                        .is_some_and(|(m, _)| m.last_blockhash == meta_parent_hash)
+                {
+                    all_live_matches.insert(b);
+                }
+            }
+
+            if all_live_matches.len() > 1 {
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "confirmed_parent_ambiguous_same_hash",
+                ));
+            }
+
+            let Some(&parent_bank_id) = known_matches.iter().next() else {
+                // No completed/published parent matching hash yet: distinguish contradiction from
+                // insufficient evidence.
+                if let Some(&(_, pub_hash)) = self.published_by_slot.get(&confirmed_parent_slot) {
+                    if pub_hash != meta_parent_hash {
+                        return Err(self.fail_epoch(
+                            Invalidation::ForkSuperseded,
+                            "confirmed_parent_hash_conflicts_with_published_slot",
+                        ));
+                    }
+                }
+                if let Some(&auth_bid) = self.authoritative_by_slot.get(&confirmed_parent_slot) {
+                    if self
+                        .known_blockhash((confirmed_parent_slot, auth_bid))
+                        .is_some_and(|ah| ah != meta_parent_hash)
+                    {
+                        return Err(self.fail_epoch(
+                            Invalidation::ForkUnproven,
+                            "confirmed_parent_hash_conflicts_with_authoritative_bank",
+                        ));
+                    }
+                }
+                continue;
+            };
+
+            if completed_parent_id.is_some_and(|cid| cid != parent_bank_id) {
+                return Err(
+                    self.fail_epoch(Invalidation::SourceConflict, "confirmed_parent_id_mismatch")
+                );
+            }
+            if self
+                .published_by_slot
+                .get(&confirmed_parent_slot)
+                .is_some_and(|&(pub_bid, _)| pub_bid != parent_bank_id)
+            {
+                return Err(self.fail_epoch(
+                    Invalidation::ForkSuperseded,
+                    "confirmed_parent_superseded_published_chain",
+                ));
+            }
+            if self
+                .authoritative_by_slot
+                .get(&confirmed_parent_slot)
+                .is_some_and(|&auth_bid| auth_bid != parent_bank_id)
+            {
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "confirmed_parent_conflicts_with_authoritative_bank",
+                ));
+            }
+            if self
+                .retired
+                .contains_key(&(confirmed_parent_slot, parent_bank_id))
+            {
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "confirmed_parent_already_retired",
+                ));
+            }
+            let validated_edge = (confirmed_parent_slot, parent_bank_id);
+            if prev_validated.is_some_and(|prev| prev != validated_edge) {
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "confirmed_parent_identity_changed",
+                ));
+            }
+
+            if let Some(rec) = self.confirmed.get_mut(&conf_slot) {
+                rec.validated_parent = Some(validated_edge);
+            }
+
+            // 3. Verify no protected bank is abandoned by the validated Confirmed edge.
+            let protected = self.collect_published_and_baseline_ancestors();
+            if protected
+                .iter()
+                .any(|&bk| is_abandoned_by_confirmed(&self.confirmed, bk))
+            {
+                return Err(self.fail_epoch(
+                    Invalidation::ForkSuperseded,
+                    "confirmed_bank_superseded_published_or_baseline_chain",
+                ));
+            }
+
+            // 4. Retire all unpublished banks in the validated skip range and their exact
+            //    descendant closure under D2's atomic rules.
+            let winner_hash = self.known_blockhash((slot, bank_id));
+            let mut abandoned_seeds: Vec<BankKey> = self
+                .pending
+                .keys()
+                .chain(self.completed.keys())
+                .copied()
+                .filter(|&bk| is_abandoned_by_confirmed(&self.confirmed, bk))
+                .collect();
+            for (&pk, acc) in &self.pending {
+                let Ok(Some(ps)) = acc.consistent_declared_parent_slot() else {
+                    continue;
+                };
+                if self.is_slot_skipped(ps) {
+                    abandoned_seeds.push(pk);
+                } else if ps == slot {
+                    if let (Some(wh), Some((meta, _))) = (winner_hash, acc.blockmeta) {
+                        if meta.parent_last_blockhash != wh {
+                            abandoned_seeds.push(pk);
+                        }
+                    }
+                }
+            }
+            self.retire_proven_closure(
+                &abandoned_seeds,
+                RetiredReason::Abandoned,
+                (
+                    Invalidation::ForkSuperseded,
+                    "confirmed_bank_superseded_published_or_baseline_chain",
+                ),
+            )?;
+        }
         Ok(())
     }
 
@@ -1420,6 +1737,18 @@ impl BankManager {
         } else {
             self.authoritative_by_slot.insert(slot, bank_id);
         }
+        if let Some(existing_conf) = self.confirmed.get(&slot) {
+            if existing_conf.bank_id != bank_id
+                || (existing_conf.parent_slot.is_some()
+                    && parent_slot.is_some()
+                    && existing_conf.parent_slot != parent_slot)
+            {
+                return Err(self.fail_epoch(
+                    Invalidation::ForkUnproven,
+                    "conflicting_root_record_at_slot",
+                ));
+            }
+        }
         if let Some(existing) = self.roots.get(&slot) {
             if existing.bank_id != bank_id
                 || (existing.parent_slot.is_some()
@@ -1432,13 +1761,19 @@ impl BankManager {
                 ));
             }
         } else {
-            let entry_ticket = match self.epoch.budgets.root_retired_entries.reserve(1) {
-                Ok(t) => t,
-                Err(_) => {
-                    return Err(self.fail_epoch(
-                        Invalidation::ResourceLimit,
-                        "root_retired_entries_budget_exhausted_on_root",
-                    ));
+            // Promote any existing ConfirmedRecord ticket directly into RootRecord so Confirmed ->
+            // Rooted never double-charges `root_retired_entries`.
+            let entry_ticket = if let Some(prev_conf) = self.confirmed.remove(&slot) {
+                prev_conf._entry_ticket
+            } else {
+                match self.epoch.budgets.root_retired_entries.reserve(1) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        return Err(self.fail_epoch(
+                            Invalidation::ResourceLimit,
+                            "root_retired_entries_budget_exhausted_on_root",
+                        ));
+                    }
                 }
             };
             self.roots.insert(
@@ -1537,6 +1872,7 @@ impl BankManager {
         self.lineage_parents
             .retain(|&child, _| child.0 >= safe_floor || child == head);
         self.roots.retain(|&s, _| s >= safe_floor);
+        self.confirmed.retain(|&s, _| s >= safe_floor);
         self.authoritative_by_slot.retain(|&s, _| s >= safe_floor);
         self.retired.retain(|&k, _| k.0 >= safe_floor);
         self.dead_slots.retain(|&s| s >= safe_floor);
@@ -1683,6 +2019,10 @@ impl BankManager {
             self.roots
                 .range(next..)
                 .any(|(_, r)| r.parent_slot.is_some_and(|p| p < slot))
+                || self
+                    .confirmed
+                    .range(next..)
+                    .any(|(_, c)| c.validated_parent.is_some_and(|(p, _)| p < slot))
         })
     }
 
@@ -1897,13 +2237,16 @@ impl BankManager {
                 return Ok(None);
             }
         }
-        if is_abandoned(&self.roots, key) || self.is_pending_parent_proven_abandoned(key) {
+        if is_abandoned(&self.roots, key)
+            || is_abandoned_by_confirmed(&self.confirmed, key)
+            || self.is_pending_parent_proven_abandoned(key)
+        {
             self.retire_proven_closure(
                 &[key],
                 RetiredReason::Abandoned,
                 (
                     Invalidation::ForkSuperseded,
-                    "rooted_bank_abandoned_published_or_baseline_chain",
+                    "abandoned_bank_in_published_or_baseline_chain",
                 ),
             )?;
             return Ok(None);
@@ -2453,6 +2796,11 @@ impl BankManager {
             },
         );
 
+        // Newly completed bank may satisfy a pending Confirmed parent-edge validation (D3).
+        if !self.confirmed.is_empty() {
+            self.revalidate_confirmed_edges()?;
+        }
+
         let mut completed_keys = vec![key];
         // Re-check any pending child bank waiting on this newly completed parent.
         let waiting_children: Vec<BankKey> = self
@@ -2485,6 +2833,16 @@ pub fn is_abandoned(roots: &BTreeMap<u64, RootRecord>, bank: BankKey) -> bool {
         return false;
     };
     parent_slot < slot && !(root_slot == slot && root.bank_id == bank_id)
+}
+
+/// Exact abandoned-fork predicate for validated Confirmed parent edges (D3).
+fn is_abandoned_by_confirmed(confirmed: &BTreeMap<u64, ConfirmedRecord>, bank: BankKey) -> bool {
+    let (slot, bank_id) = bank;
+    confirmed.range(slot..).any(|(&conf_slot, rec)| {
+        rec.validated_parent.is_some_and(|(parent_slot, _)| {
+            parent_slot < slot && !(conf_slot == slot && rec.bank_id == bank_id)
+        })
+    })
 }
 
 struct BuiltCommittedAccount {
@@ -2857,5 +3215,25 @@ mod tests {
         ));
         assert!(!mgr.is_retired((101, 1010)));
         assert!(!mgr.is_retired((103, 1030)));
+    }
+
+    #[test]
+    fn confirmed_promotion_to_rooted_reuses_budget_ticket() {
+        // Only 1 entry allowed in `root_retired_entries`: Confirmed(102) uses it, then Rooted(102)
+        // must promote in-place without exhausting budget.
+        let caps = ExtraBudgetCaps {
+            root_retired_entries: 1,
+            ..ExtraBudgetCaps::hard_caps()
+        };
+        let (mut mgr, _dir) = test_bank_manager("confirm-to-root", caps);
+        mgr.on_confirmed(102, 1020, Some(100), 1)
+            .expect("confirmed 102");
+        assert_eq!(mgr.epoch().budgets.root_retired_entries.used(), 1);
+
+        mgr.on_rooted(102, 1020, Some(100), 2)
+            .expect("rooted 102 must reuse confirmed ticket");
+        assert_eq!(mgr.epoch().budgets.root_retired_entries.used(), 1);
+        assert!(!mgr.epoch().is_revoked());
+        assert_eq!(mgr.root_for_slot(102).map(|r| r.bank_id), Some(1020));
     }
 }

@@ -8953,3 +8953,761 @@ fn rooted_pending_loser_retires_descendants_before_deadline() {
     assert_eq!(acct4.record.lamports, 300);
     assert_eq!(acct4.data, &[0xca, 0xfe, 0x04]);
 }
+
+#[test]
+fn confirmed_skip_retires_unpublished_loser_without_waiting_for_root() {
+    // Variant A (BlockMeta/complete first, then Confirmed; deliberately NO Rooted):
+    // H=100 published, L=101(parent 100) only CreatedBank, W=102(parent 100) complete + Confirmed,
+    // C=104(parent 102) complete -> L retired on Confirmed without Rooted, stays Ready past L+15s.
+    {
+        let td = TestDir::new("e2-confirmed-after-complete");
+        let producer = start_producer(
+            &td,
+            105,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let epoch = ack.coverage.coverage_epoch;
+
+        let t0 = now_ns() + 50_000;
+        let l_first = t0;
+        producer
+            .on_created_bank(101, 1010, Some(100), l_first)
+            .expect("cb L 1010");
+        producer.flush().expect("flush L");
+
+        // Complete W=(102, 1020) on parent 100 WITHOUT Rooted and WITHOUT Confirmed yet.
+        complete_bank_events(
+            &producer,
+            102,
+            1020,
+            100,
+            [0x22; 32],
+            [100u8; 32],
+            &[(
+                [0x01; 32],
+                [0x02; 32],
+                220,
+                true,
+                9,
+                &[0xaa, 0xbb, 0x02],
+                60,
+                None,
+            )],
+            0,
+            0,
+            false,
+            t0 + 10_000,
+        );
+        // First Processed/published W must NOT retire L before Confirmed/Rooted!
+        let st_l_pre = producer
+            .query_bank_status((101, 1010))
+            .expect("q L pre")
+            .expect("ep");
+        assert!(
+            !st_l_pre.target_retired && !st_l_pre.target_completed,
+            "Processed winner alone must NOT retire L before Confirmed"
+        );
+        assert_eq!(st_l_pre.pending_count, 1);
+
+        // Now deliver Confirmed(102, 1020, Some(100)) with NO Rooted.
+        producer
+            .on_confirmed(102, 1020, Some(100), t0 + 15_000)
+            .expect("confirmed W");
+        producer.flush().expect("flush confirmed W");
+
+        let st_l_post = producer
+            .query_bank_status((101, 1010))
+            .expect("q L post")
+            .expect("ep");
+        assert!(
+            st_l_post.target_retired && !st_l_post.target_completed,
+            "validated Confirmed parent edge (100 -> 102) must retire skipped loser L=101"
+        );
+        assert_eq!(st_l_post.pending_count, 0);
+
+        // C=(104, 1040) on parent 102 completes without Rooted -> gen 3.
+        complete_bank_events(
+            &producer,
+            104,
+            1040,
+            102,
+            [0x44; 32],
+            [0x22; 32],
+            &[],
+            0,
+            0,
+            false,
+            t0 + 20_000,
+        );
+        let snap3 = producer.control_snapshot().expect("ctrl 3");
+        assert_eq!(snap3.state, Some(ControlState::Ready));
+        assert_eq!(snap3.latest_generation, 3);
+        let gen3 = read_generation_page(&producer, epoch, 3);
+        assert_eq!(gen3.bank().slot, 104);
+
+        // Past L's 15s deadline -> must remain Ready!
+        producer
+            .tick_deadlines_at(l_first + 15_000_000_000)
+            .expect("tick past L deadline");
+        let snap_after = producer.control_snapshot().expect("ctrl after tick");
+        assert_eq!(snap_after.state, Some(ControlState::Ready));
+        assert_eq!(snap_after.fatal_code, 0);
+    }
+
+    // Variant B (Reverse arrival order: Confirmed arrives BEFORE W's BlockMeta, with L -> D closure):
+    {
+        let td = TestDir::new("e2-confirmed-before-blockmeta");
+        let producer = start_producer(
+            &td,
+            106,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+        let t0 = now_ns() + 50_000;
+        let hash_l = [0x11; 32];
+        let _ = feed_bank_events_without_receipt(
+            &producer,
+            101,
+            1010,
+            100,
+            hash_l,
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            t0,
+        );
+        complete_bank_events(
+            &producer,
+            103,
+            1030,
+            101,
+            [0x33; 32],
+            hash_l,
+            &[],
+            0,
+            0,
+            false,
+            t0 + 5_000,
+        );
+
+        // Confirmed(102, 1020, Some(100)) arrives BEFORE W's BlockMeta -> insufficient evidence!
+        producer
+            .on_confirmed(102, 1020, Some(100), t0 + 10_000)
+            .expect("early confirmed W");
+        producer.flush().expect("flush early confirmed");
+
+        let st_l_early = producer
+            .query_bank_status((101, 1010))
+            .expect("q L early")
+            .expect("ep");
+        let st_d_early = producer
+            .query_bank_status((103, 1030))
+            .expect("q D early")
+            .expect("ep");
+        assert!(
+            !st_l_early.target_retired && !st_d_early.target_retired,
+            "Confirmed without W's BlockMeta/hash must keep L and D pending"
+        );
+        assert_eq!(st_l_early.pending_count, 2);
+
+        // Now W's BlockMeta arrives (still no Rooted) -> edge validates and retires L + D!
+        complete_bank_events(
+            &producer,
+            102,
+            1020,
+            100,
+            [0x22; 32],
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            t0 + 15_000,
+        );
+
+        let st_l_done = producer
+            .query_bank_status((101, 1010))
+            .expect("q L done")
+            .expect("ep");
+        let st_d_done = producer
+            .query_bank_status((103, 1030))
+            .expect("q D done")
+            .expect("ep");
+        assert!(st_l_done.target_retired && !st_l_done.target_completed);
+        assert!(st_d_done.target_retired && !st_d_done.target_completed);
+        assert_eq!(st_d_done.pending_count, 0);
+
+        producer
+            .tick_deadlines_at(t0 + 15_000_000_000)
+            .expect("tick past deadline");
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").state,
+            Some(ControlState::Ready)
+        );
+    }
+
+    // Negative Variant 1: Confirmed higher slot with NO verifiable parent edge (`parent_slot=None`
+    // and `Some(100)` without BlockMeta) must NEVER retire L=101; L still hits CompletionTimeout.
+    for (tag, parent_opt) in [("no-parent-slot", None), ("no-blockmeta", Some(100u64))] {
+        let td = TestDir::new(&format!("e2-neg-{tag}"));
+        let producer = start_producer(
+            &td,
+            107,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+        let t0 = now_ns() + 50_000;
+        producer
+            .on_created_bank(101, 1010, Some(100), t0)
+            .expect("cb L");
+        producer
+            .on_confirmed(102, 1020, parent_opt, t0 + 1_000)
+            .expect("confirmed W without proof");
+        producer.flush().expect("flush");
+
+        let st_l = producer
+            .query_bank_status((101, 1010))
+            .expect("q L")
+            .expect("ep");
+        assert!(
+            !st_l.target_retired,
+            "variant {tag}: unverified Confirmed higher slot must NOT retire L"
+        );
+        assert_eq!(st_l.pending_count, 1);
+
+        producer
+            .tick_deadlines_at(t0 + 15_000_000_000)
+            .expect("tick 15s");
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::CompletionTimeout.code());
+    }
+
+    // Negative Variant 2: Parent conflict between Confirmed(parent=100) and W's BlockMeta(parent=101)
+    // must revoke with SourceConflict and NOT retire L.
+    {
+        let td = TestDir::new("e2-neg-parent-conflict");
+        let producer = start_producer(
+            &td,
+            108,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("ep");
+
+        let t0 = now_ns() + 50_000;
+        producer
+            .on_created_bank(101, 1010, Some(100), t0)
+            .expect("cb L");
+        producer
+            .on_created_bank(102, 1020, Some(101), t0 + 100)
+            .expect("cb W");
+        producer
+            .close_accounts(BankMeta {
+                slot: 102,
+                bank_id: 1020,
+                parent_slot: 101,
+                last_blockhash: [0x22; 32],
+                parent_last_blockhash: [0x11; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 200,
+            })
+            .expect("meta W");
+        producer.flush().expect("flush pre-confirm");
+
+        // Contradicting Confirmed declares parent=100 while BlockMeta declares parent=101.
+        let _ = producer.on_confirmed(102, 1020, Some(100), t0 + 300);
+        producer.flush().expect("flush conflict");
+
+        assert!(ep.is_revoked());
+        assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
+        assert_eq!(
+            ep.fatal_trigger(),
+            Some("confirmed_parent_slot_mismatch_with_blockmeta")
+        );
+        let st_l = producer
+            .query_bank_status((101, 1010))
+            .expect("q L")
+            .expect("ep");
+        assert!(
+            !st_l.target_retired,
+            "contradicting Confirmed must NOT retire L"
+        );
+    }
+
+    // Negative Variant 3: Multiple parents at parent_slot with identical last_blockhash
+    // ("same hash, multiple parents") must revoke ForkUnproven and NOT retire L.
+    {
+        let td = TestDir::new("e2-neg-same-hash-multi-parent");
+        let producer = start_producer(
+            &td,
+            109,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        producer.observe_callback(199);
+        let _ack = register_epoch(&producer, standard_manifest(), 0, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("ep");
+
+        let t0 = now_ns() + 50_000;
+        let dup_hash = [0x55; 32];
+        // Two completed banks at slot 200 with IDENTICAL last_blockhash (CatchingUp).
+        complete_bank_events(
+            &producer,
+            200,
+            2001,
+            199,
+            dup_hash,
+            [199u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            t0,
+        );
+        complete_bank_events(
+            &producer,
+            200,
+            2002,
+            199,
+            dup_hash,
+            [199u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            t0 + 1_000,
+        );
+        // Pending L at slot 201.
+        producer
+            .on_created_bank(201, 2010, Some(200), t0 + 2_000)
+            .expect("cb L 201");
+        // W at slot 202 has BlockMeta pointing to (200, dup_hash).
+        producer
+            .on_created_bank(202, 2020, Some(200), t0 + 3_000)
+            .expect("cb W 202");
+        producer
+            .close_accounts(BankMeta {
+                slot: 202,
+                bank_id: 2020,
+                parent_slot: 200,
+                last_blockhash: [0x77; 32],
+                parent_last_blockhash: dup_hash,
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 3_100,
+            })
+            .expect("meta W 202");
+        producer.flush().expect("flush pre-confirm");
+
+        let _ = producer.on_confirmed(202, 2020, Some(200), t0 + 4_000);
+        producer.flush().expect("flush ambig confirm");
+
+        assert!(ep.is_revoked());
+        assert_eq!(ep.fatal_reason(), Some(Invalidation::ForkUnproven));
+        assert_eq!(
+            ep.fatal_trigger(),
+            Some("confirmed_parent_ambiguous_same_hash")
+        );
+        let st_l = producer
+            .query_bank_status((201, 2010))
+            .expect("q L 201")
+            .expect("ep");
+        assert!(
+            !st_l.target_retired,
+            "ambiguous same-hash parents must revoke ForkUnproven and NOT retire L"
+        );
+    }
+}
+
+#[test]
+fn required_parent_missing_receipt_must_not_be_skipped() {
+    use yellowstone_grpc_geyser::publication::ParentCompletionState;
+
+    // Failure branch: B=101 (parent 100) has all LS events except ReconstructionReceipt;
+    // C=102 (parent 101) has full events including receipt. Must NEVER skip B; must stall at
+    // gen 1 and end in CompletionTimeout at 15s, rejecting any receipt delivered at/after deadline.
+    {
+        let td = TestDir::new("e3-missing-receipt-timeout");
+        let producer = start_producer(
+            &td,
+            110,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("ep");
+
+        let t0 = now_ns() + 50_000;
+        let hash_b = [0xb1; 32];
+        let hash_c = [0xc2; 32];
+        let b_receipt = feed_bank_events_without_receipt(
+            &producer,
+            101,
+            1010,
+            100,
+            hash_b,
+            [100u8; 32],
+            &[(
+                [0x01; 32],
+                [0x02; 32],
+                501,
+                true,
+                9,
+                &[0x0b, 0x01, 0x01],
+                70,
+                None,
+            )],
+            0,
+            0,
+            t0,
+        );
+        complete_bank_events(
+            &producer,
+            102,
+            1020,
+            101,
+            hash_c,
+            hash_b,
+            &[(
+                [0x01; 32],
+                [0x02; 32],
+                502,
+                true,
+                9,
+                &[0x0c, 0x02, 0x02],
+                71,
+                None,
+            )],
+            0,
+            0,
+            false,
+            t0 + 10_000,
+        );
+
+        let snap_pre = producer.control_snapshot().expect("ctrl pre");
+        assert_eq!(snap_pre.state, Some(ControlState::Ready));
+        assert_eq!(
+            snap_pre.latest_generation, 1,
+            "C must never skip missing-receipt required parent B"
+        );
+        let st_b = producer
+            .query_bank_status((101, 1010))
+            .expect("q B")
+            .expect("ep");
+        let st_c = producer
+            .query_bank_status((102, 1020))
+            .expect("q C")
+            .expect("ep");
+        assert!(!st_b.target_completed && !st_b.target_retired);
+        assert!(!st_c.target_completed && !st_c.target_retired);
+        assert_eq!(st_c.pending_count, 2);
+
+        // At exact 15s deadline -> CompletionTimeout on B=(101, 1010) with missing receipt.
+        producer
+            .tick_deadlines_at(t0 + 15_000_000_000)
+            .expect("tick 15s");
+        assert!(ep.is_revoked());
+        assert_eq!(ep.fatal_reason(), Some(Invalidation::CompletionTimeout));
+        assert_eq!(
+            ep.fatal_trigger(),
+            Some("bank_completion_deadline_exceeded")
+        );
+        let ctx = ep.fatal_bank_context().expect("d1 context on B");
+        assert_eq!(ctx.slot, 101);
+        assert_eq!(ctx.bank_id, 1010);
+        assert!(!ctx.receipt_seen);
+        assert_eq!(ctx.parent_completed, ParentCompletionState::Completed);
+        assert_eq!(ctx.pending_count, 2);
+
+        // Delivering B's receipt at/after deadline must be rejected and never advance generation.
+        let late_res = producer.on_reconstructed(b_receipt);
+        assert!(matches!(
+            late_res,
+            Err(PublicationError::Revoked {
+                reason: Invalidation::CompletionTimeout,
+                ..
+            })
+        ));
+        assert_eq!(
+            producer
+                .control_snapshot()
+                .expect("ctrl post")
+                .latest_generation,
+            1
+        );
+    }
+
+    // Success branch: deliver B's real ReconstructionReceipt BEFORE deadline -> B and C publish
+    // sequentially as gen 2 and gen 3 with exact per-key raw values.
+    {
+        let td = TestDir::new("e3-receipt-before-deadline");
+        let producer = start_producer(
+            &td,
+            111,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let epoch = ack.coverage.coverage_epoch;
+        let gen1 = read_generation_page(&producer, epoch, 1);
+
+        let t0 = now_ns() + 50_000;
+        let hash_b = [0xb1; 32];
+        let hash_c = [0xc2; 32];
+        let b_receipt = feed_bank_events_without_receipt(
+            &producer,
+            101,
+            1010,
+            100,
+            hash_b,
+            [100u8; 32],
+            &[(
+                [0x01; 32],
+                [0x02; 32],
+                501,
+                true,
+                9,
+                &[0x0b, 0x01, 0x01],
+                70,
+                None,
+            )],
+            0,
+            0,
+            t0,
+        );
+        complete_bank_events(
+            &producer,
+            102,
+            1020,
+            101,
+            hash_c,
+            hash_b,
+            &[(
+                [0x04; 32],
+                [0x05; 32],
+                777,
+                false,
+                1,
+                &[0x0c, 0x02, 0x02],
+                71,
+                None,
+            )],
+            0,
+            0,
+            false,
+            t0 + 10_000,
+        );
+        assert_eq!(
+            producer
+                .control_snapshot()
+                .expect("ctrl stalled")
+                .latest_generation,
+            1
+        );
+
+        // Deliver B's receipt before deadline (ticking at +10s still Ready).
+        producer
+            .tick_deadlines_at(t0 + 10_000_000_000)
+            .expect("tick 10s");
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl 10s").state,
+            Some(ControlState::Ready)
+        );
+        producer
+            .on_reconstructed(b_receipt)
+            .expect("deliver B receipt");
+        producer.flush().expect("flush B+C publish");
+
+        let snap = producer.control_snapshot().expect("ctrl done");
+        assert_eq!(snap.state, Some(ControlState::Ready));
+        assert_eq!(snap.latest_generation, 3);
+
+        let gen2 = read_generation_page(&producer, epoch, 2);
+        assert_eq!(gen2.bank().slot, 101);
+        assert_eq!(
+            gen2.completion().parent_publication_id,
+            gen1.publication().publication_id
+        );
+        let g2_k1 = gen2
+            .accounts()
+            .iter()
+            .find(|a| a.record.key == [0x01; 32])
+            .expect("k1 in gen2");
+        assert_eq!(g2_k1.record.lamports, 501);
+        assert_eq!(g2_k1.data, &[0x0b, 0x01, 0x01]);
+
+        let gen3 = read_generation_page(&producer, epoch, 3);
+        assert_eq!(gen3.bank().slot, 102);
+        assert_eq!(
+            gen3.completion().parent_publication_id,
+            gen2.publication().publication_id
+        );
+        let g3_k1 = gen3
+            .accounts()
+            .iter()
+            .find(|a| a.record.key == [0x01; 32])
+            .expect("k1 inherited in gen3");
+        assert_eq!(g3_k1.record.lamports, 501);
+        assert_eq!(g3_k1.data, &[0x0b, 0x01, 0x01]);
+        let g3_k4 = gen3
+            .accounts()
+            .iter()
+            .find(|a| a.record.key == [0x04; 32])
+            .expect("k4 written in gen3");
+        assert_eq!(g3_k4.record.lamports, 777);
+        assert_eq!(g3_k4.data, &[0x0c, 0x02, 0x02]);
+    }
+}
+
+#[test]
+fn off_chain_pending_does_not_block_eligible_child() {
+    // Branch A: L=101 pending does NOT block eligible direct child C=102(parent 100) from
+    // publishing immediately (without Rooted/Confirmed); then verifiable Confirmed skip evidence
+    // retires L before its deadline and epoch stays Ready past L+15s.
+    {
+        let td = TestDir::new("e4-offchain-then-confirmed");
+        let producer = start_producer(
+            &td,
+            112,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+
+        let t0 = now_ns() + 50_000;
+        producer
+            .on_created_bank(101, 1010, Some(100), t0)
+            .expect("cb L 101");
+        producer.flush().expect("flush L");
+
+        // C=(102, 1020) directly on H=100 publishes gen 2 while L=101 is still pending.
+        complete_bank_events(
+            &producer,
+            102,
+            1020,
+            100,
+            [0x22; 32],
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            t0 + 10_000,
+        );
+        let snap2 = producer.control_snapshot().expect("ctrl 2");
+        assert_eq!(snap2.state, Some(ControlState::Ready));
+        assert_eq!(snap2.latest_generation, 2);
+
+        // `parent != head` MUST NOT have retired L without Confirmed/Rooted proof!
+        let st_l_mid = producer
+            .query_bank_status((101, 1010))
+            .expect("q L mid")
+            .expect("ep");
+        assert!(!st_l_mid.target_retired && !st_l_mid.target_completed);
+        assert_eq!(st_l_mid.pending_count, 1);
+
+        // Deliver verifiable Confirmed skip edge (100 -> 102) before deadline -> retires L.
+        producer
+            .on_confirmed(102, 1020, Some(100), t0 + 20_000)
+            .expect("confirm 102");
+        producer.flush().expect("flush confirm");
+
+        let st_l_done = producer
+            .query_bank_status((101, 1010))
+            .expect("q L done")
+            .expect("ep");
+        assert!(st_l_done.target_retired && !st_l_done.target_completed);
+        assert_eq!(st_l_done.pending_count, 0);
+
+        producer
+            .tick_deadlines_at(t0 + 15_000_000_000)
+            .expect("tick 15s");
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl after").state,
+            Some(ControlState::Ready)
+        );
+    }
+
+    // Branch B (Control without exclusion proof): C=102 publishes gen 2, NO Confirmed/Rooted
+    // ever arrives -> L=101 stays pending (`parent != head` is NOT proof) and times out at 15s.
+    {
+        let td = TestDir::new("e4-control-no-proof-timeout");
+        let producer = start_producer(
+            &td,
+            113,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("ep");
+
+        let t0 = now_ns() + 50_000;
+        producer
+            .on_created_bank(101, 1010, Some(100), t0)
+            .expect("cb L 101");
+        complete_bank_events(
+            &producer,
+            102,
+            1020,
+            100,
+            [0x22; 32],
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            t0 + 10_000,
+        );
+        assert_eq!(
+            producer
+                .control_snapshot()
+                .expect("ctrl 2")
+                .latest_generation,
+            2
+        );
+
+        let st_l = producer
+            .query_bank_status((101, 1010))
+            .expect("q L")
+            .expect("ep");
+        assert!(!st_l.target_retired);
+
+        producer
+            .tick_deadlines_at(t0 + 15_000_000_000)
+            .expect("tick 15s");
+        assert!(ep.is_revoked());
+        assert_eq!(ep.fatal_reason(), Some(Invalidation::CompletionTimeout));
+        let ctx = ep.fatal_bank_context().expect("d1 context");
+        assert_eq!(ctx.slot, 101);
+        assert_eq!(ctx.bank_id, 1010);
+        assert_eq!(ctx.head, Some((102, 1020)));
+    }
+}
