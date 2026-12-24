@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -15,9 +15,9 @@ use solana_shm_accounts::publication::codec::{
     compute_ack_digest, compute_manifest_digest, encode_source,
 };
 use solana_shm_accounts::publication::control::{
-    create_new_private_file, current_euid, ensure_private_dir, format_coverage_dir_name,
-    format_generation_file_name, format_source_dir_name, monotonic_now_ns, ControlRegionWriter,
-    ControlSnapshot, PinAck,
+    check_fd_identity, create_new_private_file, current_euid, ensure_private_dir,
+    format_coverage_dir_name, format_generation_file_name, format_source_dir_name,
+    monotonic_now_ns, open_readonly_regular_file, ControlRegionWriter, ControlSnapshot, PinAck,
 };
 use solana_shm_accounts::publication::identity::{
     domain_hash, hash_limits, schema_id, CoverageRecord, ManifestEntry, PublicationIdentity,
@@ -30,6 +30,7 @@ use solana_shm_accounts::publication::{
     Invalidation, PublicationError, PublicationWriter, VerifiedPublication,
 };
 
+use crate::publication::access::{grant_consumer_access, open_private_dir, AccessTarget};
 use crate::publication::budget::{ExtraBudgetCaps, LsBudgets};
 use crate::publication::ingress::{ControlEvent, EpochIntake, IntakeEvent};
 
@@ -445,12 +446,15 @@ impl ActiveEpoch {
                 self.invalidate(Invalidation::IoFailure);
                 return Err(PublicationError::Io(err));
             }
-            drop(file);
-            if let Err(err) = apply_owner_if_privileged(&gen_path, self.consumer_uid) {
+            // Ordering: `create_new_private_file` sets 0600 at creation with no later `chmod`;
+            // grant the consumer ACL on the open fd before closing to avoid path TOCTOU.
+            if let Err(err) = grant_consumer_access(AccessTarget::File(&file), self.consumer_uid) {
+                drop(file);
                 let _ = fs::remove_file(&gen_path);
                 self.invalidate(Invalidation::IoFailure);
                 return Err(err);
             }
+            drop(file);
         }
 
         // Re-check preconditions & install immutable descriptor under the publish lock.
@@ -796,12 +800,18 @@ impl PublicationRegistry {
         }
 
         ensure_private_dir(&config.data_root)?;
-        apply_owner_if_privileged(&config.data_root, config.consumer_uid)?;
+        // Ordering: `ensure_private_dir` unconditionally chmods 0700 (even when `data_root` is
+        // reused across reloads), which rewrites the POSIX ACL mask. Grant access strictly after
+        // `ensure_private_dir` via an `O_DIRECTORY | O_NOFOLLOW` descriptor.
+        let data_root_dir = open_private_dir(&config.data_root)?;
+        grant_consumer_access(AccessTarget::Dir(&data_root_dir), config.consumer_uid)?;
         let source_dir = config
             .data_root
             .join(format_source_dir_name(&config.source.source_uuid));
         ensure_private_dir(&source_dir)?;
-        apply_owner_if_privileged(&source_dir, config.consumer_uid)?;
+        // Ordering: `ensure_private_dir` chmods 0700, rewriting the ACL mask; grant strictly after.
+        let source_dir_fd = open_private_dir(&source_dir)?;
+        grant_consumer_access(AccessTarget::Dir(&source_dir_fd), config.consumer_uid)?;
 
         let source_bytes = encode_source(&config.source);
         let source_digest = domain_hash("source", &source_bytes);
@@ -1119,7 +1129,9 @@ impl PublicationRegistry {
             .source_dir
             .join(format_coverage_dir_name(coverage_epoch));
         ensure_private_dir(&coverage_dir)?;
-        apply_owner_if_privileged(&coverage_dir, self.consumer_uid)?;
+        // Ordering: `ensure_private_dir` chmods 0700, rewriting the ACL mask; grant strictly after.
+        let coverage_dir_fd = open_private_dir(&coverage_dir)?;
+        grant_consumer_access(AccessTarget::Dir(&coverage_dir_fd), self.consumer_uid)?;
 
         let control_path = coverage_dir.join("control.shm");
         let now_ns = monotonic_now_ns()?;
@@ -1132,7 +1144,20 @@ impl PublicationRegistry {
             &keys,
             now_ns,
         )?;
-        apply_owner_if_privileged(&control_path, self.consumer_uid)?;
+        // Ordering: `ControlRegionWriter::create_new` creates 0600 via `create_new_private_file`
+        // with no later `chmod`. Re-open with `O_NOFOLLOW`, verify exact `(dev, ino, len)`, and
+        // grant the consumer ACL on the fd.
+        let control_grant_res = (|| -> Result<(), PublicationError> {
+            let (control_file, _id) =
+                open_readonly_regular_file(&control_path, Some(control.file_identity().len))?;
+            check_fd_identity(&control_file, control.file_identity())?;
+            grant_consumer_access(AccessTarget::File(&control_file), self.consumer_uid)
+        })();
+        if let Err(err) = control_grant_res {
+            drop(control);
+            let _ = fs::remove_file(&control_path);
+            return Err(err);
+        }
 
         let key_count_u32 = u32::try_from(request.manifest.len()).map_err(|_| {
             PublicationError::ArithmeticOverflow {
@@ -1437,22 +1462,24 @@ fn validate_manifest(manifest: &[ManifestEntry], limits: &Limits) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn apply_owner_if_privileged(
-    path: &Path,
-    consumer_uid: u32,
-) -> Result<(), PublicationError> {
-    let euid = current_euid();
-    if euid == 0 && consumer_uid != 0 {
-        std::os::unix::fs::chown(path, Some(consumer_uid), None)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn set_socket_permissions(
     path: &Path,
     consumer_uid: u32,
 ) -> Result<(), PublicationError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(PublicationError::UnsafePath {
+            reason: "control socket path is a symlink",
+        });
+    }
+    if !meta.file_type().is_socket() {
+        return Err(PublicationError::UnsafePath {
+            reason: "control socket path is not a unix socket",
+        });
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    apply_owner_if_privileged(path, consumer_uid)?;
+    // Ordering: `set_permissions(0o600)` rewrites the POSIX ACL mask, so
+    // `grant_consumer_access` must execute strictly after `set_permissions`.
+    grant_consumer_access(AccessTarget::Socket(path), consumer_uid)?;
     Ok(())
 }

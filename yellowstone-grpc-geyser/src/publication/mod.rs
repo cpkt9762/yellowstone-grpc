@@ -1,5 +1,6 @@
 //! LS-B processed frozen-bank publication producer (§2.2).
 
+pub(crate) mod access;
 pub mod bank;
 pub mod baseline;
 pub mod budget;

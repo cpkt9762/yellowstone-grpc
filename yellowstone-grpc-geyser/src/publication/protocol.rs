@@ -34,10 +34,10 @@ use solana_shm_accounts::publication::layout::{
 };
 use solana_shm_accounts::publication::{Invalidation, IpcErrorCode, PublicationError};
 
+use crate::publication::access::{grant_consumer_access, open_private_dir, AccessTarget};
 use crate::publication::budget::{BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES};
 use crate::publication::registry::{
-    apply_owner_if_privileged, set_socket_permissions, PublicationRegistry, RegisterManifest,
-    RegistrationAck,
+    set_socket_permissions, PublicationRegistry, RegisterManifest, RegistrationAck,
 };
 
 /// Submitted baseline batch payload decoded from `SubmitBaselineBatch` IPC frame (§2.2.2).
@@ -168,7 +168,11 @@ impl PublicationIpcServer {
         let consumer_uid = backend.registry().consumer_uid();
         if let Some(parent) = socket_path.parent() {
             ensure_private_dir(parent)?;
-            apply_owner_if_privileged(parent, consumer_uid)?;
+            // Ordering: `ensure_private_dir` unconditionally chmods 0700 (including on reused
+            // directories across reloads), which rewrites the POSIX ACL mask. Grant access
+            // strictly after `ensure_private_dir` via an `O_DIRECTORY | O_NOFOLLOW` descriptor.
+            let parent_dir = open_private_dir(parent)?;
+            grant_consumer_access(AccessTarget::Dir(&parent_dir), consumer_uid)?;
         }
         if let Ok(meta) = fs::symlink_metadata(&socket_path) {
             if meta.file_type().is_symlink() {
@@ -182,7 +186,13 @@ impl PublicationIpcServer {
         }
 
         let listener = UnixListener::bind(&socket_path)?;
-        set_socket_permissions(&socket_path, consumer_uid)?;
+        if let Err(err) = set_socket_permissions(&socket_path, consumer_uid) {
+            drop(listener);
+            if !matches!(err, PublicationError::UnsafePath { .. }) {
+                let _ = fs::remove_file(&socket_path);
+            }
+            return Err(err);
+        }
         listener.set_nonblocking(true)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
