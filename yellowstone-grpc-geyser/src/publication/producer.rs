@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use solana_shm_accounts::publication::codec::{
-    CompletionFacts, PublicationInputs, VerifiedCompletion, VerifiedPublication,
+    CompletionFacts, EpochKey, SharedPublicationInputs, VerifiedAccountEncoding,
+    VerifiedCompletion, VerifiedPublication,
 };
 use solana_shm_accounts::publication::control::{monotonic_now_ns, ControlSnapshot};
 use solana_shm_accounts::publication::identity::{
@@ -29,7 +30,7 @@ use crate::publication::ancestry::{
 use crate::publication::bank::{
     BankKey, BankManager, DEFAULT_COMPLETION_DEADLINE_NS, DEFAULT_FENCE_DRAIN_DEADLINE_NS,
 };
-use crate::publication::baseline::{BaselineStore, NormalizedBootstrap};
+use crate::publication::baseline::{BaselineStore, BudgetedAccountEncoding, NormalizedBootstrap};
 use crate::publication::budget::{
     account_payload_charge, vec_capacity_charge, BudgetTicket, FIXED_ENTRY_OVERHEAD_BYTES,
 };
@@ -254,13 +255,14 @@ struct PublishedHeadState {
     bank_key: BankKey,
     generation: u64,
     publication_id: [u8; 32],
-    accounts: Vec<Arc<OwnedAccountRecord>>,
+    epoch_key: EpochKey,
+    accounts: Vec<Arc<BudgetedAccountEncoding>>,
     anchor_slot: u64,
     anchor_bank_id: u64,
     anchor_last_blockhash: [u8; 32],
     ready_ack: ReadyAck,
-    // Ticket drops LAST, after `accounts` are freed (P1-07).
-    _accounts_ticket: BudgetTicket,
+    // Ticket drops LAST, after `accounts` Vec (and any unshared Arc elements) are freed (P1-07).
+    _head_vec_ticket: BudgetTicket,
 }
 
 struct WorkerEpochState {
@@ -1564,9 +1566,12 @@ fn finish_baseline_in_worker(
     let NormalizedBootstrap {
         anchor_key: f_key,
         full_chain,
+        epoch_key,
+        expected_baseline_digest,
         verified,
         accounts: normalized_accounts,
-        accounts_ticket,
+        head_vec_ticket,
+        baseline_meta_ticket,
         timing: build_timing,
     } = st.baseline.build_bootstrap_publication(
         &st.epoch,
@@ -1627,8 +1632,19 @@ fn finish_baseline_in_worker(
         .publish_verified_with_timing(verified, reg_timing.as_mut())
         .map_err(map_pub_err_to_ipc)?;
 
-    // P1-07: release decoded baseline accounts now that BootstrapRoot is published.
-    st.baseline.release_decoded_accounts();
+    // C2 / P1-07: release decoded baseline accounts and freeze epoch baselines without cloning Q.
+    if let Err(err) = st.baseline.freeze_after_bootstrap(
+        epoch_key,
+        &st.epoch,
+        expected_baseline_digest,
+        baseline_meta_ticket,
+    ) {
+        st.epoch.invalidate_with_cause(
+            invalidation_for_pub_err(&err),
+            "bootstrap_freeze_epoch_baselines",
+        );
+        return Err(map_pub_err_to_ipc(err));
+    }
     st.bank_mgr.mark_normalization_chain(&full_chain);
     st.bank_mgr.mark_published_bank(f_key);
     // P1-10: mark this epoch owner-approved Ready so authorized readers may now Pin.
@@ -1642,12 +1658,13 @@ fn finish_baseline_in_worker(
         bank_key: f_key,
         generation: identity.generation,
         publication_id: identity.publication_id,
+        epoch_key,
         accounts: normalized_accounts,
         anchor_slot: coverage.anchor_slot,
         anchor_bank_id: coverage.anchor_bank_id,
         anchor_last_blockhash: coverage.anchor_last_blockhash,
         ready_ack,
-        _accounts_ticket: accounts_ticket,
+        _head_vec_ticket: head_vec_ticket,
     });
 
     if let (Some(bt), Some(rt)) = (build_timing, reg_timing) {
@@ -1750,14 +1767,14 @@ fn try_publish_descendants(
             None
         };
 
-        // P1-07: charge EVERY simultaneously live copy during Descendant construction,
-        // VerifiedPublication::verify encoding, and re-decode:
-        //   - newly changed Arc accounts
-        //   - input accounts + input baselines
-        //   - encoded aligned generation file bytes
-        //   - ValidatedPage re-decoded accounts + baselines inside VerifiedPublication::verify
+        // P1-07 / C2-C5: charge EVERY simultaneously live temporary allocation during Descendant
+        // construction and VerifiedPublication::verify_shared:
+        //   - encoded 4096-aligned output buffer (`encoded_file_est`)
+        //   - 1x compatibility ValidatedPage materialization (`next_accounts_bytes + baselines_bytes`)
+        //   - temporary working copy/verification overhead for changed keys (`changed_delta_bytes`)
+        //   - fixed planning/verification tables (`fixed_tables`)
+        // Unchanged accounts and frozen baselines are borrowed without cloning inputs or self-decode.
         let mut next_accounts_bytes = FIXED_ENTRY_OVERHEAD_BYTES;
-        let mut next_retained_head_bytes = FIXED_ENTRY_OVERHEAD_BYTES;
         let mut changed_delta_bytes = 0u64;
         for (idx, entry) in st.epoch.manifest.iter().enumerate() {
             let kc = child_delta.key_counts[idx];
@@ -1782,7 +1799,7 @@ fn try_publish_descendants(
                 };
                 let Ok(ret_c) = vec_capacity_charge(
                     d_len,
-                    (std::mem::size_of::<OwnedAccountRecord>() as u64)
+                    (std::mem::size_of::<BudgetedAccountEncoding>() as u64)
                         .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES),
                 ) else {
                     st.epoch.invalidate_with_cause(
@@ -1792,30 +1809,17 @@ fn try_publish_descendants(
                     return published_any;
                 };
                 next_accounts_bytes = next_accounts_bytes.saturating_add(c);
-                next_retained_head_bytes = next_retained_head_bytes.saturating_add(ret_c);
                 changed_delta_bytes = changed_delta_bytes.saturating_add(ret_c);
             } else {
-                let a = &head.accounts[idx];
-                let Ok(c) = account_payload_charge(a.data.len()) else {
+                let a = head.accounts[idx].encoding();
+                let Ok(c) = account_payload_charge(a.data().len()) else {
                     st.epoch.invalidate_with_cause(
                         Invalidation::ResourceLimit,
                         "descendant_unchanged_account_charge_overflow",
                     );
                     return published_any;
                 };
-                let Ok(ret_c) = vec_capacity_charge(
-                    a.data.capacity(),
-                    (std::mem::size_of::<OwnedAccountRecord>() as u64)
-                        .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES),
-                ) else {
-                    st.epoch.invalidate_with_cause(
-                        Invalidation::ResourceLimit,
-                        "descendant_unchanged_retained_charge_overflow",
-                    );
-                    return published_any;
-                };
                 next_accounts_bytes = next_accounts_bytes.saturating_add(c);
-                next_retained_head_bytes = next_retained_head_bytes.saturating_add(ret_c);
             }
         }
         let Ok(baselines_bytes) = st.baseline.raw_batches_charge() else {
@@ -1826,7 +1830,7 @@ fn try_publish_descendants(
             return published_any;
         };
         let fixed_tables = 2048u64
-            .saturating_add((st.epoch.manifest.len() as u64).saturating_mul(64 + 256 + 64))
+            .saturating_add((st.epoch.manifest.len() as u64).saturating_mul(64 + 256 + 64 + 16))
             .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES * 4);
         let raw_file_est = fixed_tables
             .saturating_add(next_accounts_bytes)
@@ -1840,7 +1844,6 @@ fn try_publish_descendants(
         };
         let Some(scratch_est) = next_accounts_bytes
             .checked_add(baselines_bytes)
-            .and_then(|v| v.checked_mul(2))
             .and_then(|v| v.checked_add(encoded_file_est))
             .and_then(|v| v.checked_add(changed_delta_bytes))
             .and_then(|v| v.checked_add(fixed_tables))
@@ -1864,10 +1867,42 @@ fn try_publish_descendants(
             return published_any;
         };
 
-        // Build next_accounts sharing Arc for unchanged keys (zero extra copies of unchanged data).
-        let mut next_shared_accounts: Vec<Arc<OwnedAccountRecord>> =
+        // Pre-reserve the next head Vec container ticket BEFORE allocating or publishing so
+        // installing the new head after Release cannot fail (design §b.2).
+        let head_vec_charge = match vec_capacity_charge(
+            head.accounts
+                .len()
+                .saturating_mul(std::mem::size_of::<Arc<BudgetedAccountEncoding>>()),
+            FIXED_ENTRY_OVERHEAD_BYTES,
+        ) {
+            Ok(c) => c,
+            Err(_) => {
+                st.epoch.invalidate_with_cause(
+                    Invalidation::ResourceLimit,
+                    "descendant_head_vec_charge_overflow",
+                );
+                return published_any;
+            }
+        };
+        let Ok(next_head_vec_ticket) = st
+            .epoch
+            .budgets
+            .metadata_index_bytes
+            .reserve(head_vec_charge)
+        else {
+            st.epoch.invalidate_with_cause(
+                Invalidation::ResourceLimit,
+                "descendant_head_vec_metadata_budget_exhausted",
+            );
+            return published_any;
+        };
+
+        // Build next_shared_accounts: unchanged keys clone only the Arc (zero copy, zero SHA,
+        // existing BudgetTicket stays alive); changed keys construct a newly certified
+        // BudgetedAccountEncoding AFTER setting covered_observed_seq = kc.last_ingress_seq.
+        let head_epoch_key = head.epoch_key;
+        let mut next_shared_accounts: Vec<Arc<BudgetedAccountEncoding>> =
             Vec::with_capacity(head.accounts.len());
-        let mut input_accounts: Vec<OwnedAccountRecord> = Vec::with_capacity(head.accounts.len());
         for (idx, entry) in st.epoch.manifest.iter().enumerate() {
             let kc = child_delta.key_counts[idx];
             if kc.admitted > 0 {
@@ -1881,14 +1916,28 @@ fn try_publish_descendants(
                     );
                     return published_any;
                 };
-                let mut updated = child_delta.delta_accounts[pos].clone();
-                updated.record.covered_observed_seq = kc.last_ingress_seq;
-                input_accounts.push(updated.clone());
-                next_shared_accounts.push(Arc::new(updated));
+                let delta_acc = &child_delta.delta_accounts[pos];
+                let mut updated_rec = delta_acc.record;
+                updated_rec.covered_observed_seq = kc.last_ingress_seq;
+                let budgeted = match BudgetedAccountEncoding::from_borrowed_data(
+                    &st.epoch,
+                    head_epoch_key,
+                    entry,
+                    updated_rec,
+                    &delta_acc.data,
+                ) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        st.epoch.invalidate_with_cause(
+                            invalidation_for_pub_err(&err),
+                            "descendant_changed_account_certify_or_budget",
+                        );
+                        return published_any;
+                    }
+                };
+                next_shared_accounts.push(budgeted);
             } else {
-                let shared = Arc::clone(&head.accounts[idx]);
-                input_accounts.push((*shared).clone());
-                next_shared_accounts.push(shared);
+                next_shared_accounts.push(Arc::clone(&head.accounts[idx]));
             }
         }
 
@@ -1914,7 +1963,7 @@ fn try_publish_descendants(
         // End borrows of `st.published` / `st.bank_mgr` before refreshing the heartbeat (zero
         // extra clones of `delta_accounts` so P1-07 scratch accounting is unchanged).
         // Refresh heartbeat before heavy verify/encode/publish work (bounded gap <= interval +
-        // one publication, ~270 ms at 3515 keys; spec §2.1.1, §2.2.5).
+        // one publication; spec §2.1.1, §2.2.5).
         maybe_update_heartbeat(st, timing, now_mono_ns);
         let Some(child_delta) = st.bank_mgr.completed(child_key) else {
             return published_any;
@@ -1961,9 +2010,20 @@ fn try_publish_descendants(
         } else {
             None
         };
-        let inputs = PublicationInputs {
+        let Some((frozen_baselines, expected_baseline_digest)) = st.baseline.frozen_baselines()
+        else {
+            st.epoch.invalidate_with_cause(
+                Invalidation::SourceGap,
+                "descendant_missing_frozen_epoch_baselines",
+            );
+            return published_any;
+        };
+        let account_refs: Vec<&VerifiedAccountEncoding> =
+            next_shared_accounts.iter().map(|a| a.encoding()).collect();
+        let source = *registry.source();
+        let shared_inputs = SharedPublicationInputs {
             generation: next_gen,
-            source: *registry.source(),
+            source: &source,
             coverage_epoch: st.epoch.coverage_epoch,
             activation_slot_exclusive: st.epoch.activation_slot_exclusive,
             activation_seq: st.epoch.activation_seq,
@@ -1972,20 +2032,21 @@ fn try_publish_descendants(
             anchor_slot: head_anchor_slot,
             anchor_bank_id: head_anchor_bank_id,
             anchor_last_blockhash: head_anchor_last_blockhash,
-            limits: st.epoch.limits,
-            bank: child_delta.bank,
-            completion,
-            manifest: st.epoch.manifest.clone(),
-            accounts: input_accounts,
-            key_counts: child_delta.key_counts.clone(),
-            baselines: st.baseline.clone_owned_batches(),
+            limits: &st.epoch.limits,
+            bank: &child_delta.bank,
+            completion: &completion,
+            manifest: &st.epoch.manifest,
+            accounts: &account_refs,
+            key_counts: &child_delta.key_counts,
+            baselines: frozen_baselines,
+            expected_baseline_digest,
             path_proof: None,
             published_mono_ns: now_mono_ns,
             publish_ingress_high_seq: registry.current_ingress_seq(),
             revocation_epoch: snap.revocation_epoch,
         };
 
-        let verified = match VerifiedPublication::verify(inputs) {
+        let verified = match VerifiedPublication::verify_shared(shared_inputs) {
             Ok(v) => v,
             Err(err) => {
                 st.epoch.invalidate_with_cause(
@@ -2021,26 +2082,15 @@ fn try_publish_descendants(
 
         st.bank_mgr.mark_published_bank(child_key);
         if let Some(ref mut head_mut) = st.published {
-            let old_amt = head_mut._accounts_ticket.amount();
-            if next_retained_head_bytes > old_amt
-                && head_mut
-                    ._accounts_ticket
-                    .grow(next_retained_head_bytes - old_amt)
-                    .is_err()
-            {
-                st.epoch.invalidate_with_cause(
-                    Invalidation::ResourceLimit,
-                    "descendant_retained_head_grow_exhausted",
-                );
-                return published_any;
-            }
+            // Infallible head swap: all new per-account tickets and next_head_vec_ticket were
+            // reserved before publish_verified. Dropping `old_accounts` frees only replaced
+            // accounts (unchanged Arc owners remain alive with their tickets intact), followed
+            // by refunding `old_vec_ticket`.
             let old_accounts = std::mem::replace(&mut head_mut.accounts, next_shared_accounts);
+            let old_vec_ticket =
+                std::mem::replace(&mut head_mut._head_vec_ticket, next_head_vec_ticket);
             drop(old_accounts);
-            if old_amt > next_retained_head_bytes {
-                head_mut
-                    ._accounts_ticket
-                    .shrink(old_amt - next_retained_head_bytes);
-            }
+            drop(old_vec_ticket);
             head_mut.bank_key = child_key;
             head_mut.generation = identity.generation;
             head_mut.publication_id = identity.publication_id;

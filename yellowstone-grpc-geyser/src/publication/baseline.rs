@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use solana_shm_accounts::publication::codec::{
-    compute_baselines_digest, CompletionFacts, PublicationInputs, VerifiedCompletion,
-    VerifiedPublication,
+    compute_baselines_digest_refs, CompletionFacts, EpochKey, PublicationInputs,
+    VerifiedAccountEncoding, VerifiedCompletion, VerifiedEpochBaselines, VerifiedPublication,
 };
 use solana_shm_accounts::publication::control::monotonic_now_ns;
 use solana_shm_accounts::publication::identity::{
-    raw_sha256, AccountRecord, OwnedAccountRecord, OwnedBaselineBatch, PathProof, SourceRecord,
-    EMPTY_DATA_SHA256,
+    raw_sha256, AccountRecord, ManifestEntry, OwnedAccountRecord, OwnedBaselineBatch, PathProof,
+    SourceRecord, EMPTY_DATA_SHA256,
 };
 use solana_shm_accounts::publication::layout::{
     align4096, AccountSourceKind, AccountState, CompletionKind, PresencePolicy,
@@ -42,12 +42,82 @@ struct StoredBaselineBatch {
     _raw_ticket: BudgetTicket,
 }
 
+/// Shared immutable verified account certificate paired with its owning RAII budget ticket (C3).
+///
+/// Drop order invariant (P1-07 / sol-review #6): `encoding` drops BEFORE `_ticket`, so
+/// `retained_delta_bytes` is refunded strictly after the last `Arc` owner frees the payload.
+#[derive(Debug)]
+pub struct BudgetedAccountEncoding {
+    encoding: VerifiedAccountEncoding,
+    _ticket: BudgetTicket,
+}
+
+impl BudgetedAccountEncoding {
+    /// Reserves `retained_delta_bytes` before allocating/verifying an owned copy of `data`,
+    /// binding the resulting immutable [`VerifiedAccountEncoding`] to `epoch_key` and `manifest_entry`.
+    pub fn from_borrowed_data(
+        epoch: &ActiveEpoch,
+        epoch_key: EpochKey,
+        manifest_entry: &ManifestEntry,
+        record: AccountRecord,
+        data: &[u8],
+    ) -> Result<Arc<Self>, PublicationError> {
+        let len = data.len();
+        let overhead =
+            (std::mem::size_of::<Self>() as u64).saturating_add(FIXED_ENTRY_OVERHEAD_BYTES);
+        let initial_charge = vec_capacity_charge(len, overhead)?;
+        let mut ticket = epoch.budgets.retained_delta_bytes.reserve(initial_charge)?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(len)
+            .map_err(|_| PublicationError::ResourceLimit {
+                resource: "retained_delta_bytes",
+                current: initial_charge,
+                limit: epoch.budgets.retained_delta_bytes.limit(),
+            })?;
+        owned.extend_from_slice(data);
+        let actual_charge = vec_capacity_charge(owned.capacity(), overhead)?;
+        if actual_charge > ticket.amount() {
+            ticket.grow(actual_charge - ticket.amount())?;
+        }
+        let encoding = VerifiedAccountEncoding::verify(
+            epoch_key,
+            manifest_entry,
+            &epoch.limits,
+            record,
+            owned,
+        )?;
+        Ok(Arc::new(Self {
+            encoding,
+            _ticket: ticket,
+        }))
+    }
+
+    #[must_use]
+    pub const fn encoding(&self) -> &VerifiedAccountEncoding {
+        &self.encoding
+    }
+}
+
+/// Epoch-frozen verified baseline batches paired with their RAII budget tickets (C2 / P1-07).
+///
+/// Drop order invariant: `verified` (which owns all raw request/response `Vec<u8>` buffers)
+/// drops BEFORE `_metadata_ticket` and `_raw_tickets`.
+#[derive(Debug)]
+struct FrozenEpochBaselines {
+    verified: VerifiedEpochBaselines,
+    expected_digest: [u8; 32],
+    _metadata_ticket: BudgetTicket,
+    _raw_tickets: Vec<BudgetTicket>,
+}
+
 /// Accumulates and verifies finalized RPC baseline batches for one coverage epoch, then
 /// normalizes per-key `(B_i, F]` along the verified parent chain into a `BootstrapRoot`.
 #[derive(Debug, Default)]
 pub struct BaselineStore {
     batches: Vec<StoredBaselineBatch>,
     next_key_index: u32,
+    frozen: Option<FrozenEpochBaselines>,
 }
 
 /// Diagnostic timestamps and sizing metadata captured during
@@ -67,9 +137,12 @@ pub struct BootstrapBuildTimings {
 pub struct NormalizedBootstrap {
     pub anchor_key: BankKey,
     pub full_chain: Vec<BankKey>,
+    pub epoch_key: EpochKey,
+    pub expected_baseline_digest: [u8; 32],
     pub verified: VerifiedPublication,
-    pub accounts: Vec<Arc<OwnedAccountRecord>>,
-    pub accounts_ticket: BudgetTicket,
+    pub accounts: Vec<Arc<BudgetedAccountEncoding>>,
+    pub head_vec_ticket: BudgetTicket,
+    pub baseline_meta_ticket: BudgetTicket,
     pub timing: Option<BootstrapBuildTimings>,
 }
 
@@ -79,22 +152,99 @@ impl BaselineStore {
         Self {
             batches: Vec::new(),
             next_key_index: 0,
+            frozen: None,
         }
     }
 
-    /// Releases long-lived decoded baseline accounts once `BootstrapRoot` has been published,
-    /// refunding their retained delta budget while keeping raw batches under `_raw_ticket` (P1-07).
-    pub fn release_decoded_accounts(&mut self) {
-        for batch in &mut self.batches {
-            batch.decoded_accounts.clear();
-            batch.decoded_accounts.shrink_to_fit();
-            let amt = batch._decoded_ticket.amount();
-            batch._decoded_ticket.shrink(amt);
+    /// Freezes all verified baseline batches into an immutable epoch-owned
+    /// [`VerifiedEpochBaselines`] after `BootstrapRoot` publication succeeds (C2 / P1-07).
+    ///
+    /// Moves raw request/response `Vec<u8>` owners and their `_raw_ticket`s without cloning `Q`,
+    /// releases decoded baseline accounts and refunds their retained budget, and attaches the
+    /// pre-reserved `metadata_ticket` for the canonical baseline metadata table.
+    pub fn freeze_after_bootstrap(
+        &mut self,
+        epoch_key: EpochKey,
+        epoch: &ActiveEpoch,
+        expected_baseline_digest: [u8; 32],
+        mut metadata_ticket: BudgetTicket,
+    ) -> Result<(), PublicationError> {
+        if self.frozen.is_some() {
+            return Ok(());
         }
+        let stored = std::mem::take(&mut self.batches);
+        let mut raw_batches = Vec::with_capacity(stored.len());
+        let mut raw_tickets = Vec::with_capacity(stored.len());
+        for mut item in stored {
+            item.decoded_accounts.clear();
+            item.decoded_accounts.shrink_to_fit();
+            drop(item.decoded_accounts);
+            drop(item._decoded_ticket);
+            raw_batches.push(item.batch);
+            raw_tickets.push(item._raw_ticket);
+        }
+        let manifest_key_count = u32::try_from(epoch.manifest.len()).map_err(|_| {
+            PublicationError::ArithmeticOverflow {
+                context: "baseline_freeze_manifest_len",
+            }
+        })?;
+        let verified = VerifiedEpochBaselines::verify(
+            epoch_key,
+            manifest_key_count,
+            &epoch.limits,
+            raw_batches,
+        )?;
+        if verified.baseline_digest() != expected_baseline_digest {
+            return Err(PublicationError::DigestMismatch {
+                section: "baselines",
+            });
+        }
+        let exact_meta = verified
+            .metadata_bytes_charge()
+            .saturating_add(
+                (raw_tickets.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<BudgetTicket>() as u64),
+            )
+            .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES);
+        if exact_meta > metadata_ticket.amount() {
+            metadata_ticket.grow(exact_meta - metadata_ticket.amount())?;
+        } else if metadata_ticket.amount() > exact_meta {
+            metadata_ticket.shrink(metadata_ticket.amount() - exact_meta);
+        }
+        self.frozen = Some(FrozenEpochBaselines {
+            verified,
+            expected_digest: expected_baseline_digest,
+            _metadata_ticket: metadata_ticket,
+            _raw_tickets: raw_tickets,
+        });
+        Ok(())
     }
 
-    /// Returns total byte cost of cloning all stored raw baseline batches for Descendant encoding.
+    /// Returns the frozen epoch baselines certificate and independent expected digest once
+    /// `BootstrapRoot` has succeeded.
+    #[must_use]
+    pub fn frozen_baselines(&self) -> Option<(&VerifiedEpochBaselines, [u8; 32])> {
+        self.frozen
+            .as_ref()
+            .map(|f| (&f.verified, f.expected_digest))
+    }
+
+    /// Returns total byte cost of baseline batches for Descendant / Bootstrap scratch accounting.
     pub fn raw_batches_charge(&self) -> Result<u64, PublicationError> {
+        if let Some(ref frozen) = self.frozen {
+            let overhead = (frozen.verified.batch_count() as u64)
+                .checked_mul(128 + FIXED_ENTRY_OVERHEAD_BYTES)
+                .ok_or(PublicationError::ArithmeticOverflow {
+                    context: "raw_batches_charge",
+                })?;
+            return frozen
+                .verified
+                .total_raw_bytes()
+                .checked_add(overhead)
+                .ok_or(PublicationError::ArithmeticOverflow {
+                    context: "raw_batches_charge",
+                });
+        }
         self.batches.iter().try_fold(0u64, |sum, b| {
             let item = (b.batch.raw_request.len() as u64)
                 .checked_add(b.batch.raw_response.len() as u64)
@@ -109,22 +259,26 @@ impl BaselineStore {
         })
     }
 
-    /// Clones stored raw baseline batches (caller MUST charge scratch first; P1-07).
-    #[must_use]
-    pub fn clone_owned_batches(&self) -> Vec<OwnedBaselineBatch> {
-        self.batches.iter().map(|b| b.batch.clone()).collect()
-    }
-
-    /// Returns `(batch_count, baselines_digest)` for all currently submitted batches.
+    /// Returns `(batch_count, baselines_digest)` for all currently submitted batches without
+    /// cloning raw JSON payloads.
     pub fn submitted_summary(&self) -> Result<(u32, [u8; 32]), (IpcErrorCode, String)> {
+        if let Some(ref frozen) = self.frozen {
+            let count = u32::try_from(frozen.verified.batch_count()).map_err(|_| {
+                (
+                    IpcErrorCode::InvalidRequest,
+                    "baseline batch count overflow".to_owned(),
+                )
+            })?;
+            return Ok((count, frozen.expected_digest));
+        }
         if self.batches.is_empty() {
             return Err((
                 IpcErrorCode::NotReady,
                 "no baseline batches submitted yet".to_owned(),
             ));
         }
-        let owned: Vec<OwnedBaselineBatch> = self.batches.iter().map(|b| b.batch.clone()).collect();
-        let digest = compute_baselines_digest(&owned)
+        let refs: Vec<&OwnedBaselineBatch> = self.batches.iter().map(|b| &b.batch).collect();
+        let digest = compute_baselines_digest_refs(&refs)
             .map_err(|e| (IpcErrorCode::InvalidRequest, e.to_string()))?;
         let count = u32::try_from(self.batches.len()).map_err(|_| {
             (
@@ -429,9 +583,8 @@ impl BaselineStore {
             ));
         }
 
-        let owned_batches: Vec<OwnedBaselineBatch> =
-            self.batches.iter().map(|b| b.batch.clone()).collect();
-        let calc_digest = compute_baselines_digest(&owned_batches).map_err(|e| {
+        let batch_refs: Vec<&OwnedBaselineBatch> = self.batches.iter().map(|b| &b.batch).collect();
+        let calc_digest = compute_baselines_digest_refs(&batch_refs).map_err(|e| {
             epoch.invalidate_with_cause(
                 Invalidation::SourceGap,
                 "bootstrap_compute_baselines_digest",
@@ -815,49 +968,89 @@ impl BaselineStore {
             None
         };
 
-        // Reserve persistent retained budget for PublishedHeadState's shared Arc accounts (P1-07).
-        let shared_accounts: Vec<Arc<OwnedAccountRecord>> =
-            normalized_accounts.iter().cloned().map(Arc::new).collect();
-        let retained_head_bytes = shared_accounts
-            .iter()
-            .try_fold(FIXED_ENTRY_OVERHEAD_BYTES, |sum, a| {
-                vec_capacity_charge(
-                    a.data.capacity(),
-                    (std::mem::size_of::<OwnedAccountRecord>() as u64)
-                        .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES),
-                )
-                .and_then(|c| {
-                    sum.checked_add(c)
-                        .ok_or(PublicationError::ArithmeticOverflow {
-                            context: "published_head_accounts_bytes",
-                        })
-                })
-            })
+        // Reserve persistent retained budget for PublishedHeadState's per-account
+        // BudgetedAccountEncoding owners, the head Vec container, and the frozen epoch baseline
+        // metadata table BEFORE publish_verified so installing head after Release cannot fail
+        // on budget growth (P1-07 / design §b.2).
+        let epoch_key = EpochKey {
+            schema_id: epoch.coverage.schema_id,
+            source_digest: solana_shm_accounts::publication::identity::domain_hash(
+                "source",
+                &solana_shm_accounts::publication::codec::encode_source(&source),
+            ),
+            coverage_epoch: epoch.coverage_epoch,
+            manifest_digest: epoch.coverage.manifest_digest,
+            limits_digest: epoch.coverage.limits_digest,
+            activation_slot_exclusive: epoch.activation_slot_exclusive,
+            activation_seq: epoch.activation_seq,
+            registration_request_id: epoch.coverage.registration_request_id,
+            anchor_slot: f_bank.slot,
+            anchor_bank_id: f_bank.bank_id,
+            anchor_last_blockhash: f_bank.last_blockhash,
+        };
+        let head_vec_charge = vec_capacity_charge(
+            n.saturating_mul(std::mem::size_of::<Arc<BudgetedAccountEncoding>>()),
+            FIXED_ENTRY_OVERHEAD_BYTES,
+        )
+        .map_err(|_| {
+            epoch.invalidate_with_cause(
+                Invalidation::ResourceLimit,
+                "bootstrap_head_vec_charge_overflow",
+            );
+            (
+                IpcErrorCode::ResourceLimit,
+                "published head vec budget overflow".to_owned(),
+            )
+        })?;
+        let head_vec_ticket = epoch
+            .budgets
+            .metadata_index_bytes
+            .reserve(head_vec_charge)
             .map_err(|_| {
                 epoch.invalidate_with_cause(
                     Invalidation::ResourceLimit,
-                    "bootstrap_published_head_retention_overflow",
+                    "bootstrap_head_vec_metadata_budget_exhausted",
                 );
                 (
                     IpcErrorCode::ResourceLimit,
-                    "published head account retention overflow".to_owned(),
+                    "metadata_index_bytes exhausted by published head vec".to_owned(),
                 )
             })?;
-        let accounts_ticket = epoch
+        let baseline_meta_est = (self.batches.len() as u64)
+            .saturating_mul(512)
+            .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES * 4);
+        let baseline_meta_ticket = epoch
             .budgets
-            .retained_delta_bytes
-            .reserve(retained_head_bytes)
+            .metadata_index_bytes
+            .reserve(baseline_meta_est)
             .map_err(|_| {
                 epoch.invalidate_with_cause(
                     Invalidation::ResourceLimit,
-                    "bootstrap_published_head_retained_budget_exhausted",
+                    "bootstrap_baseline_meta_budget_exhausted",
                 );
                 (
                     IpcErrorCode::ResourceLimit,
-                    "retained_delta_bytes exhausted by published head accounts".to_owned(),
+                    "metadata_index_bytes exhausted by frozen epoch baseline metadata".to_owned(),
                 )
             })?;
 
+        let mut shared_accounts: Vec<Arc<BudgetedAccountEncoding>> = Vec::with_capacity(n);
+        for (acc, entry) in normalized_accounts.iter().zip(epoch.manifest.iter()) {
+            let budgeted = BudgetedAccountEncoding::from_borrowed_data(
+                epoch, epoch_key, entry, acc.record, &acc.data,
+            )
+            .map_err(|err| {
+                epoch.invalidate_with_cause(
+                    invalidation_for_pub_err(&err),
+                    "bootstrap_published_head_retained_budget_exhausted",
+                );
+                map_pub_err_to_ipc(err)
+            })?;
+            shared_accounts.push(budgeted);
+        }
+
+        let owned_batches: Vec<OwnedBaselineBatch> =
+            self.batches.iter().map(|b| b.batch.clone()).collect();
         let inputs = PublicationInputs {
             generation: 1,
             source,
@@ -912,9 +1105,12 @@ impl BaselineStore {
         Ok(NormalizedBootstrap {
             anchor_key: f_key,
             full_chain,
+            epoch_key,
+            expected_baseline_digest: calc_digest,
             verified,
             accounts: shared_accounts,
-            accounts_ticket,
+            head_vec_ticket,
+            baseline_meta_ticket,
             timing,
         })
     }

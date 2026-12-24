@@ -8279,3 +8279,219 @@ fn large_manifest_c9_timing_and_equivalence() {
         nearest_rank_ms(&desc_acl_ns, 1.00),
     );
 }
+
+#[test]
+fn c2_c3_budget_ownership_refunds_only_after_last_owner_drops() {
+    use yellowstone_grpc_geyser::publication::baseline::BudgetedAccountEncoding;
+
+    // 1. Direct Arc<BudgetedAccountEncoding> ownership: refund must happen ONLY after the
+    //    final Arc clone is dropped, never on an intermediate drop.
+    let td_unit = TestDir::new("c3-arc-budget");
+    let prod_unit = start_producer(
+        &td_unit,
+        121,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    prod_unit.observe_callback(97);
+    let manifest = standard_manifest();
+    let _ack = register_epoch(&prod_unit, manifest.clone(), 0, Limits::hard_limits());
+    let epoch = prod_unit.active_epoch().expect("active epoch");
+    let before_used = epoch.budgets.retained_delta_bytes.used();
+
+    let epoch_key = solana_shm_accounts::publication::codec::EpochKey {
+        schema_id: epoch.coverage.schema_id,
+        source_digest: prod_unit.registry().source_digest(),
+        coverage_epoch: epoch.coverage_epoch,
+        manifest_digest: epoch.coverage.manifest_digest,
+        limits_digest: epoch.coverage.limits_digest,
+        activation_slot_exclusive: epoch.activation_slot_exclusive,
+        activation_seq: epoch.activation_seq,
+        registration_request_id: epoch.coverage.registration_request_id,
+        anchor_slot: 100,
+        anchor_bank_id: 100,
+        anchor_last_blockhash: [0x64; 32],
+    };
+    let entry = manifest
+        .iter()
+        .find(|m| m.key == [0x01; 32])
+        .expect("entry 0x01");
+    let payload = vec![0x5a; 512];
+    let rec = solana_shm_accounts::publication::identity::AccountRecord {
+        key: entry.key,
+        owner: [0x02; 32],
+        lamports: 100,
+        rent_epoch: 0,
+        data_offset: 0,
+        data_len: payload.len() as u64,
+        last_write_slot: 99,
+        last_write_bank_id: 99,
+        write_version: 1,
+        baseline_observed_slot: 0,
+        baseline_observed_bank_id: 0,
+        covered_observed_seq: 10,
+        signature: [0u8; 64],
+        data_sha256: raw_sha256(&payload),
+        state: AccountState::Present,
+        source_kind: AccountSourceKind::CommittedStore,
+        executable: false,
+        flags: solana_shm_accounts::publication::layout::ACCOUNT_FLAG_LAST_WRITE_PAIR
+            | solana_shm_accounts::publication::layout::ACCOUNT_FLAG_WRITE_VERSION,
+    };
+    let owner1 =
+        BudgetedAccountEncoding::from_borrowed_data(&epoch, epoch_key, entry, rec, &payload)
+            .expect("create budgeted account encoding");
+    let charged_used = epoch.budgets.retained_delta_bytes.used();
+    assert!(
+        charged_used >= before_used + 512,
+        "retained_delta_bytes must be charged upon creation"
+    );
+    let owner2 = Arc::clone(&owner1);
+    drop(owner1);
+    assert_eq!(
+        epoch.budgets.retained_delta_bytes.used(),
+        charged_used,
+        "dropping non-last Arc owner must NOT refund retained_delta_bytes"
+    );
+    drop(owner2);
+    assert_eq!(
+        epoch.budgets.retained_delta_bytes.used(),
+        before_used,
+        "dropping last Arc owner must refund exact retained_delta_bytes"
+    );
+
+    // 2. End-to-end producer lifecycle: unchanged accounts stay charged, replaced large account
+    //    refunds after descendant swap, and replacing the epoch refunds all old epoch pools to 0.
+    let td = TestDir::new("c2-c3-lifecycle");
+    let mut m = vec![
+        ManifestEntry {
+            key: [0x01; 32],
+            roles: 1,
+            max_data_len: 512 * 1024,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::AmmState,
+        },
+        ManifestEntry {
+            key: [0x02; 32],
+            roles: 1,
+            max_data_len: 512 * 1024,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::AmmState,
+        },
+        ManifestEntry {
+            key: CLOCK_SYSVAR_KEY,
+            roles: 1 << 13,
+            max_data_len: 40,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::ProgramAndRuntime,
+        },
+    ];
+    sorted_manifest(&mut m);
+    let producer = start_producer(
+        &td,
+        122,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    producer.observe_callback(97);
+    let ack1 = register_epoch(&producer, m.clone(), 0, Limits::hard_limits());
+    let ep1 = producer.active_epoch().expect("epoch 1");
+
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        now_ns(),
+    );
+    complete_bank_events(
+        &producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        now_ns(),
+    );
+    let big_a = vec![0xaa; 256 * 1024];
+    let big_b = vec![0xbb; 128 * 1024];
+    let b0 = make_rpc_baseline_batch(
+        ack1.coverage.ack_digest,
+        0,
+        98,
+        98,
+        98,
+        0,
+        &m,
+        &[
+            Some(([0x09; 32], 100, false, 0, big_a)),
+            Some(([0x09; 32], 100, false, 0, big_b)),
+            Some((SYSVAR_OWNER, 1, false, 0, clock_data(98))),
+        ],
+    );
+    let bl_digest = compute_baselines_digest(&[OwnedBaselineBatch {
+        record: b0.record,
+        raw_request: b0.raw_request.clone(),
+        raw_response: b0.raw_response.clone(),
+    }])
+    .expect("bl digest");
+    producer.submit_baseline(b0).expect("submit baseline");
+    producer
+        .finish_baseline_checked(ack1.coverage.ack_digest, 1, bl_digest)
+        .expect("finish bootstrap");
+
+    let retained_after_boot = ep1.budgets.retained_delta_bytes.used();
+    assert!(retained_after_boot >= (256 + 128) * 1024);
+    assert!(ep1.budgets.baseline_raw_bytes.used() > 0);
+    assert!(ep1.budgets.metadata_index_bytes.used() > 0);
+    assert_eq!(ep1.budgets.publisher_scratch_bytes.used(), 0);
+
+    // Descendant shrinks key 0x01 from 256 KiB -> 16 B while key 0x02 (128 KiB) stays unchanged.
+    complete_bank_events(
+        &producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[([0x01; 32], [0x09; 32], 101, false, 0, &[0x11; 16], 50, None)],
+        0,
+        0,
+        false,
+        now_ns(),
+    );
+    let retained_after_shrink = ep1.budgets.retained_delta_bytes.used();
+    assert!(
+        retained_after_shrink + 200 * 1024 <= retained_after_boot,
+        "shrinking replaced 256 KiB account must refund old owner after swap: boot={retained_after_boot} shrink={retained_after_shrink}"
+    );
+    assert!(
+        retained_after_shrink >= 128 * 1024,
+        "unchanged 128 KiB Arc owner must remain charged: {retained_after_shrink}"
+    );
+    assert_eq!(ep1.budgets.publisher_scratch_bytes.used(), 0);
+
+    // Revoke epoch 1 and install epoch 2 so old WorkerEpochState (including FrozenEpochBaselines
+    // and PublishedHeadState) drops completely; every pool on epoch 1 must return to 0.
+    ep1.invalidate_with_cause(Invalidation::SourceChanged, "test_epoch_rollover");
+    let _ack2 = register_epoch(&producer, m, 1, Limits::hard_limits());
+    producer.flush().expect("flush epoch 2 install");
+    assert_eq!(ep1.budgets.baseline_raw_bytes.used(), 0);
+    assert_eq!(ep1.budgets.retained_delta_bytes.used(), 0);
+    assert_eq!(ep1.budgets.publisher_scratch_bytes.used(), 0);
+    assert_eq!(ep1.budgets.metadata_index_bytes.used(), 0);
+}
