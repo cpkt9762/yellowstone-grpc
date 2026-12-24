@@ -7903,3 +7903,379 @@ fn c9_diagnostic_timing_format_emits_unmeasured_on_clock_failure() {
          t_file_done=unmeasured t_acl_done=1100 t_release_before=unmeasured t_release_after=1120"
     );
 }
+
+#[test]
+fn large_manifest_c9_timing_and_equivalence() {
+    use solana_shm_accounts::publication::codec::{
+        CompletionFacts, PublicationInputs, VerifiedCompletion, VerifiedPublication,
+    };
+    use solana_shm_accounts::publication::layout::COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP;
+    use solana_shm_accounts::publication::writer::PublicationWriter;
+
+    const NUM_KEYS: usize = 3200;
+    const NUM_BATCHES: usize = 320;
+    const BATCH_SIZE: usize = NUM_KEYS / NUM_BATCHES;
+    const NUM_DESCENDANTS: u64 = 20;
+    const CHANGED_KEYS_PER_DESC: usize = 8;
+
+    fn nearest_rank_ms(samples_ns: &[u64], pct: f64) -> f64 {
+        let mut sorted = samples_ns.to_vec();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        assert!(n > 0);
+        let idx = ((pct * (n as f64)).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1);
+        (sorted[idx] as f64) / 1_000_000.0
+    }
+
+    // Build deterministic 3200-key manifest (3199 synthetic keys + CLOCK_SYSVAR_KEY), sorted.
+    let mut manifest = Vec::with_capacity(NUM_KEYS);
+    manifest.push(ManifestEntry {
+        key: CLOCK_SYSVAR_KEY,
+        roles: 1 << 13,
+        max_data_len: 40,
+        presence_policy: PresencePolicy::MustPresent,
+        source_class: SourceClass::ProgramAndRuntime,
+    });
+    for i in 1..NUM_KEYS {
+        let mut key = [0u8; 32];
+        key[0] = 0x20;
+        key[1..5].copy_from_slice(&(i as u32).to_be_bytes());
+        key[31] = (i & 0xff) as u8;
+        let allow_absent = i % 10 == 0;
+        manifest.push(ManifestEntry {
+            key,
+            roles: 1,
+            max_data_len: 8192,
+            presence_policy: if allow_absent {
+                PresencePolicy::AllowProvenAbsent
+            } else {
+                PresencePolicy::MustPresent
+            },
+            source_class: SourceClass::AmmState,
+        });
+    }
+    sorted_manifest(&mut manifest);
+    let clock_idx = manifest
+        .iter()
+        .position(|m| m.key == CLOCK_SYSVAR_KEY)
+        .expect("clock key in manifest");
+
+    // Pick 8 deterministic non-clock present keys to mutate on each descendant.
+    let mut mutable_indices = Vec::with_capacity(CHANGED_KEYS_PER_DESC);
+    for (idx, entry) in manifest.iter().enumerate() {
+        if idx != clock_idx && entry.presence_policy == PresencePolicy::MustPresent {
+            mutable_indices.push(idx);
+            if mutable_indices.len() == CHANGED_KEYS_PER_DESC {
+                break;
+            }
+        }
+    }
+    assert_eq!(mutable_indices.len(), CHANGED_KEYS_PER_DESC);
+
+    let td = TestDir::new("large-manifest-c9");
+    let timing = ProducerTimingConfig {
+        diagnostic_timing: true,
+        ..ProducerTimingConfig::default()
+    };
+    let producer = start_producer(
+        &td,
+        120,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        timing,
+        false,
+    );
+    let (sink_tx, sink_rx) = crossbeam_channel::bounded::<PublicationTimingRecord>(64);
+    producer
+        .set_timing_sink_for_test(Some(sink_tx))
+        .expect("attach timing sink");
+
+    producer.observe_callback(97);
+    let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+
+    // Complete rooted baseline anchor bank 98 and bootstrap anchor bank 99.
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        now_ns(),
+    );
+    complete_bank_events(
+        &producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        now_ns(),
+    );
+
+    // Submit 320 baseline batches (10 keys each) at context_slot 98.
+    let mut owned_batches = Vec::with_capacity(NUM_BATCHES);
+    for b_idx in 0..NUM_BATCHES {
+        let start = b_idx * BATCH_SIZE;
+        let end = start + BATCH_SIZE;
+        let slice = &manifest[start..end];
+        let mut vals = Vec::with_capacity(BATCH_SIZE);
+        for (offset, entry) in slice.iter().enumerate() {
+            let global_idx = start + offset;
+            if entry.key == CLOCK_SYSVAR_KEY {
+                vals.push(Some((SYSVAR_OWNER, 1, false, 0, clock_data(98))));
+            } else if entry.presence_policy == PresencePolicy::AllowProvenAbsent {
+                vals.push(None);
+            } else {
+                let len = 256 + (global_idx % 16) * 256;
+                let mut data = vec![((global_idx.wrapping_mul(31)) & 0xff) as u8; len];
+                data[0..4].copy_from_slice(&(global_idx as u32).to_le_bytes());
+                vals.push(Some(([0x02; 32], 1000 + global_idx as u64, false, 9, data)));
+            }
+        }
+        let batch = make_rpc_baseline_batch(
+            ack.coverage.ack_digest,
+            b_idx as u64,
+            98,
+            98,
+            98,
+            start as u32,
+            slice,
+            &vals,
+        );
+        owned_batches.push(OwnedBaselineBatch {
+            record: batch.record,
+            raw_request: batch.raw_request.clone(),
+            raw_response: batch.raw_response.clone(),
+        });
+        producer
+            .submit_baseline(batch)
+            .expect("submit baseline batch");
+    }
+
+    let baseline_digest = compute_baselines_digest(&owned_batches).expect("baseline digest");
+    let ready = producer
+        .finish_baseline_checked(ack.coverage.ack_digest, NUM_BATCHES as u32, baseline_digest)
+        .expect("finish baseline");
+    assert_eq!(ready.first_generation, 1);
+
+    let boot_raw = read_generation_bytes(&producer, 1, 1);
+    let boot_page = PublicationCodec::decode(&boot_raw).expect("decode bootstrap gen 1");
+    assert_eq!(boot_page.manifest().len(), NUM_KEYS);
+    assert_eq!(boot_page.baselines().len(), NUM_BATCHES);
+    assert_eq!(boot_page.clock().slot, 99);
+
+    // Publish 20 descendants with 8 changed business keys + Clock each; vary data lengths so
+    // baseline offsets relocate every generation.
+    for step in 1..=NUM_DESCENDANTS {
+        let slot = 99 + step;
+        let parent_slot = slot - 1;
+        let payloads: Vec<Vec<u8>> = mutable_indices
+            .iter()
+            .enumerate()
+            .map(|(j, &kidx)| {
+                let len = 128 + (((step as usize) + j) % 12) * 192;
+                let mut v = vec![((step as usize + j * 17) & 0xff) as u8; len];
+                v[0..4].copy_from_slice(&(kidx as u32).to_le_bytes());
+                v[4..12].copy_from_slice(&step.to_le_bytes());
+                v
+            })
+            .collect();
+        let extras: Vec<ExtraAccountSpec<'_>> = mutable_indices
+            .iter()
+            .enumerate()
+            .map(|(j, &kidx)| {
+                (
+                    manifest[kidx].key,
+                    [0x02; 32],
+                    5000 + step * 10 + j as u64,
+                    false,
+                    9,
+                    payloads[j].as_slice(),
+                    slot * 100 + j as u64,
+                    None,
+                )
+            })
+            .collect();
+        complete_bank_events(
+            &producer,
+            slot,
+            slot,
+            parent_slot,
+            [(slot & 0xff) as u8; 32],
+            [(parent_slot & 0xff) as u8; 32],
+            &extras,
+            0,
+            0,
+            false,
+            now_ns(),
+        );
+    }
+    producer.flush().expect("flush all descendants");
+
+    let snap = producer.control_snapshot().expect("ctrl snapshot");
+    assert_eq!(snap.state, Some(ControlState::Ready));
+    assert_eq!(snap.latest_generation, 1 + NUM_DESCENDANTS);
+
+    // Verify last descendant page decodes cleanly, has expected mutations, and re-encodes
+    // byte-identically via the independent reference `VerifiedPublication::verify`.
+    let last_gen = 1 + NUM_DESCENDANTS;
+    let last_raw = read_generation_bytes(&producer, 1, last_gen);
+    let last_page = PublicationCodec::decode(&last_raw).expect("decode last descendant");
+    assert_eq!(last_page.identity().generation, last_gen);
+    assert_eq!(last_page.manifest().len(), NUM_KEYS);
+    assert_eq!(last_page.baselines().len(), NUM_BATCHES);
+    assert_eq!(last_page.clock().slot, 99 + NUM_DESCENDANTS);
+    assert_eq!(
+        last_page.completion().distinct_changed_keys,
+        (CHANGED_KEYS_PER_DESC + 1) as u64
+    );
+
+    // Re-encode the last descendant through PublicationInputs and assert byte equality.
+    let mut delta_accounts = Vec::with_capacity(CHANGED_KEYS_PER_DESC + 1);
+    for (idx, kc) in last_page.key_counts().iter().enumerate() {
+        if kc.admitted > 0 {
+            let mut acc = last_page.accounts()[idx].clone();
+            acc.record.data_offset = 0;
+            delta_accounts.push(acc);
+        }
+    }
+    let comp = last_page.completion();
+    let facts = CompletionFacts {
+        kind: CompletionKind::Descendant,
+        account_fence_seq: comp.account_fence_seq,
+        signed_callbacks: comp.signed_callbacks,
+        null_callbacks: comp.null_callbacks,
+        expected_transactions: comp.expected_transactions,
+        observed_transactions: comp.observed_transactions,
+        expected_entries: comp.expected_entries,
+        observed_entries: comp.observed_entries,
+        first_account_seq: comp.first_account_seq,
+        last_account_seq: comp.last_account_seq,
+        duplicate_account_callbacks: comp.duplicate_account_callbacks,
+        parent_publication_id: comp.parent_publication_id,
+        account_events_digest: comp.account_events_digest,
+        transactions_digest: comp.transactions_digest,
+        entries_digest: comp.entries_digest,
+        first_account_mono_ns: comp.first_account_mono_ns,
+        last_account_mono_ns: comp.last_account_mono_ns,
+        seal_mono_ns: comp.seal_mono_ns,
+    };
+    let vc = VerifiedCompletion::verify(
+        &facts,
+        last_page.bank(),
+        last_page.manifest(),
+        last_page.key_counts(),
+        &delta_accounts,
+        last_page.limits(),
+    )
+    .expect("re-verify last completion");
+    let vp = VerifiedPublication::verify(PublicationInputs {
+        generation: last_page.identity().generation,
+        source: *last_page.source(),
+        coverage_epoch: last_page.coverage().coverage_epoch,
+        activation_slot_exclusive: last_page.coverage().activation_slot_exclusive,
+        activation_seq: last_page.coverage().activation_seq,
+        registration_request_id: last_page.coverage().registration_request_id,
+        coverage_flags: COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
+        anchor_slot: last_page.coverage().anchor_slot,
+        anchor_bank_id: last_page.coverage().anchor_bank_id,
+        anchor_last_blockhash: last_page.coverage().anchor_last_blockhash,
+        limits: *last_page.limits(),
+        bank: *last_page.bank(),
+        completion: vc,
+        manifest: last_page.manifest().to_vec(),
+        accounts: last_page.accounts().to_vec(),
+        key_counts: last_page.key_counts().to_vec(),
+        baselines: last_page.baselines().to_vec(),
+        path_proof: None,
+        published_mono_ns: last_page.publication().published_mono_ns,
+        publish_ingress_high_seq: last_page.publication().publish_ingress_high_seq,
+        revocation_epoch: last_page.publication().revocation_epoch,
+    })
+    .expect("re-encode last descendant");
+    let prep = PublicationWriter::verify_and_prepare(vp).expect("prepare last descendant");
+    assert_eq!(
+        prep.as_bytes(),
+        last_raw.as_slice(),
+        "last descendant must be byte-identical to reference PublicationInputs re-encode"
+    );
+
+    // Collect and validate all C9 timing records, then print summary (no wall-clock assertions).
+    let mut records = Vec::new();
+    while let Ok(rec) = sink_rx.try_recv() {
+        records.push(rec);
+    }
+    assert_eq!(records.len(), (1 + NUM_DESCENDANTS) as usize);
+
+    let mut desc_total_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
+    let mut desc_verify_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
+    let mut desc_write_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
+    let mut desc_acl_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
+    let mut boot_total_ms = 0.0f64;
+
+    for (idx, rec) in records.iter().enumerate() {
+        let t_begin = rec.t_begin.expect("t_begin");
+        let t_comp = rec.t_completion_verified.expect("t_completion_verified");
+        let t_enc = rec.t_encoded.expect("t_encoded");
+        let t_file = rec.t_file_done.expect("t_file_done");
+        let t_acl = rec.t_acl_done.expect("t_acl_done");
+        let t_rel_b = rec.t_release_before.expect("t_release_before");
+        let t_rel_a = rec.t_release_after.expect("t_release_after");
+        assert!(
+            t_begin <= t_comp
+                && t_comp <= t_enc
+                && t_enc <= t_file
+                && t_file <= t_acl
+                && t_acl <= t_rel_b
+                && t_rel_b <= t_rel_a,
+            "non-monotonic timing at gen {}: {rec}",
+            rec.generation
+        );
+        if idx == 0 {
+            assert_eq!(rec.completion_kind, CompletionKind::BootstrapRoot);
+            boot_total_ms = (t_rel_a - t_begin) as f64 / 1_000_000.0;
+        } else {
+            assert_eq!(rec.completion_kind, CompletionKind::Descendant);
+            desc_total_ns.push(t_rel_a - t_begin);
+            desc_verify_ns.push(t_enc - t_comp);
+            desc_write_ns.push(t_file - t_enc);
+            desc_acl_ns.push(t_acl - t_file);
+        }
+    }
+
+    let last_rec = records.last().expect("last timing record");
+    eprintln!(
+        "[C9-LARGE-MANIFEST-SUMMARY] keys={NUM_KEYS} batches={NUM_BATCHES} descendants={NUM_DESCENDANTS} \
+         file_len={} scratch_est={} boot_total_ms={:.2} \
+         desc_total_ms(p50={:.2},p95={:.2},max={:.2}) \
+         desc_verify_ms(p50={:.2},p95={:.2},max={:.2}) \
+         desc_write_ms(p50={:.2},p95={:.2},max={:.2}) \
+         desc_acl_ms(p50={:.2},p95={:.2},max={:.2})",
+        last_rec.file_len,
+        last_rec.scratch_est_bytes,
+        boot_total_ms,
+        nearest_rank_ms(&desc_total_ns, 0.50),
+        nearest_rank_ms(&desc_total_ns, 0.95),
+        nearest_rank_ms(&desc_total_ns, 1.00),
+        nearest_rank_ms(&desc_verify_ns, 0.50),
+        nearest_rank_ms(&desc_verify_ns, 0.95),
+        nearest_rank_ms(&desc_verify_ns, 1.00),
+        nearest_rank_ms(&desc_write_ns, 0.50),
+        nearest_rank_ms(&desc_write_ns, 0.95),
+        nearest_rank_ms(&desc_write_ns, 1.00),
+        nearest_rank_ms(&desc_acl_ns, 0.50),
+        nearest_rank_ms(&desc_acl_ns, 0.95),
+        nearest_rank_ms(&desc_acl_ns, 1.00),
+    );
+}
