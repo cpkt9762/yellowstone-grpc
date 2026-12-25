@@ -4516,7 +4516,9 @@ fn p1_05_revocation_ordering_pending_descendants_and_multilevel_ancestor() {
         );
     }
 
-    // Case B: ClearedBank retires not only completed banks but ALL pending descendants.
+    // Case B (updated for P1-01): ClearedBank retires completed banks AND pending descendants
+    // whose parent linkage is proven by a unique matching BlockMeta hash (never by weak
+    // "no other bank currently observed at slot" inference on CreatedBank-only pending children).
     {
         let td = TestDir::new("p105-pending-descendants");
         let producer = start_producer(
@@ -4529,19 +4531,60 @@ fn p1_05_revocation_ordering_pending_descendants_and_multilevel_ancestor() {
         );
         let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
 
-        // Build an unpublished pending chain: 101 (pending) -> 102 (pending) -> 103 (pending).
+        let t0 = now_ns() + 30_000;
+        let hash_501 = [0x51; 32];
+        let hash_502 = [0x52; 32];
+        let hash_503 = [0x53; 32];
+
+        // Build an unpublished hash-proven pending chain: 501 -> 502 -> 503.
         producer
-            .on_created_bank(101, 501, Some(100), now_ns() + 30_000)
+            .on_created_bank(101, 501, Some(100), t0)
             .expect("cb 101");
         producer
-            .on_created_bank(102, 502, Some(101), now_ns() + 30_010)
+            .close_accounts(BankMeta {
+                slot: 101,
+                bank_id: 501,
+                parent_slot: 100,
+                last_blockhash: hash_501,
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 5,
+            })
+            .expect("meta 501");
+        producer
+            .on_created_bank(102, 502, Some(101), t0 + 10)
             .expect("cb 102");
         producer
-            .on_created_bank(103, 503, Some(102), now_ns() + 30_020)
+            .close_accounts(BankMeta {
+                slot: 102,
+                bank_id: 502,
+                parent_slot: 101,
+                last_blockhash: hash_502,
+                parent_last_blockhash: hash_501,
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 15,
+            })
+            .expect("meta 502");
+        producer
+            .on_created_bank(103, 503, Some(102), t0 + 20)
             .expect("cb 103");
+        producer
+            .close_accounts(BankMeta {
+                slot: 103,
+                bank_id: 503,
+                parent_slot: 102,
+                last_blockhash: hash_503,
+                parent_last_blockhash: hash_502,
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 25,
+            })
+            .expect("meta 503");
         producer.flush().expect("flush pending chain");
 
-        // Clear root of unpublished chain (101, 501) -> all pending descendants 502 and 503 must retire!
+        // Clear root of unpublished chain (101, 501) -> hash-proven pending descendants 502 and 503 retire.
         producer.on_cleared_bank(101, 501).expect("clear 501");
         producer.flush().expect("flush clear");
 
@@ -4552,7 +4595,7 @@ fn p1_05_revocation_ordering_pending_descendants_and_multilevel_ancestor() {
                 .expect("epoch");
             assert!(
                 st.target_retired,
-                "pending descendant {key:?} must be retired when ancestor is cleared"
+                "hash-proven pending descendant {key:?} must be retired when ancestor is cleared"
             );
             assert_eq!(st.pending_count, 0);
         }
@@ -10788,4 +10831,259 @@ fn rw2_p0_02_l101_completes_before_w102_edge_provable_must_not_publish() {
     assert_eq!(snap2.state, Some(ControlState::Ready));
     assert_eq!(snap2.latest_generation, 2);
     assert_eq!(read_generation_page(&producer, ep.coverage_epoch, 2).bank().slot, 102);
+}
+
+#[test]
+fn rw2_p1_01_cleared_keeps_ambiguous_child_for_late_replacement_and_times_out_if_unresolved() {
+    // Subcase A: Cleared(101, 501) before replacement (101, 601) arrives must NOT retire an
+    // ambiguous pending child (102, 602) that only has CreatedBank(parent=101); once replacement
+    // (101, 601) arrives late, both (101, 601) and (102, 602) complete and publish cleanly.
+    {
+        let td = TestDir::new("rw2-p1-01-cleared-late-replacement");
+        let producer = start_producer(
+            &td,
+            138,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("ep");
+        let t0 = now_ns() + 50_000;
+
+        let hash_501 = [0x51; 32];
+        let hash_601 = [0x61; 32];
+        let hash_602 = [0x62; 32];
+
+        // Cleared candidate (101, 501) with hash_501 + its hash-proven child (102, 502).
+        producer
+            .on_created_bank(101, 501, Some(100), t0)
+            .expect("cb 501");
+        producer
+            .close_accounts(BankMeta {
+                slot: 101,
+                bank_id: 501,
+                parent_slot: 100,
+                last_blockhash: hash_501,
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 10,
+            })
+            .expect("meta 501");
+        producer
+            .on_created_bank(102, 502, Some(101), t0 + 20)
+            .expect("cb 502");
+        producer
+            .close_accounts(BankMeta {
+                slot: 102,
+                bank_id: 502,
+                parent_slot: 101,
+                last_blockhash: [0x52; 32],
+                parent_last_blockhash: hash_501,
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 30,
+            })
+            .expect("meta 502");
+
+        // Ambiguous pending child (102, 602): only CreatedBank(parent=101), NO BlockMeta yet.
+        // Its real parent (101, 601) has NOT been observed yet!
+        producer
+            .on_created_bank(102, 602, Some(101), t0 + 40)
+            .expect("cb 602");
+        producer.flush().expect("flush before clear");
+
+        // Clear (101, 501) while NO other bank at slot 101 is observed yet.
+        producer.on_cleared_bank(101, 501).expect("clear 501");
+        producer.flush().expect("flush clear");
+
+        let st_501 = producer
+            .query_bank_status((101, 501))
+            .expect("q 501")
+            .expect("ep");
+        let st_502 = producer
+            .query_bank_status((102, 502))
+            .expect("q 502")
+            .expect("ep");
+        let st_602 = producer
+            .query_bank_status((102, 602))
+            .expect("q 602")
+            .expect("ep");
+        assert!(st_501.target_retired, "cleared bank 501 must retire");
+        assert!(st_502.target_retired, "hash-proven child 502 must retire");
+        assert!(
+            !st_602.target_retired,
+            "ambiguous child 602 without parent hash must NOT be retired before replacement arrives"
+        );
+        assert_eq!(st_602.pending_count, 1);
+
+        // Now replacement (101, 601) arrives late and completes -> publishes as gen 2!
+        complete_bank_events(
+            &producer,
+            101,
+            601,
+            100,
+            hash_601,
+            [100u8; 32],
+            &[],
+            0,
+            0,
+            false,
+            t0 + 100,
+        );
+        // Now (102, 602) receives its remaining events referencing replacement hash_601 -> gen 3!
+        feed_four_sysvars(&producer, 102, 602, t0 + 200);
+        producer
+            .close_accounts(BankMeta {
+                slot: 102,
+                bank_id: 602,
+                parent_slot: 101,
+                last_blockhash: hash_602,
+                parent_last_blockhash: hash_601,
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 210,
+            })
+            .expect("meta 602");
+        producer
+            .on_processed(102, 602, Some(101), t0 + 220)
+            .expect("proc 602");
+        producer
+            .on_reconstructed(ReconstructionReceipt {
+                slot: 102,
+                bank_id: 602,
+                parent_slot: 101,
+                sysvar_mask: 0x0f,
+                footer_required: false,
+                footer_present: false,
+                tx_count: 0,
+                entry_count: 0,
+                blockmeta_digest: hash_block_meta_fields(102, 602, 101, hash_602, hash_601, 0, 0),
+                footer_digest: [0u8; 32],
+            })
+            .expect("receipt 602");
+        producer.flush().expect("flush 602");
+
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Ready));
+        assert_eq!(snap.fatal_code, 0);
+        assert_eq!(snap.latest_generation, 3);
+        let gen2 = read_generation_page(&producer, ep.coverage_epoch, 2);
+        let gen3 = read_generation_page(&producer, ep.coverage_epoch, 3);
+        assert_eq!((gen2.bank().slot, gen2.bank().bank_id), (101, 601));
+        assert_eq!((gen3.bank().slot, gen3.bank().bank_id), (102, 602));
+        assert_eq!(gen3.bank().parent_bank_id, 601);
+    }
+
+    // Subcase B: Ambiguous child without replacement hits normal 15s CompletionTimeout.
+    {
+        let td = TestDir::new("rw2-p1-01-cleared-ambiguous-timeout");
+        let producer = start_producer(
+            &td,
+            139,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let t0 = now_ns() + 50_000;
+
+        producer
+            .on_created_bank(101, 501, Some(100), t0)
+            .expect("cb 501");
+        producer
+            .on_created_bank(102, 502, Some(101), t0 + 10)
+            .expect("cb 502");
+        producer.flush().expect("flush");
+
+        producer.on_cleared_bank(101, 501).expect("clear 501");
+        producer.flush().expect("flush clear");
+
+        let st_502 = producer
+            .query_bank_status((102, 502))
+            .expect("q 502")
+            .expect("ep");
+        assert!(!st_502.target_retired && st_502.pending_count == 1);
+
+        producer
+            .tick_deadlines_at(t0 + 10 + 15_000_000_000)
+            .expect("tick 15s");
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::CompletionTimeout.code());
+    }
+}
+
+#[test]
+fn rw2_p1_01_confirmed_to_rooted_then_contradictory_blockmeta_fails_closed() {
+    // Case A: Confirmed(Some(100)) -> Rooted(None) promotes parent_slot=Some(100) into RootRecord,
+    // then contradictory BlockMeta(parent_slot=101) arrives -> must fail closed (SourceConflict).
+    for (tag, rooted_parent) in [
+        ("rooted-explicit-parent", Some(100u64)),
+        ("rooted-none-inherits-confirmed", None),
+    ] {
+        let td = TestDir::new(&format!("rw2-p1-01-conf-root-meta-{tag}"));
+        let producer = start_producer(
+            &td,
+            140,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("ep");
+        let t0 = now_ns() + 50_000;
+
+        producer
+            .on_confirmed(102, 1020, Some(100), t0)
+            .expect("confirmed 102 parent=100");
+        producer
+            .on_rooted(102, 1020, rooted_parent, t0 + 100)
+            .expect("rooted 102");
+        producer.flush().expect("flush rooted");
+        assert!(!ep.is_revoked());
+
+        // Now deliver contradictory BlockMeta claiming parent_slot = 101 (even if CreatedBank,
+        // Processed, and Receipt also claim 101!).
+        let _ = producer.on_created_bank(102, 1020, Some(101), t0 + 200);
+        feed_four_sysvars(&producer, 102, 1020, t0 + 210);
+        let _ = producer.close_accounts(BankMeta {
+            slot: 102,
+            bank_id: 1020,
+            parent_slot: 101,
+            last_blockhash: [0x22; 32],
+            parent_last_blockhash: [0x11; 32],
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: t0 + 220,
+        });
+        let _ = producer.on_processed(102, 1020, Some(101), t0 + 230);
+        let _ = producer.on_reconstructed(ReconstructionReceipt {
+            slot: 102,
+            bank_id: 1020,
+            parent_slot: 101,
+            sysvar_mask: 0x0f,
+            footer_required: false,
+            footer_present: false,
+            tx_count: 0,
+            entry_count: 0,
+            blockmeta_digest: hash_block_meta_fields(102, 1020, 101, [0x22; 32], [0x11; 32], 0, 0),
+            footer_digest: [0u8; 32],
+        });
+        producer.flush().expect("flush contradictory blockmeta");
+
+        assert!(
+            ep.is_revoked(),
+            "{tag}: Confirmed -> Rooted -> contradictory BlockMeta must fail closed"
+        );
+        assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").latest_generation,
+            1
+        );
+    }
 }
