@@ -12671,3 +12671,100 @@ fn rev_rw3_confirmed_excludes_higher_sibling(#[case] case: N002HigherSiblingCase
         }
     }
 }
+
+#[cfg(feature = "lsb-test-hooks")]
+#[rstest::rstest]
+#[case::set_nonblocking(
+    yellowstone_grpc_geyser::publication::protocol::IpcStartupFaultForTest::FailSetNonblocking
+)]
+#[case::accept_thread_spawn(
+    yellowstone_grpc_geyser::publication::protocol::IpcStartupFaultForTest::FailAcceptThreadSpawn
+)]
+fn rev_rw3_socket_cleanup_after_bind(
+    #[case] fault: yellowstone_grpc_geyser::publication::protocol::IpcStartupFaultForTest,
+) {
+    use yellowstone_grpc_geyser::publication::protocol::inject_ipc_startup_fault_for_test;
+
+    let tag = format!("rev-rw3-n1-09-{fault:?}");
+    let td = TestDir::new(&tag);
+
+    let make_cfg = |seed: u8| PublicationRegistryConfig {
+        data_root: td.data_root(),
+        consumer_uid: current_euid(),
+        source: make_source(seed),
+        configured_limits: Limits::hard_limits(),
+        extra_caps: ExtraBudgetCaps::hard_caps(),
+    };
+
+    // 1. Inject post-bind startup failure; producer start must fail AND remove the bound socket.
+    inject_ipc_startup_fault_for_test(&td.sock_path, fault);
+    let err = PublicationProducer::start(
+        make_cfg(149),
+        Some(td.sock_path.clone()),
+        ProducerTimingConfig::default(),
+    )
+    .expect_err("injected post-bind startup fault must fail start()");
+    assert!(
+        matches!(err, PublicationError::Io(_)),
+        "expected Io error for {fault:?}, got {err:?}"
+    );
+    assert!(
+        !td.sock_path.exists(),
+        "post-bind startup fault ({fault:?}) must not leave control socket behind"
+    );
+
+    // 2. Starting again on the exact same control socket path must succeed cleanly.
+    let producer = PublicationProducer::start(
+        make_cfg(150),
+        Some(td.sock_path.clone()),
+        ProducerTimingConfig::default(),
+    )
+    .expect("retry start() on same socket path must succeed after cleanup");
+    assert!(td.sock_path.exists());
+
+    let mut client = IpcControlClient::connect(&td.sock_path, std::time::Duration::from_secs(2))
+        .expect("connect ipc client after restart");
+    let (src, _limits) = client.hello().expect("ipc hello after restart");
+    assert_eq!(src.genesis_hash, make_source(150).genesis_hash);
+    drop(client);
+
+    producer.shutdown();
+    assert!(!td.sock_path.exists());
+}
+
+#[cfg(feature = "lsb-test-hooks")]
+#[rstest::rstest]
+fn rev_rw3_socket_cleanup_after_bind_preserves_replaced_inode() {
+    use yellowstone_grpc_geyser::publication::protocol::{
+        inject_ipc_startup_fault_for_test, IpcStartupFaultForTest,
+    };
+
+    let td = TestDir::new("rev-rw3-n1-09-inode-protect");
+    let cfg = PublicationRegistryConfig {
+        data_root: td.data_root(),
+        consumer_uid: current_euid(),
+        source: make_source(151),
+        configured_limits: Limits::hard_limits(),
+        extra_caps: ExtraBudgetCaps::hard_caps(),
+    };
+
+    inject_ipc_startup_fault_for_test(
+        &td.sock_path,
+        IpcStartupFaultForTest::ReplacePathAndFailSetNonblocking,
+    );
+    let err = PublicationProducer::start(
+        cfg,
+        Some(td.sock_path.clone()),
+        ProducerTimingConfig::default(),
+    )
+    .expect_err("injected fault must fail start()");
+    assert!(matches!(err, PublicationError::Io(_)));
+
+    // Guard must NOT unlink a path whose inode/type no longer matches the socket we bound.
+    assert!(
+        td.sock_path.exists(),
+        "cleanup guard must preserve path when inode/type changed after bind"
+    );
+    let contents = fs::read(&td.sock_path).expect("read replaced sentinel");
+    assert_eq!(contents, b"different-inode-sentinel");
+}

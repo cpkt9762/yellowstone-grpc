@@ -4,10 +4,15 @@
 //! raw budget accounting, and owner vs. reader session isolation.
 
 use std::cell::Cell;
+#[cfg(any(test, feature = "lsb-test-hooks"))]
+use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "lsb-test-hooks"))]
+use std::sync::{LazyLock, Mutex};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Weak,
@@ -157,8 +162,95 @@ impl IpcBackend for RegistryOnlyBackend {
 }
 
 /// Local Unix `SOCK_STREAM` server serving all 9 LS-B IPC opcodes (§2.2.2).
+/// Deterministic post-bind startup faults for N1-09 testing (compiled only under `test` or
+/// `lsb-test-hooks`, scoped by exact socket path so parallel tests never interfere).
+#[cfg(any(test, feature = "lsb-test-hooks"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcStartupFaultForTest {
+    FailSetNonblocking,
+    FailAcceptThreadSpawn,
+    ReplacePathAndFailSetNonblocking,
+}
+
+#[cfg(any(test, feature = "lsb-test-hooks"))]
+static IPC_STARTUP_FAULTS: LazyLock<Mutex<HashMap<PathBuf, IpcStartupFaultForTest>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Registers a one-shot post-bind startup fault for `socket_path` (N1-09 test hook).
+#[cfg(any(test, feature = "lsb-test-hooks"))]
+pub fn inject_ipc_startup_fault_for_test(socket_path: &Path, fault: IpcStartupFaultForTest) {
+    if let Ok(mut map) = IPC_STARTUP_FAULTS.lock() {
+        map.insert(socket_path.to_path_buf(), fault);
+    }
+}
+
+#[cfg(any(test, feature = "lsb-test-hooks"))]
+fn take_ipc_startup_fault_for_test(socket_path: &Path) -> Option<IpcStartupFaultForTest> {
+    IPC_STARTUP_FAULTS
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(socket_path))
+}
+
+/// Removes `path` only when `lstat` confirms it is still a non-symlink Unix socket whose
+/// `(st_dev, st_ino)` matches `expected_identity` captured immediately after `bind` (N1-09).
+fn remove_socket_if_matching_identity(path: &Path, expected_identity: Option<(u64, u64)>) {
+    let Some((expected_dev, expected_ino)) = expected_identity else {
+        return;
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return;
+    }
+    if meta.dev() == expected_dev && meta.ino() == expected_ino {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// RAII socket cleanup guard armed immediately after `UnixListener::bind` succeeds and disarmed
+/// only once [`PublicationIpcServer`] is fully constructed and owned (N1-09).
+struct BoundSocketCleanupGuard {
+    socket_path: PathBuf,
+    expected_identity: Option<(u64, u64)>,
+    armed: bool,
+}
+
+impl BoundSocketCleanupGuard {
+    const fn unarmed(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            expected_identity: None,
+            armed: false,
+        }
+    }
+
+    fn arm_after_bind(&mut self) {
+        self.expected_identity = fs::symlink_metadata(&self.socket_path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.file_type().is_socket())
+            .map(|m| (m.dev(), m.ino()));
+        self.armed = true;
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BoundSocketCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        remove_socket_if_matching_identity(&self.socket_path, self.expected_identity);
+    }
+}
+
 pub struct PublicationIpcServer {
     socket_path: PathBuf,
+    socket_identity: Option<(u64, u64)>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -197,19 +289,49 @@ impl PublicationIpcServer {
             });
         }
 
+        // Declare cleanup guard BEFORE `listener` so `listener` drops (closing its fd) before
+        // `socket_guard` unlinks the path on any post-bind startup error (N1-09).
+        let mut socket_guard = BoundSocketCleanupGuard::unarmed(socket_path.clone());
         let listener = UnixListener::bind(&socket_path)?;
-        if let Err(err) = set_socket_permissions(&socket_path, consumer_uid) {
-            drop(listener);
-            if !matches!(err, PublicationError::UnsafePath { .. }) {
+        socket_guard.arm_after_bind();
+        let socket_identity = socket_guard.expected_identity;
+
+        set_socket_permissions(&socket_path, consumer_uid)?;
+
+        #[cfg(any(test, feature = "lsb-test-hooks"))]
+        let injected_fault = take_ipc_startup_fault_for_test(&socket_path);
+        #[cfg(any(test, feature = "lsb-test-hooks"))]
+        if matches!(
+            injected_fault,
+            Some(
+                IpcStartupFaultForTest::FailSetNonblocking
+                    | IpcStartupFaultForTest::ReplacePathAndFailSetNonblocking
+            )
+        ) {
+            if matches!(
+                injected_fault,
+                Some(IpcStartupFaultForTest::ReplacePathAndFailSetNonblocking)
+            ) {
                 let _ = fs::remove_file(&socket_path);
+                let _ = fs::write(&socket_path, b"different-inode-sentinel");
             }
-            return Err(err);
+            return Err(std::io::Error::other("injected set_nonblocking failure").into());
         }
+
         listener.set_nonblocking(true)?;
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = Arc::clone(&shutdown);
         let socket_path_for_thread = socket_path.clone();
+
+        #[cfg(any(test, feature = "lsb-test-hooks"))]
+        if matches!(
+            injected_fault,
+            Some(IpcStartupFaultForTest::FailAcceptThreadSpawn)
+        ) {
+            return Err(std::io::Error::other("injected accept thread spawn failure").into());
+        }
+
         let accept_thread = thread::Builder::new()
             .name("solLsbIpcAccept".to_owned())
             .spawn(move || {
@@ -251,14 +373,17 @@ impl PublicationIpcServer {
                 for worker in workers {
                     let _ = worker.join();
                 }
-                let _ = fs::remove_file(&socket_path_for_thread);
+                remove_socket_if_matching_identity(&socket_path_for_thread, socket_identity);
             })?;
 
-        Ok(Self {
+        let server = Self {
             socket_path,
+            socket_identity,
             shutdown,
             accept_thread: Some(accept_thread),
-        })
+        };
+        socket_guard.disarm();
+        Ok(server)
     }
 
     #[must_use]
@@ -275,7 +400,7 @@ impl PublicationIpcServer {
                     let _ = handle.join();
                 }
             }
-            let _ = fs::remove_file(&self.socket_path);
+            remove_socket_if_matching_identity(&self.socket_path, self.socket_identity);
         }
     }
 }
