@@ -150,7 +150,7 @@ impl PublicationStartupGuard {
         Self(producer)
     }
 
-    fn as_ref(&self) -> Option<&Arc<crate::publication::PublicationProducer>> {
+    const fn as_ref(&self) -> Option<&Arc<crate::publication::PublicationProducer>> {
         self.0.as_ref()
     }
 

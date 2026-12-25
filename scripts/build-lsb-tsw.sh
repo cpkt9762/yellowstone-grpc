@@ -46,7 +46,7 @@ import re, sys
 
 dyn_syms = sys.argv[1]
 row_re = re.compile(
-    r"^\s*\d+:\s+[0-9a-fA-F]+\s+(?:0x[0-9a-fA-F]+|\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+.*)?$"
+    r"^\s*(?:\d+:\s+)?[0-9a-fA-F]+\s+(?:0x[0-9a-fA-F]+|\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+.*)?$"
 )
 matches = []
 for line in dyn_syms.splitlines():
@@ -604,7 +604,7 @@ echo "${ELF_HDR}" | grep -q "Type:[[:space:]]*DYN" || { echo "error: not DYN sha
 
 # Verify Agave Geyser plugin entry symbol strictly in dynamic symbol table (P2-04):
 # exact name `_create_plugin`, defined section (not UND), GLOBAL, DEFAULT visibility, FUNC.
-DYN_SYMS_OUT="$("${LLVM_READELF_BIN}" --wide --dyn-syms "${OUT_SO}")"
+DYN_SYMS_OUT="$("${LLVM_READELF_BIN}" --dyn-syms --wide "${OUT_SO}")"
 verify_create_plugin_dyn_sym "${DYN_SYMS_OUT}"
 
 # Verify NEEDED entries have no host macOS libraries or absolute paths.

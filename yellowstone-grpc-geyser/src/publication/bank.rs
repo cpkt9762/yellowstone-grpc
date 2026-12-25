@@ -1083,7 +1083,7 @@ impl BankManager {
             {
                 return Err(self.fail_epoch(
                     Invalidation::SourceConflict,
-                    "confirmed_parent_slot_mismatch_with_callback",
+                    "confirmed_bank_parent_slot_conflict",
                 ));
             }
         }

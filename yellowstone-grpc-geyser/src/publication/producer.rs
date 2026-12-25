@@ -170,14 +170,22 @@ impl fmt::Display for PublicationTimingRecord {
 }
 
 #[cfg(any(test, feature = "lsb-test-hooks"))]
-#[derive(Default)]
 struct TimingSink(Option<Sender<PublicationTimingRecord>>);
 
 #[cfg(not(any(test, feature = "lsb-test-hooks")))]
-#[derive(Default)]
 struct TimingSink;
 
 impl TimingSink {
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    const fn new() -> Self {
+        Self(None)
+    }
+
+    #[cfg(not(any(test, feature = "lsb-test-hooks")))]
+    const fn new() -> Self {
+        Self
+    }
+
     fn emit(&self, record: &PublicationTimingRecord) {
         log::info!(target: "lsb_pub_timing", "{record}");
         #[cfg(any(test, feature = "lsb-test-hooks"))]
@@ -1039,7 +1047,7 @@ fn run_producer_worker(
 ) {
     let mut state: Option<WorkerEpochState> = None;
     let mut ancestry_ledger = SourceAncestryLedger::with_loss_state(ancestry_loss);
-    let mut timing_sink = TimingSink::default();
+    let mut timing_sink = TimingSink::new();
     // Keep the default 20 ms idle select timeout for production (100 ms heartbeat interval),
     // while scaling down for shorter test intervals so idle waits do not outpace the interval.
     let idle_select_timeout =

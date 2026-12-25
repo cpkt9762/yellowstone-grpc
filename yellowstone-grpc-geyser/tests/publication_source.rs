@@ -7354,6 +7354,18 @@ fn heartbeat_stays_fresh_during_synthetic_intake_burst_and_preserves_p1_05() {
         .expect("commit synthetic intake burst account");
     }
     producer
+        .close_accounts(BankMeta {
+            slot: 102,
+            bank_id: 102,
+            parent_slot: 101,
+            last_blockhash: [102u8; 32],
+            parent_last_blockhash: [101u8; 32],
+            executed_transaction_count: 0,
+            entries_count: 0,
+            callback_mono_ns: t0 + 20_000,
+        })
+        .expect("blockmeta bank 102 proving parent hash [101u8; 32]");
+    producer
         .on_cleared_bank(101, 101)
         .expect("enqueue ClearedBank(101, 101) at tail of intake burst");
     producer
@@ -10315,17 +10327,17 @@ fn rw2_p0_01_bootstrap_revocation_during_pre_release_barrier(
 #[derive(Debug, Clone, Copy)]
 enum P002ArrivalOrder {
     /// Confirmed(None) arrives AFTER W's BlockMeta and Processed (W completed).
-    ConfirmedAfterBlockMetaAndProcessed,
+    AfterBlockMetaAndProcessed,
     /// Confirmed(None) arrives BEFORE W's Processed and BlockMeta (Processed -> BlockMeta).
-    ConfirmedBeforeProcessedThenBlockMeta,
+    BeforeProcessedThenBlockMeta,
     /// Confirmed(None) arrives BEFORE W's BlockMeta and Processed (BlockMeta -> Processed).
-    ConfirmedBeforeBlockMetaThenProcessed,
+    BeforeBlockMetaThenProcessed,
 }
 
 #[rstest::rstest]
-#[case::confirmed_after(P002ArrivalOrder::ConfirmedAfterBlockMetaAndProcessed)]
-#[case::confirmed_before_proc_then_meta(P002ArrivalOrder::ConfirmedBeforeProcessedThenBlockMeta)]
-#[case::confirmed_before_meta_then_proc(P002ArrivalOrder::ConfirmedBeforeBlockMetaThenProcessed)]
+#[case::confirmed_after(P002ArrivalOrder::AfterBlockMetaAndProcessed)]
+#[case::confirmed_before_proc_then_meta(P002ArrivalOrder::BeforeProcessedThenBlockMeta)]
+#[case::confirmed_before_meta_then_proc(P002ArrivalOrder::BeforeBlockMetaThenProcessed)]
 fn rw2_p0_02_confirmed_none_validates_parent_from_blockmeta_and_retires_skipped_loser(
     #[case] order: P002ArrivalOrder,
 ) {
@@ -10383,7 +10395,7 @@ fn rw2_p0_02_confirmed_none_validates_parent_from_blockmeta_and_retires_skipped_
     };
 
     match order {
-        P002ArrivalOrder::ConfirmedAfterBlockMetaAndProcessed => {
+        P002ArrivalOrder::AfterBlockMetaAndProcessed => {
             complete_bank_events(
                 &producer,
                 102,
@@ -10410,7 +10422,7 @@ fn rw2_p0_02_confirmed_none_validates_parent_from_blockmeta_and_retires_skipped_
                 .expect("confirmed W None");
             producer.flush().expect("flush confirmed W None");
         }
-        P002ArrivalOrder::ConfirmedBeforeProcessedThenBlockMeta => {
+        P002ArrivalOrder::BeforeProcessedThenBlockMeta => {
             // Confirmed(None) arrives first -> missing BlockMeta, must stay pending.
             producer
                 .on_confirmed(102, 1020, None, t0 + 8_000)
@@ -10438,7 +10450,7 @@ fn rw2_p0_02_confirmed_none_validates_parent_from_blockmeta_and_retires_skipped_
             producer.close_accounts(w_meta).expect("close W");
             producer.flush().expect("flush blockmeta W");
         }
-        P002ArrivalOrder::ConfirmedBeforeBlockMetaThenProcessed => {
+        P002ArrivalOrder::BeforeBlockMetaThenProcessed => {
             producer
                 .on_confirmed(102, 1020, None, t0 + 8_000)
                 .expect("early confirmed W None");
@@ -10470,7 +10482,7 @@ fn rw2_p0_02_confirmed_none_validates_parent_from_blockmeta_and_retires_skipped_
     assert!(st_d.target_retired && !st_d.target_completed, "D must retire");
 
     // Finish W if not yet completed, so W publishes as gen 2 (never L!).
-    if !matches!(order, P002ArrivalOrder::ConfirmedAfterBlockMetaAndProcessed) {
+    if !matches!(order, P002ArrivalOrder::AfterBlockMetaAndProcessed) {
         producer
             .on_reconstructed(ReconstructionReceipt {
                 slot: 102,
