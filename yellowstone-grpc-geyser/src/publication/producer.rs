@@ -1876,6 +1876,11 @@ fn try_publish_descendants(
             return published_any;
         }
         let child_key = children[0];
+        // N0-02: pre-publish check verifying `child_key` is still permitted under `head.bank_key`
+        // and not excluded by any validated Confirmed/Rooted authoritative sibling edge.
+        if !st.bank_mgr.check_can_publish_child(head.bank_key, child_key) {
+            return published_any;
+        }
         let Some(child_delta) = st.bank_mgr.completed(child_key) else {
             return published_any;
         };

@@ -12209,3 +12209,465 @@ fn rev_rw3_continuous_revocation_progress() {
         .expect("pin gen 2 after storm subsides");
     ep.release_pin(80, pin.pin_id).expect("release pin");
 }
+
+#[derive(Debug, Clone, Copy)]
+enum N002HigherSiblingCase {
+    X103CompletesFirst,
+    X103NeverCompletesWithBlockMeta,
+    X103NeverCompletesCreatedOnly,
+    X103ArrivesAfterW102,
+    W102PromotedToRooted,
+    W102DirectRootedNoConfirmed,
+    ReverseOrderX103PendingBeforeW102,
+    ReverseOrderX103PublishedBeforeW102ForkSuperseded,
+    ContradictorySecondConfirmedChildForkUnproven,
+}
+
+#[rstest::rstest]
+#[case::x103_completes_first(N002HigherSiblingCase::X103CompletesFirst)]
+#[case::x103_never_completes_blockmeta(N002HigherSiblingCase::X103NeverCompletesWithBlockMeta)]
+#[case::x103_never_completes_created_only(N002HigherSiblingCase::X103NeverCompletesCreatedOnly)]
+#[case::x103_arrives_after_w102(N002HigherSiblingCase::X103ArrivesAfterW102)]
+#[case::w102_promoted_to_rooted(N002HigherSiblingCase::W102PromotedToRooted)]
+#[case::w102_direct_rooted(N002HigherSiblingCase::W102DirectRootedNoConfirmed)]
+#[case::reverse_x103_pending(N002HigherSiblingCase::ReverseOrderX103PendingBeforeW102)]
+#[case::reverse_x103_published_superseded(
+    N002HigherSiblingCase::ReverseOrderX103PublishedBeforeW102ForkSuperseded
+)]
+#[case::contradictory_two_confirmed_children(
+    N002HigherSiblingCase::ContradictorySecondConfirmedChildForkUnproven
+)]
+fn rev_rw3_confirmed_excludes_higher_sibling(#[case] case: N002HigherSiblingCase) {
+    let tag = format!("rev-rw3-n0-02-{case:?}");
+    let td = TestDir::new(&tag);
+    let timing = ProducerTimingConfig {
+        completion_deadline_ns: 15_000_000_000,
+        fence_drain_deadline_ns: 1_000_000_000,
+        ..ProducerTimingConfig::default()
+    };
+    let producer = start_producer(
+        &td,
+        148,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        timing,
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+    let ep = producer.active_epoch().expect("active epoch");
+    let t0 = now_ns() + 30_000;
+
+    match case {
+        N002HigherSiblingCase::X103CompletesFirst => {
+            // W102 gets Confirmed(None) + BlockMeta proving H100->W102, but still lacks receipt.
+            producer
+                .on_confirmed(102, 1020, None, t0)
+                .expect("confirmed W102");
+            let receipt_w = feed_bank_events_without_receipt(
+                &producer,
+                102,
+                1020,
+                100,
+                [0x22; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                t0 + 1_000,
+            );
+            producer.flush().expect("flush W102 edge");
+
+            // Higher-slot sibling X103 (same parent H100) completes FIRST.
+            complete_bank_events(
+                &producer,
+                103,
+                1030,
+                100,
+                [0x33; 32],
+                [100u8; 32],
+                &[(
+                    [0x01; 32],
+                    [0x02; 32],
+                    88,
+                    true,
+                    9,
+                    &[0xde, 0xad],
+                    31,
+                    None,
+                )],
+                0,
+                0,
+                false,
+                t0 + 2_000,
+            );
+            producer.flush().expect("flush X103");
+
+            // X103 must NEVER be published and must be retired.
+            let snap = producer.control_snapshot().expect("ctrl");
+            assert_eq!(snap.state, Some(ControlState::Ready));
+            assert_eq!(
+                snap.latest_generation, 1,
+                "higher-slot sibling X103 must NEVER be published when H100->W102 is Confirmed"
+            );
+            let st_x = producer
+                .query_bank_status((103, 1030))
+                .expect("query X103")
+                .expect("ep");
+            assert!(st_x.target_retired && !st_x.target_completed);
+
+            // W102 completes later and publishes cleanly as gen 2.
+            producer
+                .on_reconstructed(receipt_w)
+                .expect("reconstructed W102");
+            producer.flush().expect("flush W102 publish");
+            let snap2 = producer.control_snapshot().expect("ctrl2");
+            assert_eq!(snap2.state, Some(ControlState::Ready));
+            assert_eq!(snap2.latest_generation, 2);
+            let page2 = read_generation_page(&producer, ep.coverage_epoch, 2);
+            assert_eq!(page2.bank().slot, 102);
+            assert_eq!(page2.bank().bank_id, 1020);
+        }
+
+        N002HigherSiblingCase::X103NeverCompletesWithBlockMeta
+        | N002HigherSiblingCase::X103NeverCompletesCreatedOnly => {
+            producer
+                .on_confirmed(102, 1020, None, t0)
+                .expect("confirmed W102");
+            let receipt_w = feed_bank_events_without_receipt(
+                &producer,
+                102,
+                1020,
+                100,
+                [0x22; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                t0 + 1_000,
+            );
+            producer.flush().expect("flush W102 edge");
+
+            if matches!(case, N002HigherSiblingCase::X103NeverCompletesWithBlockMeta) {
+                let _unused_receipt_x = feed_bank_events_without_receipt(
+                    &producer,
+                    103,
+                    1030,
+                    100,
+                    [0x33; 32],
+                    [100u8; 32],
+                    &[],
+                    0,
+                    0,
+                    t0 + 2_000,
+                );
+            } else {
+                producer
+                    .on_created_bank(103, 1030, Some(100), t0 + 2_000)
+                    .expect("created X103");
+            }
+            producer.flush().expect("flush incomplete X103");
+
+            // X103 must be retired immediately (not left pending to time out).
+            let st_x = producer
+                .query_bank_status((103, 1030))
+                .expect("query X103")
+                .expect("ep");
+            assert!(st_x.target_retired && !st_x.target_completed);
+
+            // Finish W102 so only X103 could have timed out.
+            producer
+                .on_reconstructed(receipt_w)
+                .expect("reconstructed W102");
+            producer.flush().expect("flush W102");
+            assert_eq!(
+                producer.control_snapshot().expect("ctrl").latest_generation,
+                2
+            );
+
+            // Advance clock past the 15s deadline -> NO CompletionTimeout!
+            producer
+                .tick_deadlines_at(t0 + 20_000_000_000)
+                .expect("tick past 15s deadline");
+            let snap = producer.control_snapshot().expect("ctrl after deadline");
+            assert_eq!(
+                snap.state,
+                Some(ControlState::Ready),
+                "excluded pending X103 must be retired and must NOT trigger CompletionTimeout"
+            );
+            assert_eq!(snap.fatal_code, 0);
+        }
+
+        N002HigherSiblingCase::X103ArrivesAfterW102 => {
+            // W102 completes, gets Confirmed(None), and publishes as gen 2 first.
+            producer
+                .on_confirmed(102, 1020, None, t0)
+                .expect("confirmed W102");
+            complete_bank_events(
+                &producer,
+                102,
+                1020,
+                100,
+                [0x22; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                false,
+                t0 + 1_000,
+            );
+            producer.flush().expect("flush W102");
+            assert_eq!(
+                producer.control_snapshot().expect("ctrl").latest_generation,
+                2
+            );
+
+            // Late higher-slot sibling X103 arrives after W102.
+            complete_bank_events(
+                &producer,
+                103,
+                1030,
+                100,
+                [0x33; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                false,
+                t0 + 5_000,
+            );
+            producer.flush().expect("flush late X103");
+
+            let st_x = producer
+                .query_bank_status((103, 1030))
+                .expect("query X103")
+                .expect("ep");
+            assert!(st_x.target_retired && !st_x.target_completed);
+            producer
+                .tick_deadlines_at(t0 + 20_000_000_000)
+                .expect("tick past deadline");
+            let snap = producer.control_snapshot().expect("ctrl after X103");
+            assert_eq!(snap.state, Some(ControlState::Ready));
+            assert_eq!(snap.latest_generation, 2);
+            assert_eq!(snap.fatal_code, 0);
+        }
+
+        N002HigherSiblingCase::W102PromotedToRooted
+        | N002HigherSiblingCase::W102DirectRootedNoConfirmed => {
+            if matches!(case, N002HigherSiblingCase::W102PromotedToRooted) {
+                producer
+                    .on_confirmed(102, 1020, None, t0)
+                    .expect("confirmed W102");
+            }
+            let receipt_w = feed_bank_events_without_receipt(
+                &producer,
+                102,
+                1020,
+                100,
+                [0x22; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                t0 + 1_000,
+            );
+            producer
+                .on_rooted(102, 1020, Some(100), t0 + 2_000)
+                .expect("rooted W102");
+            producer.flush().expect("flush rooted W102");
+
+            // Higher-slot sibling X103 completes while W102 is Rooted (still missing receipt).
+            complete_bank_events(
+                &producer,
+                103,
+                1030,
+                100,
+                [0x33; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                false,
+                t0 + 3_000,
+            );
+            producer.flush().expect("flush X103 under rooted W102");
+
+            let snap = producer.control_snapshot().expect("ctrl");
+            assert_eq!(snap.state, Some(ControlState::Ready));
+            assert_eq!(
+                snap.latest_generation, 1,
+                "X103 must NEVER publish when W102 is Rooted on H100->W102"
+            );
+            let st_x = producer
+                .query_bank_status((103, 1030))
+                .expect("query X103")
+                .expect("ep");
+            assert!(st_x.target_retired && !st_x.target_completed);
+
+            // Finish W102 -> publishes as gen 2 cleanly and survives past 15s deadline.
+            producer
+                .on_reconstructed(receipt_w)
+                .expect("reconstructed W102");
+            producer.flush().expect("flush W102");
+            producer
+                .tick_deadlines_at(t0 + 20_000_000_000)
+                .expect("tick past deadline");
+            let snap2 = producer.control_snapshot().expect("ctrl2");
+            assert_eq!(snap2.state, Some(ControlState::Ready));
+            assert_eq!(snap2.latest_generation, 2);
+            let page2 = read_generation_page(&producer, ep.coverage_epoch, 2);
+            assert_eq!(page2.bank().slot, 102);
+        }
+
+        N002HigherSiblingCase::ReverseOrderX103PendingBeforeW102 => {
+            // X103 arrives first (pending, missing receipt) BEFORE W102 is seen at all.
+            let _unused_receipt_x = feed_bank_events_without_receipt(
+                &producer,
+                103,
+                1030,
+                100,
+                [0x33; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                t0,
+            );
+            producer.flush().expect("flush pending X103");
+            let st_x_pre = producer
+                .query_bank_status((103, 1030))
+                .expect("query X103 pre")
+                .expect("ep");
+            assert!(!st_x_pre.target_retired && !st_x_pre.target_completed);
+
+            // W102 arrives later with Confirmed(None) + BlockMeta (still missing receipt).
+            producer
+                .on_confirmed(102, 1020, None, t0 + 2_000)
+                .expect("confirmed W102");
+            let receipt_w = feed_bank_events_without_receipt(
+                &producer,
+                102,
+                1020,
+                100,
+                [0x22; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                t0 + 3_000,
+            );
+            producer.flush().expect("flush W102 edge");
+
+            // Pending X103 must now be retired immediately.
+            let st_x_post = producer
+                .query_bank_status((103, 1030))
+                .expect("query X103 post")
+                .expect("ep");
+            assert!(st_x_post.target_retired && !st_x_post.target_completed);
+
+            // Complete W102 -> publishes as gen 2, and past-deadline tick does NOT timeout on X103.
+            producer
+                .on_reconstructed(receipt_w)
+                .expect("reconstructed W102");
+            producer.flush().expect("flush W102");
+            producer
+                .tick_deadlines_at(t0 + 20_000_000_000)
+                .expect("tick past deadline");
+            let snap = producer.control_snapshot().expect("ctrl");
+            assert_eq!(snap.state, Some(ControlState::Ready));
+            assert_eq!(snap.latest_generation, 2);
+            let page2 = read_generation_page(&producer, ep.coverage_epoch, 2);
+            assert_eq!(page2.bank().slot, 102);
+        }
+
+        N002HigherSiblingCase::ReverseOrderX103PublishedBeforeW102ForkSuperseded => {
+            // X103 arrives, completes, and publishes as gen 2 BEFORE W102 is Confirmed.
+            complete_bank_events(
+                &producer,
+                103,
+                1030,
+                100,
+                [0x33; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                false,
+                t0,
+            );
+            producer.flush().expect("flush X103 publish");
+            assert_eq!(
+                producer.control_snapshot().expect("ctrl").latest_generation,
+                2
+            );
+
+            // Now W102 arrives with Confirmed(None) + BlockMeta proving H100->W102:
+            // already-published sibling X103 must trigger ForkSuperseded.
+            producer
+                .on_confirmed(102, 1020, None, t0 + 2_000)
+                .expect("confirmed W102");
+            let _receipt_w = feed_bank_events_without_receipt(
+                &producer,
+                102,
+                1020,
+                100,
+                [0x22; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                t0 + 3_000,
+            );
+            producer.flush().expect("flush W102 conflict");
+
+            let snap = producer.control_snapshot().expect("ctrl");
+            assert_eq!(snap.state, Some(ControlState::Invalid));
+            assert_eq!(snap.fatal_code, Invalidation::ForkSuperseded.code());
+        }
+
+        N002HigherSiblingCase::ContradictorySecondConfirmedChildForkUnproven => {
+            // W102 proves authoritative edge H100->W102.
+            producer
+                .on_confirmed(102, 1020, None, t0)
+                .expect("confirmed W102");
+            let _receipt_w = feed_bank_events_without_receipt(
+                &producer,
+                102,
+                1020,
+                100,
+                [0x22; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                t0 + 1_000,
+            );
+            producer.flush().expect("flush W102");
+            assert_eq!(
+                producer.control_snapshot().expect("ctrl").state,
+                Some(ControlState::Ready)
+            );
+
+            // A second different Confirmed child X103 for the exact same parent H100 -> ForkUnproven.
+            producer
+                .on_confirmed(103, 1030, None, t0 + 2_000)
+                .expect("confirmed X103");
+            let _receipt_x = feed_bank_events_without_receipt(
+                &producer,
+                103,
+                1030,
+                100,
+                [0x33; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                t0 + 3_000,
+            );
+            producer.flush().expect("flush contradictory X103");
+
+            let snap = producer.control_snapshot().expect("ctrl");
+            assert_eq!(snap.state, Some(ControlState::Invalid));
+            assert_eq!(snap.fatal_code, Invalidation::ForkUnproven.code());
+        }
+    }
+}
