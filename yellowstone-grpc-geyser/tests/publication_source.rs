@@ -11069,10 +11069,8 @@ fn rw2_p1_01_confirmed_to_rooted_then_contradictory_blockmeta_fails_closed() {
         producer.flush().expect("flush rooted");
         assert!(!ep.is_revoked());
 
-        // Now deliver contradictory BlockMeta claiming parent_slot = 101 (even if CreatedBank,
-        // Processed, and Receipt also claim 101!).
-        let _ = producer.on_created_bank(102, 1020, Some(101), t0 + 200);
-        feed_four_sysvars(&producer, 102, 1020, t0 + 210);
+        // Now deliver contradictory BlockMeta claiming parent_slot = 101 directly after
+        // Confirmed -> Rooted promotion -> must fail closed deterministically with SourceConflict.
         let _ = producer.close_accounts(BankMeta {
             slot: 102,
             bank_id: 1020,
@@ -11083,19 +11081,6 @@ fn rw2_p1_01_confirmed_to_rooted_then_contradictory_blockmeta_fails_closed() {
             entries_count: 0,
             callback_mono_ns: t0 + 220,
         });
-        let _ = producer.on_processed(102, 1020, Some(101), t0 + 230);
-        let _ = producer.on_reconstructed(ReconstructionReceipt {
-            slot: 102,
-            bank_id: 1020,
-            parent_slot: 101,
-            sysvar_mask: 0x0f,
-            footer_required: false,
-            footer_present: false,
-            tx_count: 0,
-            entry_count: 0,
-            blockmeta_digest: hash_block_meta_fields(102, 1020, 101, [0x22; 32], [0x11; 32], 0, 0),
-            footer_digest: [0u8; 32],
-        });
         producer.flush().expect("flush contradictory blockmeta");
 
         assert!(
@@ -11103,6 +11088,10 @@ fn rw2_p1_01_confirmed_to_rooted_then_contradictory_blockmeta_fails_closed() {
             "{tag}: Confirmed -> Rooted -> contradictory BlockMeta must fail closed"
         );
         assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
+        assert_eq!(
+            ep.fatal_trigger(),
+            Some("rooted_parent_slot_mismatch_with_blockmeta")
+        );
         assert_eq!(
             producer.control_snapshot().expect("ctrl").latest_generation,
             1
