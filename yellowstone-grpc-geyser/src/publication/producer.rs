@@ -785,6 +785,29 @@ impl PublicationProducer {
         self.registry.set_pre_release_hook_for_test(hook);
     }
 
+    /// Installs a deterministic barrier hook invoked AFTER `check_publish_preconditions`'s final
+    /// atomic reads and BEFORE the single commit-point CAS + `publish_generation` while holding
+    /// `pins.lock()` (N0-01 testing; compiled only under `test` or `lsb-test-hooks`).
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    pub fn set_post_check_pre_commit_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn(u64, bool) + Send + Sync>>,
+    ) {
+        self.registry
+            .set_post_check_pre_commit_hook_for_test(hook);
+    }
+
+    /// Installs a deterministic barrier hook invoked AFTER `control.publish_generation` and
+    /// BEFORE the exit-commit CAS while `pins.lock()` is still held (N0-01 testing; compiled
+    /// only under `test` or `lsb-test-hooks`).
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    pub fn set_during_commit_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn(u64, bool) + Send + Sync>>,
+    ) {
+        self.registry.set_during_commit_hook_for_test(hook);
+    }
+
     /// Attaches a bounded test-only sink that receives each emitted [`PublicationTimingRecord`]
     /// directly from the same struct logged to `lsb_pub_timing`. Compiled only under `test` or
     /// the non-default `lsb-test-hooks` feature (P2-04).
@@ -991,6 +1014,9 @@ const HEARTBEAT_DRAIN_STRIDE: usize = 128;
 /// Maximum intake events drained per outer worker iteration in the main loop before returning
 /// to the loop top to service heartbeat refreshes, `ancestry_ledger`, and `cmd_rx`.
 const INTAKE_BOUNDED_MAX_EVENTS: usize = 256;
+/// Maximum consecutive `RevocationObligationPending` retries inside a single publication call
+/// before yielding back to the outer worker command loop / returning retryable `NotReady` (N0-01).
+pub const MAX_REVOCATION_PUBLISH_RETRIES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IntakeDrainOutcome {
@@ -1218,13 +1244,21 @@ fn run_producer_worker(
     }
 }
 
-/// Drains all currently queued data-plane intake events (including Dead/Cleared/Confirmed/Rooted)
-/// using a fresh monotonic timestamp per event (P1-05 / P1-06), refreshing the heartbeat every
-/// `HEARTBEAT_DRAIN_STRIDE` events on real forward progress (spec §2.1.1, §2.2.5; never on a
-/// revoked epoch; monotonic clock failure revokes with SourceUnhealthy).
+/// Drains up to one queue-full (`limits.intake_jobs`) of currently queued data-plane intake
+/// events (including Dead/Cleared/Confirmed/Rooted) using a fresh monotonic timestamp per event
+/// (P1-05 / P1-06 / N0-01), refreshing the heartbeat every `HEARTBEAT_DRAIN_STRIDE` events on
+/// real forward progress (spec §2.1.1, §2.2.5; never on a revoked epoch; monotonic clock failure
+/// revokes with SourceUnhealthy). Bounding each call prevents an infinite concurrent callback
+/// stream from starving the worker command loop.
 fn drain_intake_only(st: &mut WorkerEpochState, timing: ProducerTimingConfig) {
+    let max_events = usize::try_from(st.epoch.limits.intake_jobs)
+        .unwrap_or(usize::MAX)
+        .max(INTAKE_BOUNDED_MAX_EVENTS);
     let mut drained = 0usize;
-    while let Ok(ev) = st.intake_rx.try_recv() {
+    while drained < max_events {
+        let Ok(ev) = st.intake_rx.try_recv() else {
+            break;
+        };
         let Some(now) = read_monotonic_or_fail(&st.epoch) else {
             return;
         };
@@ -1573,17 +1607,25 @@ fn finish_baseline_in_worker(
         }
     };
 
+    let mut revocation_retries: usize = 0;
     loop {
-        // P0-01 / P1-05: drain admitted revocation obligations and snapshot
-        // `revocation_obligation_seq` BEFORE checking `in_flight_revocations` and building.
-        drain_intake_only(st, timing);
+        // N0-01 / P0-01 / P1-05: drain a bounded slice of admitted revocation obligations and
+        // snapshot `revocation_obligation_seq` BEFORE checking `in_flight_revocations` and
+        // building. Returning `NotReady` when backlog remains keeps the worker responsive.
+        let drain_outcome = drain_intake_bounded(st, timing, INTAKE_BOUNDED_MAX_EVENTS);
         let _ = drain_ancestry_ledger(ledger_rx, ancestry_ledger);
-        if st.epoch.is_revoked() {
+        if drain_outcome == IntakeDrainOutcome::ClockFailed || st.epoch.is_revoked() {
             let reason = st
                 .epoch
                 .fatal_reason()
                 .unwrap_or(Invalidation::SourceChanged);
             return Err((IpcErrorCode::from(reason), "epoch revoked".to_owned()));
+        }
+        if drain_outcome == IntakeDrainOutcome::More {
+            return Err((
+                IpcErrorCode::NotReady,
+                "intake backlog still draining before bootstrap publication".to_owned(),
+            ));
         }
         let expected_rev_obs_seq = st.epoch.revocation_obligation_seq();
         if st.epoch.in_flight_revocations() > 0 {
@@ -1676,9 +1718,25 @@ fn finish_baseline_in_worker(
         ) {
             Ok(id) => id,
             Err(PublishAttemptError::RevocationObligationPending) => {
-                // P0-01: a revocation arrived during build/write. Discard this prepared generation
-                // (dropping tickets cleanly), drain intake at top of loop, re-validate, and retry
-                // without invalidating the epoch.
+                // N0-01 / P0-01: a revocation arrived during build/write/pre-commit. Discard this
+                // prepared generation (dropping tickets cleanly), drain bounded intake, and retry
+                // up to `MAX_REVOCATION_PUBLISH_RETRIES` before returning non-fatal `NotReady` so
+                // a continuous revocation stream cannot livelock the worker.
+                revocation_retries += 1;
+                if revocation_retries >= MAX_REVOCATION_PUBLISH_RETRIES {
+                    let _ = drain_intake_bounded(st, timing, INTAKE_BOUNDED_MAX_EVENTS);
+                    if st.epoch.is_revoked() {
+                        let reason = st
+                            .epoch
+                            .fatal_reason()
+                            .unwrap_or(Invalidation::SourceChanged);
+                        return Err((IpcErrorCode::from(reason), "epoch revoked".to_owned()));
+                    }
+                    return Err((
+                        IpcErrorCode::NotReady,
+                        "revocation publish retry bound reached; retry PollReady".to_owned(),
+                    ));
+                }
                 continue;
             }
             Err(PublishAttemptError::Fatal(err)) => {
@@ -1701,6 +1759,19 @@ fn finish_baseline_in_worker(
         }
         st.bank_mgr.mark_normalization_chain(&full_chain);
         st.bank_mgr.mark_published_bank(f_key);
+        // N0-01: drain any revocation admitted immediately after Release against the freshly
+        // registered bootstrap chain before granting owner Ready approval.
+        let post_drain = drain_intake_bounded(st, timing, INTAKE_BOUNDED_MAX_EVENTS);
+        if post_drain == IntakeDrainOutcome::ClockFailed || st.epoch.is_revoked() {
+            let reason = st
+                .epoch
+                .fatal_reason()
+                .unwrap_or(Invalidation::SourceChanged);
+            return Err((
+                IpcErrorCode::from(reason),
+                "epoch revoked before owner Ready approval".to_owned(),
+            ));
+        }
         // P1-10: mark this epoch owner-approved Ready so authorized readers may now Pin.
         st.epoch.mark_owner_ready_approved();
         let ready_ack = ReadyAck {
@@ -1773,10 +1844,15 @@ fn try_publish_descendants(
 ) -> bool {
     let mut published_any = false;
     let mut published_count = 0usize;
+    let mut revocation_retries: usize = 0;
     while published_count < max_generations {
-        // P0-01 / P1-05: always drain admitted intake/revocation events and snapshot
-        // `revocation_obligation_seq` BEFORE checking `in_flight_revocations` and building.
-        drain_intake_only(st, timing);
+        // N0-01 / P0-01 / P1-05: drain a bounded slice of admitted intake/revocation events and
+        // snapshot `revocation_obligation_seq` BEFORE checking `in_flight_revocations` and
+        // building. If more intake remains, yield back to the outer worker command loop.
+        if drain_intake_bounded(st, timing, INTAKE_BOUNDED_MAX_EVENTS) != IntakeDrainOutcome::Empty
+        {
+            return published_any;
+        }
         if st.epoch.is_revoked() || !st.epoch.is_ready() {
             return published_any;
         }
@@ -2128,16 +2204,24 @@ fn try_publish_descendants(
         ) {
             Ok(id) => id,
             Err(PublishAttemptError::RevocationObligationPending) => {
-                // P0-01: a revocation obligation was admitted during encoding/writing. Discard
-                // prepared generation & temporary tickets without invalidating, drain intake,
-                // re-validate the bank, and retry on the next loop iteration.
+                // N0-01 / P0-01: a revocation obligation was admitted during encoding/writing/pre-commit.
+                // Discard prepared generation & temporary tickets without invalidating, drain a
+                // bounded intake slice, refresh heartbeat on progress, and retry up to
+                // `MAX_REVOCATION_PUBLISH_RETRIES` before yielding to the outer worker loop.
                 drop(next_shared_accounts);
                 drop(next_head_vec_ticket);
                 drop(_scratch);
-                drain_intake_only(st, timing);
-                if st.epoch.is_revoked()
+                let drain_outcome = drain_intake_bounded(st, timing, INTAKE_BOUNDED_MAX_EVENTS);
+                let Some(now_retry) = read_monotonic_or_fail(&st.epoch) else {
+                    return published_any;
+                };
+                maybe_update_heartbeat(st, timing, now_retry);
+                revocation_retries += 1;
+                if drain_outcome != IntakeDrainOutcome::Empty
+                    || st.epoch.is_revoked()
                     || !st.epoch.is_ready()
                     || st.epoch.in_flight_revocations() > 0
+                    || revocation_retries >= MAX_REVOCATION_PUBLISH_RETRIES
                 {
                     return published_any;
                 }
@@ -2171,6 +2255,7 @@ fn try_publish_descendants(
         }
         published_any = true;
         published_count += 1;
+        revocation_retries = 0;
 
         // Refresh heartbeat immediately after `publish_verified` using a fresh monotonic clock
         // read (failure revokes with SourceUnhealthy; never updates on a revoked epoch).

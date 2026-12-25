@@ -239,6 +239,16 @@ impl std::fmt::Debug for PreReleaseHookSlot {
     }
 }
 
+/// Bit 63 of [`ActiveEpoch::publish_state`]: worker is inside the critical commit window around
+/// `ControlRegionWriter::publish_generation` while holding `pins.lock()` (N0-01).
+const PUBLISH_STATE_COMMITTING: u64 = 1u64 << 63;
+/// Bit 62 of [`ActiveEpoch::publish_state`]: a revocation callback observed
+/// `PUBLISH_STATE_COMMITTING` and flagged the in-flight commit without blocking (N0-01).
+const PUBLISH_STATE_REVOKED_DURING_COMMIT: u64 = 1u64 << 62;
+/// Lower 62 bits of [`ActiveEpoch::publish_state`]: monotonic revocation-obligation sequence
+/// number incremented by `begin_revocation_obligation` inside `with_linearized_intake` (N0-01).
+const PUBLISH_STATE_SEQ_MASK: u64 = (1u64 << 62) - 1;
+
 /// Immutable per-epoch registration context, control region handle, budgets, and pin registry.
 #[derive(Debug)]
 pub struct ActiveEpoch {
@@ -261,14 +271,21 @@ pub struct ActiveEpoch {
     ready: AtomicBool,
     owner_ready_approved: AtomicBool,
     /// Count of admitted revocation obligations (`DeadSlot` / `ClearedBank`) not yet processed
-    /// by the worker (P1-05 / P0-01).
+    /// by the worker (P1-05 / P0-01 / N0-01).
     in_flight_revocations: AtomicU64,
-    /// Monotonic counter incremented inside `with_linearized_intake` alongside
-    /// `in_flight_revocations` so `check_publish_preconditions` detects any revocation admitted
-    /// during encoding/writing (P0-01).
-    revocation_obligation_seq: AtomicU64,
+    /// Shared publish/revocation arbitration word (N0-01):
+    /// - bits `0..62`: monotonic revocation-obligation sequence bumped by callbacks via `fetch_add(1)`;
+    /// - bit `63` (`PUBLISH_STATE_COMMITTING`): CAS-set by the worker under `pins.lock()` around
+    ///   `control.publish_generation`;
+    /// - bit `62` (`PUBLISH_STATE_REVOKED_DURING_COMMIT`): OR-set by callbacks that observe
+    ///   `COMMITTING` so the worker invalidates the generation before releasing `pins.lock()`.
+    publish_state: AtomicU64,
     #[cfg(any(test, feature = "lsb-test-hooks"))]
     pre_release_hook: PreReleaseHookSlot,
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    post_check_pre_commit_hook: PreReleaseHookSlot,
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    during_commit_hook: PreReleaseHookSlot,
 }
 
 impl ActiveEpoch {
@@ -291,22 +308,42 @@ impl ActiveEpoch {
     }
 
     pub(crate) fn mark_owner_ready_approved(&self) {
-        if !self.is_revoked() {
-            self.owner_ready_approved.store(true, Ordering::Release);
+        if let Ok(guard) = self.pins.lock() {
+            if !guard.revoked && !self.is_revoked() && self.ready.load(Ordering::Acquire) {
+                self.owner_ready_approved.store(true, Ordering::Release);
+            }
         }
     }
 
     /// Registers an admitted revocation obligation (`DeadSlot` / `ClearedBank`) inside the
-    /// `with_linearized_intake` critical section (P0-01 / P1-05).
+    /// `with_linearized_intake` critical section (N0-01 / P0-01 / P1-05).
     ///
-    /// Ordering: increments `in_flight_revocations` BEFORE `revocation_obligation_seq` with
-    /// `SeqCst`. The worker snapshots `revocation_obligation_seq` BEFORE checking
-    /// `in_flight_revocations`, and `check_publish_preconditions` checks
-    /// `revocation_obligation_seq` then `in_flight_revocations` with `SeqCst` under `pins.lock()`.
+    /// Non-blocking and bounded O(1): never acquires `pins.lock()`.
+    ///
+    /// Ordering proof (Dekker + single commit-point word `publish_state`):
+    /// - Callback executes:
+    ///   1. `in_flight_revocations.fetch_add(1, SeqCst)` (C1)
+    ///   2. `prev = publish_state.fetch_add(1, SeqCst)` (C2); if `COMMITTING` is set in `prev`,
+    ///      sets `PUBLISH_STATE_REVOKED_DURING_COMMIT` (C3).
+    /// - Worker (holding `pins.lock()`) executes:
+    ///   1. CAS `publish_state: IDLE|s -> COMMITTING|s` with `SeqCst` (W1)
+    ///   2. Load `in_flight_revocations` with `SeqCst` (W2)
+    ///   3. `control.publish_generation(...)` (W3)
+    ///   4. CAS `publish_state: COMMITTING|s -> IDLE|s` with `SeqCst` + load `in_flight` (W4)
+    /// - Any revocation whose C1 precedes W2 either fails W1 (if C2 < W1) or is seen by W2
+    ///   (if C1 < W2), aborting BEFORE W3 (`publish_generation` is never called).
+    /// - Any revocation whose C1 lands in `(W2, W4)` either bumps `publish_state` before W4's CAS
+    ///   (failing exit CAS and/or setting `REVOKED_DURING_COMMIT`) or is seen by W4's `in_flight`
+    ///   load; W4 then invalidates the epoch in `control.shm` while still holding `pins.lock()`,
+    ///   omits the generation from `guard.retained`, and leaves `ready`/`owner_ready_approved`
+    ///   false so no reader can ever `pin_generation`.
     pub(crate) fn begin_revocation_obligation(&self) {
         self.in_flight_revocations.fetch_add(1, Ordering::SeqCst);
-        self.revocation_obligation_seq
-            .fetch_add(1, Ordering::SeqCst);
+        let prev = self.publish_state.fetch_add(1, Ordering::SeqCst);
+        if (prev & PUBLISH_STATE_COMMITTING) != 0 {
+            self.publish_state
+                .fetch_or(PUBLISH_STATE_REVOKED_DURING_COMMIT, Ordering::SeqCst);
+        }
     }
 
     pub(crate) fn complete_revocation_obligation(&self) {
@@ -320,13 +357,39 @@ impl ActiveEpoch {
 
     #[must_use]
     pub fn revocation_obligation_seq(&self) -> u64 {
-        self.revocation_obligation_seq.load(Ordering::SeqCst)
+        self.publish_state.load(Ordering::SeqCst) & PUBLISH_STATE_SEQ_MASK
     }
 
     #[cfg(any(test, feature = "lsb-test-hooks"))]
     fn fire_pre_release_hook(&self, generation: u64, is_bootstrap: bool) {
         let hook = self
             .pre_release_hook
+            .0
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone));
+        if let Some(h) = hook {
+            h(generation, is_bootstrap);
+        }
+    }
+
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    fn fire_post_check_pre_commit_hook(&self, generation: u64, is_bootstrap: bool) {
+        let hook = self
+            .post_check_pre_commit_hook
+            .0
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone));
+        if let Some(h) = hook {
+            h(generation, is_bootstrap);
+        }
+    }
+
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    fn fire_during_commit_hook(&self, generation: u64, is_bootstrap: bool) {
+        let hook = self
+            .during_commit_hook
             .0
             .lock()
             .ok()
@@ -706,6 +769,87 @@ impl ActiveEpoch {
                 .into());
         }
 
+        // Deterministic N0-01 test barrier AFTER `check_publish_preconditions`'s final atomic
+        // reads and BEFORE the single commit-point CAS + `control.publish_generation`.
+        // `pins.lock()` is held here, proving revocation callbacks remain non-blocking.
+        #[cfg(any(test, feature = "lsb-test-hooks"))]
+        self.fire_post_check_pre_commit_hook(gen_num, is_bootstrap);
+
+        // N0-01 single commit-point arbitration on `publish_state` under `pins.lock()`:
+        //   W1: CAS `IDLE|s -> COMMITTING|s` (fails if any callback already bumped seq).
+        //   W2: load `in_flight_revocations == 0` (catches any callback between C1 and C2).
+        // Failing either W1 or W2 aborts BEFORE `control.publish_generation`, so neither
+        // `latest_generation`, `Ready`, nor `Pin` ever exposes `gen_num`.
+        let expected_idle = expected_revocation_obligation_seq & PUBLISH_STATE_SEQ_MASK;
+        let committing_word = PUBLISH_STATE_COMMITTING | expected_idle;
+        if self
+            .publish_state
+            .compare_exchange(
+                expected_idle,
+                committing_word,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            let _ = fs::remove_file(&gen_path);
+            return Err(PublishAttemptError::RevocationObligationPending);
+        }
+        if self.in_flight_revocations.load(Ordering::SeqCst) > 0 {
+            self.publish_state.fetch_and(
+                !(PUBLISH_STATE_COMMITTING | PUBLISH_STATE_REVOKED_DURING_COMMIT),
+                Ordering::SeqCst,
+            );
+            let _ = fs::remove_file(&gen_path);
+            return Err(PublishAttemptError::RevocationObligationPending);
+        }
+
+        if let Some(t) = timing_out.as_deref_mut() {
+            t.t_release_before = monotonic_now_ns().ok();
+        }
+        // Release-store latest_generation, and CatchingUp -> Ready for BootstrapRoot.
+        self.control.publish_generation(gen_num, is_bootstrap);
+        if let Some(t) = timing_out {
+            t.t_release_after = monotonic_now_ns().ok();
+        }
+
+        // Deterministic N0-01 test barrier inside COMMITTING (after `publish_generation` and
+        // before exit-CAS while `pins.lock()` is still held).
+        #[cfg(any(test, feature = "lsb-test-hooks"))]
+        self.fire_during_commit_hook(gen_num, is_bootstrap);
+
+        // W4: exit COMMITTING and verify no revocation arrived during W3. If any revocation
+        // touched `publish_state` or incremented `in_flight_revocations` during COMMITTING,
+        // invalidate the epoch in `control.shm` immediately BEFORE releasing `pins.lock()` and
+        // omit `gen_num` from `guard.retained` so no reader can ever `pin_generation(gen_num)`.
+        let clean_exit = self
+            .publish_state
+            .compare_exchange(
+                committing_word,
+                expected_idle,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok();
+        let saw_in_flight_after = self.in_flight_revocations.load(Ordering::SeqCst) > 0;
+        if !clean_exit || saw_in_flight_after {
+            self.publish_state.fetch_and(
+                !(PUBLISH_STATE_COMMITTING | PUBLISH_STATE_REVOKED_DURING_COMMIT),
+                Ordering::SeqCst,
+            );
+            let _ = fs::remove_file(&gen_path);
+            let rev = self.invalidate_under_pins(
+                &mut guard,
+                Invalidation::SourceChanged,
+                "publish_revocation_admitted_during_commit",
+            );
+            return Err(PublicationError::Revoked {
+                reason: Invalidation::SourceChanged,
+                revocation_epoch: rev,
+            }
+            .into());
+        }
+
         guard.retained.insert(
             gen_num,
             RetainedGeneration {
@@ -721,15 +865,6 @@ impl ActiveEpoch {
         }
         guard.latest_generation = gen_num;
         guard.last_publication_id = Some(identity.publication_id);
-
-        if let Some(t) = timing_out.as_deref_mut() {
-            t.t_release_before = monotonic_now_ns().ok();
-        }
-        // Release-store latest_generation, and CatchingUp -> Ready for BootstrapRoot.
-        self.control.publish_generation(gen_num, is_bootstrap);
-        if let Some(t) = timing_out {
-            t.t_release_after = monotonic_now_ns().ok();
-        }
         if is_bootstrap {
             self.ready.store(true, Ordering::Release);
         }
@@ -770,6 +905,47 @@ impl ActiveEpoch {
         if !self.is_owner_ready_approved() {
             return Err(PublicationError::NotReady {
                 state: snap.state_raw,
+            });
+        }
+        // N0-01: refuse Pin while a commit is active, a commit-race revocation was flagged, or
+        // any admitted revocation obligation has not yet been processed by the worker.
+        let gate = self.publish_state.load(Ordering::SeqCst);
+        let in_flight = self.in_flight_revocations.load(Ordering::SeqCst);
+        if (gate & (PUBLISH_STATE_COMMITTING | PUBLISH_STATE_REVOKED_DURING_COMMIT)) != 0
+            || in_flight > 0
+        {
+            let snap_after = self.control.read_snapshot();
+            if guard.revoked
+                || self.is_revoked()
+                || snap_after.state == Some(ControlState::Invalid)
+                || snap_after.fatal_code != 0
+            {
+                let reason = Invalidation::from_code(snap_after.fatal_code)
+                    .or(guard.fatal_reason)
+                    .unwrap_or(Invalidation::SourceChanged);
+                return Err(PublicationError::Revoked {
+                    reason,
+                    revocation_epoch: snap_after.revocation_epoch,
+                });
+            }
+            return Err(PublicationError::NotReady {
+                state: snap_after.state_raw,
+            });
+        }
+        // Re-check revocation after observing `in_flight == 0` so a revocation that invalidated
+        // the epoch and then decremented `in_flight` to 0 cannot slip past `pin_generation`.
+        let snap_after = self.control.read_snapshot();
+        if guard.revoked
+            || self.is_revoked()
+            || snap_after.state == Some(ControlState::Invalid)
+            || snap_after.fatal_code != 0
+        {
+            let reason = Invalidation::from_code(snap_after.fatal_code)
+                .or(guard.fatal_reason)
+                .unwrap_or(Invalidation::SourceChanged);
+            return Err(PublicationError::Revoked {
+                reason,
+                revocation_epoch: snap_after.revocation_epoch,
             });
         }
 
@@ -924,17 +1100,16 @@ impl ActiveEpoch {
         Ok(())
     }
 
-    fn fail_closed_resource_limit(
+    fn invalidate_under_pins(
         &self,
         guard: &mut PinRegistryState,
-        resource: &'static str,
-        current: u64,
-        limit: u64,
-    ) -> PublicationError {
+        reason: Invalidation,
+        trigger: &'static str,
+    ) -> u64 {
         let mut won_first_cause = false;
         let &(winning_reason, winning_trigger, winning_ctx) = self.first_cause.get_or_init(|| {
             won_first_cause = true;
-            (Invalidation::ResourceLimit, resource, None)
+            (reason, trigger, None)
         });
         self.revocation_episode.mark_revoking();
         let rev = self.control.invalidate(winning_reason);
@@ -956,6 +1131,17 @@ impl ActiveEpoch {
         if guard.fatal_reason.is_none() {
             guard.fatal_reason = Some(winning_reason);
         }
+        rev
+    }
+
+    fn fail_closed_resource_limit(
+        &self,
+        guard: &mut PinRegistryState,
+        resource: &'static str,
+        current: u64,
+        limit: u64,
+    ) -> PublicationError {
+        let _ = self.invalidate_under_pins(guard, Invalidation::ResourceLimit, resource);
         PublicationError::ResourceLimit {
             resource,
             current,
@@ -1016,6 +1202,10 @@ pub struct PublicationRegistry {
     test_after_admit_seq_hook: Mutex<Option<TestPauseHook>>,
     #[cfg(any(test, feature = "lsb-test-hooks"))]
     test_pre_release_hook: PreReleaseHookSlot,
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    test_post_check_pre_commit_hook: PreReleaseHookSlot,
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    test_during_commit_hook: PreReleaseHookSlot,
 }
 
 impl std::fmt::Debug for PublicationRegistry {
@@ -1096,6 +1286,10 @@ impl PublicationRegistry {
             test_after_admit_seq_hook: Mutex::new(None),
             #[cfg(any(test, feature = "lsb-test-hooks"))]
             test_pre_release_hook: PreReleaseHookSlot::default(),
+            #[cfg(any(test, feature = "lsb-test-hooks"))]
+            test_post_check_pre_commit_hook: PreReleaseHookSlot::default(),
+            #[cfg(any(test, feature = "lsb-test-hooks"))]
+            test_during_commit_hook: PreReleaseHookSlot::default(),
         })
     }
 
@@ -1108,6 +1302,33 @@ impl PublicationRegistry {
         hook: Option<Arc<dyn Fn(u64, bool) + Send + Sync>>,
     ) {
         if let Ok(mut guard) = self.test_pre_release_hook.0.lock() {
+            *guard = hook;
+        }
+    }
+
+    /// Installs a deterministic barrier invoked inside `publish_verified_with_timing` AFTER
+    /// `check_publish_preconditions`'s final atomic reads and BEFORE the single commit-point CAS
+    /// + `control.publish_generation`, while holding `pins.lock()` (N0-01 testing; compiled only
+    /// under `test` or `lsb-test-hooks`).
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    pub fn set_post_check_pre_commit_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn(u64, bool) + Send + Sync>>,
+    ) {
+        if let Ok(mut guard) = self.test_post_check_pre_commit_hook.0.lock() {
+            *guard = hook;
+        }
+    }
+
+    /// Installs a deterministic barrier invoked inside `publish_verified_with_timing` AFTER
+    /// `control.publish_generation` and BEFORE the exit-commit CAS while `pins.lock()` is still
+    /// held (N0-01 testing; compiled only under `test` or `lsb-test-hooks`).
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    pub fn set_during_commit_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn(u64, bool) + Send + Sync>>,
+    ) {
+        if let Ok(mut guard) = self.test_during_commit_hook.0.lock() {
             *guard = hook;
         }
     }
@@ -1493,9 +1714,13 @@ impl PublicationRegistry {
             ready: AtomicBool::new(false),
             owner_ready_approved: AtomicBool::new(false),
             in_flight_revocations: AtomicU64::new(0),
-            revocation_obligation_seq: AtomicU64::new(0),
+            publish_state: AtomicU64::new(0),
             #[cfg(any(test, feature = "lsb-test-hooks"))]
             pre_release_hook: self.test_pre_release_hook.clone(),
+            #[cfg(any(test, feature = "lsb-test-hooks"))]
+            post_check_pre_commit_hook: self.test_post_check_pre_commit_hook.clone(),
+            #[cfg(any(test, feature = "lsb-test-hooks"))]
+            during_commit_hook: self.test_during_commit_hook.clone(),
         });
         let intake =
             EpochIntake::from_prepared_channels(Arc::clone(&active), intake_tx, control_tx);

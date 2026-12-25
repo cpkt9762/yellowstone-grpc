@@ -11495,3 +11495,717 @@ fn rw3_scratch_bootstrap_root_above_128mib_succeeds_and_above_derived_cap_fails(
         );
     }
 }
+
+#[cfg(feature = "lsb-test-hooks")]
+#[rstest::rstest]
+#[case::dead_child(P001DescendantCase::DeadChild)]
+#[case::dead_ancestor(P001DescendantCase::DeadAncestor)]
+#[case::cleared_child(P001DescendantCase::ClearedChild)]
+#[case::unrelated_slot_retry(P001DescendantCase::UnrelatedSlotRetry)]
+fn rev_rw3_final_commit_revocation_descendant(#[case] case: P001DescendantCase) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let tag = format!("rev-rw3-n0-01-desc-{case:?}");
+    let td = TestDir::new(&tag);
+    let producer = start_producer(
+        &td,
+        144,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+    let ep = producer.active_epoch().expect("active epoch");
+    let src_digest = producer.registry().source_digest();
+
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded::<(u64, bool)>(4);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(4);
+    let hook_hits = Arc::new(AtomicUsize::new(0));
+    let hook_hits_cl = Arc::clone(&hook_hits);
+
+    // Deterministic barrier AFTER check_publish_preconditions's final two atomic reads and
+    // BEFORE the single commit-point CAS + control.publish_generation (pins.lock() is held).
+    producer.set_post_check_pre_commit_hook_for_test(Some(Arc::new(move |gen_num, is_bootstrap| {
+        let hit = hook_hits_cl.fetch_add(1, Ordering::SeqCst);
+        if hit == 0 {
+            entered_tx
+                .send((gen_num, is_bootstrap))
+                .expect("send entered");
+            resume_rx.recv().expect("recv resume");
+        }
+    })));
+
+    let t0 = now_ns() + 30_000;
+    let receipt = feed_bank_events_without_receipt(
+        &producer,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            55,
+            true,
+            9,
+            &[0xaa, 0xbb, 0xcc],
+            21,
+            None,
+        )],
+        0,
+        0,
+        t0,
+    );
+    producer
+        .on_reconstructed(receipt)
+        .expect("on_reconstructed 101");
+
+    let (paused_gen, is_bootstrap) = entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker must hit post-check pre-commit barrier for gen 2");
+    assert_eq!(paused_gen, 2);
+    assert!(!is_bootstrap);
+
+    // Control region must NOT have exposed gen 2 yet.
+    assert_eq!(
+        producer
+            .control_snapshot()
+            .expect("ctrl")
+            .latest_generation,
+        1
+    );
+
+    // Inject revocation while worker holds `pins.lock()` — proves callback is non-blocking.
+    match case {
+        P001DescendantCase::DeadChild => {
+            producer.on_dead_slot(101).expect("inject Dead(101)");
+        }
+        P001DescendantCase::DeadAncestor => {
+            producer.on_dead_slot(100).expect("inject Dead(100)");
+        }
+        P001DescendantCase::ClearedChild => {
+            producer
+                .on_cleared_bank(101, 101)
+                .expect("inject Cleared(101, 101)");
+        }
+        P001DescendantCase::UnrelatedSlotRetry => {
+            producer
+                .on_dead_slot(200)
+                .expect("inject unrelated Dead(200)");
+        }
+    }
+
+    // Spawn a racing Pin attempt while worker holds `pins.lock()`.
+    let ep_pin = Arc::clone(&ep);
+    let pin_handle = std::thread::spawn(move || ep_pin.pin_generation(77, &src_digest, 2, &[0u8; 32]));
+
+    resume_tx
+        .send(())
+        .expect("release post-check pre-commit barrier");
+    let racing_pin_res = pin_handle.join().expect("join racing pin");
+    producer.flush().expect("flush after barrier");
+
+    let snap = producer.control_snapshot().expect("ctrl snapshot");
+    match case {
+        P001DescendantCase::DeadAncestor => {
+            assert!(
+                racing_pin_res.is_err(),
+                "Dead(100): racing pin_generation(2) must never succeed"
+            );
+            assert_eq!(
+                snap.latest_generation, 1,
+                "Dead(100): gen 2 must NEVER be published when revocation lands after final check"
+            );
+            assert!(!ep.generation_path(2).exists());
+            assert!(ep.pin_generation(77, &src_digest, 2, &[0u8; 32]).is_err());
+            assert_eq!(snap.state, Some(ControlState::Invalid));
+            assert_eq!(snap.fatal_code, Invalidation::DeadFork.code());
+            assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        }
+        P001DescendantCase::DeadChild | P001DescendantCase::ClearedChild => {
+            assert!(
+                racing_pin_res.is_err(),
+                "{case:?}: racing pin_generation(2) must never succeed"
+            );
+            assert_eq!(
+                snap.latest_generation, 1,
+                "{case:?}: gen 2 must NEVER be published when revocation lands after final check"
+            );
+            assert!(!ep.generation_path(2).exists());
+            assert!(ep.pin_generation(77, &src_digest, 2, &[0u8; 32]).is_err());
+            assert_eq!(snap.state, Some(ControlState::Ready));
+            assert_eq!(snap.fatal_code, 0);
+            let st = producer
+                .query_bank_status((101, 101))
+                .expect("query 101")
+                .expect("epoch");
+            assert!(st.target_retired && !st.target_completed);
+            assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        }
+        P001DescendantCase::UnrelatedSlotRetry => {
+            assert_eq!(snap.state, Some(ControlState::Ready));
+            assert_eq!(snap.fatal_code, 0);
+            assert_eq!(snap.latest_generation, 2);
+            assert_eq!(hook_hits.load(Ordering::SeqCst), 2);
+            if let Ok(pin) = racing_pin_res {
+                ep.release_pin(77, pin.pin_id).expect("release racing pin");
+            }
+            let pin = ep
+                .pin_generation(77, &src_digest, 2, &[0u8; 32])
+                .expect("pin gen 2 after retry");
+            assert_eq!(pin.generation, 2);
+            ep.release_pin(77, pin.pin_id).expect("release pin");
+        }
+    }
+}
+
+#[cfg(feature = "lsb-test-hooks")]
+#[rstest::rstest]
+#[case::dead_anchor(P001BootstrapCase::DeadAnchor)]
+#[case::dead_ancestor(P001BootstrapCase::DeadAncestor)]
+#[case::cleared_anchor(P001BootstrapCase::ClearedAnchor)]
+#[case::unrelated_cleared_retry(P001BootstrapCase::UnrelatedClearedRetry)]
+fn rev_rw3_final_commit_revocation_bootstrap(#[case] case: P001BootstrapCase) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let tag = format!("rev-rw3-n0-01-boot-{case:?}");
+    let td = TestDir::new(&tag);
+    let producer = start_producer(
+        &td,
+        145,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    producer.observe_callback(97);
+    let manifest = standard_manifest();
+    let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+    let ep = producer.active_epoch().expect("active epoch");
+    let src_digest = producer.registry().source_digest();
+    let t0 = now_ns();
+
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
+    complete_bank_events(
+        &producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            42,
+            true,
+            9,
+            &[0x00, 0x01, 0xfe],
+            11,
+            None,
+        )],
+        0,
+        0,
+        true,
+        t0 + 10_000,
+    );
+    complete_bank_events(
+        &producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 20_000,
+    );
+    if matches!(case, P001BootstrapCase::UnrelatedClearedRetry) {
+        producer
+            .on_created_bank(150, 1500, Some(100), t0 + 25_000)
+            .expect("created 150");
+        producer.flush().expect("flush 150");
+    }
+
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        98,
+        98,
+        98,
+        0,
+        &manifest[0..1],
+        &[Some(([0x02; 32], 41, true, 9, vec![0x00, 0x01, 0xfd]))],
+    );
+    let b1 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        1,
+        99,
+        99,
+        98,
+        1,
+        &manifest[1..2],
+        &[None],
+    );
+    let b2 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        2,
+        100,
+        100,
+        98,
+        2,
+        &manifest[2..3],
+        &[Some((SYSVAR_OWNER, 1, false, 0, clock_data(100)))],
+    );
+    producer.submit_baseline(b0).expect("submit b0");
+    producer.submit_baseline(b1).expect("submit b1");
+    producer.submit_baseline(b2).expect("submit b2");
+
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded::<(u64, bool)>(4);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(4);
+    let hook_hits = Arc::new(AtomicUsize::new(0));
+    let hook_hits_cl = Arc::clone(&hook_hits);
+
+    producer.set_post_check_pre_commit_hook_for_test(Some(Arc::new(move |gen_num, is_bootstrap| {
+        let hit = hook_hits_cl.fetch_add(1, Ordering::SeqCst);
+        if hit == 0 {
+            entered_tx
+                .send((gen_num, is_bootstrap))
+                .expect("send entered");
+            resume_rx.recv().expect("recv resume");
+        }
+    })));
+
+    let prod_bg = Arc::clone(&producer);
+    let finish_handle = std::thread::spawn(move || prod_bg.finish_baseline());
+
+    let (paused_gen, is_bootstrap) = entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker must hit post-check pre-commit barrier for BootstrapRoot gen 1");
+    assert_eq!(paused_gen, 1);
+    assert!(is_bootstrap);
+
+    // Before commit CAS: latest_generation must be 0 and Ready must not be set.
+    let mid_snap = producer.control_snapshot().expect("mid ctrl");
+    assert_eq!(mid_snap.latest_generation, 0);
+    assert_eq!(mid_snap.state, Some(ControlState::CatchingUp));
+    assert!(!ep.is_ready());
+    assert!(!ep.is_owner_ready_approved());
+
+    match case {
+        P001BootstrapCase::DeadAnchor => {
+            producer.on_dead_slot(100).expect("inject Dead(100)");
+        }
+        P001BootstrapCase::DeadAncestor => {
+            producer.on_dead_slot(98).expect("inject Dead(98)");
+        }
+        P001BootstrapCase::ClearedAnchor => {
+            producer
+                .on_cleared_bank(100, 100)
+                .expect("inject Cleared(100, 100)");
+        }
+        P001BootstrapCase::UnrelatedClearedRetry => {
+            producer
+                .on_cleared_bank(150, 1500)
+                .expect("inject unrelated Cleared(150, 1500)");
+        }
+    }
+
+    let ep_pin = Arc::clone(&ep);
+    let pin_handle = std::thread::spawn(move || ep_pin.pin_generation(78, &src_digest, 1, &[0u8; 32]));
+
+    resume_tx.send(()).expect("release barrier");
+    let finish_res = finish_handle.join().expect("join finish_baseline");
+    let racing_pin_res = pin_handle.join().expect("join racing pin");
+    producer.flush().expect("flush after bootstrap barrier");
+
+    let snap = producer.control_snapshot().expect("ctrl snapshot");
+    match case {
+        P001BootstrapCase::DeadAnchor | P001BootstrapCase::DeadAncestor => {
+            assert!(finish_res.is_err(), "{case:?}: finish_baseline must fail");
+            assert!(racing_pin_res.is_err(), "{case:?}: racing pin must fail");
+            assert_eq!(snap.latest_generation, 0, "{case:?}: gen 1 must NEVER publish");
+            assert!(!ep.is_ready(), "{case:?}: Ready must NEVER be exposed");
+            assert!(!ep.is_owner_ready_approved());
+            assert!(!ep.generation_path(1).exists());
+            assert!(ep.pin_generation(78, &src_digest, 1, &[0u8; 32]).is_err());
+            assert_eq!(snap.state, Some(ControlState::Invalid));
+            assert_eq!(snap.fatal_code, Invalidation::DeadFork.code());
+            assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        }
+        P001BootstrapCase::ClearedAnchor => {
+            assert!(finish_res.is_err(), "ClearedAnchor: finish_baseline must fail");
+            assert!(racing_pin_res.is_err(), "ClearedAnchor: racing pin must fail");
+            assert_eq!(snap.latest_generation, 0, "ClearedAnchor: gen 1 must NEVER publish");
+            assert!(!ep.is_ready(), "ClearedAnchor: Ready must NEVER be exposed");
+            assert!(!ep.is_owner_ready_approved());
+            assert!(!ep.generation_path(1).exists());
+            assert!(ep.pin_generation(78, &src_digest, 1, &[0u8; 32]).is_err());
+            assert_eq!(snap.state, Some(ControlState::Invalid));
+            assert_eq!(snap.fatal_code, Invalidation::ClearedBank.code());
+            assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        }
+        P001BootstrapCase::UnrelatedClearedRetry => {
+            let id = finish_res.expect("unrelated cleared must retry and succeed");
+            assert_eq!(id.generation, 1);
+            assert_eq!(snap.state, Some(ControlState::Ready));
+            assert_eq!(snap.fatal_code, 0);
+            assert_eq!(snap.latest_generation, 1);
+            assert_eq!(hook_hits.load(Ordering::SeqCst), 2);
+            if let Ok(pin) = racing_pin_res {
+                ep.release_pin(78, pin.pin_id).expect("release racing pin");
+            }
+            let pin = ep
+                .pin_generation(78, &src_digest, 1, &[0u8; 32])
+                .expect("pin gen 1 after retry");
+            assert_eq!(pin.generation, 1);
+            ep.release_pin(78, pin.pin_id).expect("release pin");
+        }
+    }
+}
+
+#[cfg(feature = "lsb-test-hooks")]
+#[rstest::rstest]
+#[case::descendant(false)]
+#[case::bootstrap(true)]
+fn rev_rw3_final_commit_revocation_during_committing_unpinnable(#[case] is_bootstrap_case: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let tag = format!("rev-rw3-n0-01-during-commit-{is_bootstrap_case}");
+    let td = TestDir::new(&tag);
+    let producer = start_producer(
+        &td,
+        146,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let src_digest = producer.registry().source_digest();
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded::<(u64, bool)>(4);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(4);
+    let hook_hits = Arc::new(AtomicUsize::new(0));
+    let hook_hits_cl = Arc::clone(&hook_hits);
+
+    let (ep, target_gen, finish_handle) = if is_bootstrap_case {
+        producer.observe_callback(97);
+        let manifest = standard_manifest();
+        let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("active epoch");
+        let t0 = now_ns();
+        complete_bank_events(
+            &producer,
+            98,
+            98,
+            97,
+            [98u8; 32],
+            [97u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            t0,
+        );
+        complete_bank_events(
+            &producer,
+            99,
+            99,
+            98,
+            [99u8; 32],
+            [98u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            t0 + 10_000,
+        );
+        let b0 = make_rpc_baseline_batch(
+            ack.coverage.ack_digest,
+            0,
+            99,
+            99,
+            98,
+            0,
+            &manifest,
+            &[
+                Some(([0x02; 32], 41, true, 9, vec![0x00, 0x01, 0xfd])),
+                None,
+                Some((SYSVAR_OWNER, 1, false, 0, clock_data(99))),
+            ],
+        );
+        producer.submit_baseline(b0).expect("submit b0");
+
+        producer.set_during_commit_hook_for_test(Some(Arc::new(move |gen_num, is_boot| {
+            if hook_hits_cl.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered_tx.send((gen_num, is_boot)).expect("send entered");
+                resume_rx.recv().expect("recv resume");
+            }
+        })));
+        let prod_bg = Arc::clone(&producer);
+        let handle = std::thread::spawn(move || prod_bg.finish_baseline());
+        (ep, 1u64, Some(handle))
+    } else {
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("active epoch");
+        producer.set_during_commit_hook_for_test(Some(Arc::new(move |gen_num, is_boot| {
+            if hook_hits_cl.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered_tx.send((gen_num, is_boot)).expect("send entered");
+                resume_rx.recv().expect("recv resume");
+            }
+        })));
+        let t0 = now_ns() + 30_000;
+        let receipt = feed_bank_events_without_receipt(
+            &producer,
+            101,
+            101,
+            100,
+            [101u8; 32],
+            [100u8; 32],
+            &[(
+                [0x01; 32],
+                [0x02; 32],
+                55,
+                true,
+                9,
+                &[0xaa, 0xbb, 0xcc],
+                21,
+                None,
+            )],
+            0,
+            0,
+            t0,
+        );
+        producer
+            .on_reconstructed(receipt)
+            .expect("on_reconstructed 101");
+        (ep, 2u64, None)
+    };
+
+    let (paused_gen, is_boot) = entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker must enter COMMITTING hook");
+    assert_eq!(paused_gen, target_gen);
+    assert_eq!(is_boot, is_bootstrap_case);
+
+    // Inject revocation while COMMITTING is set and `pins.lock()` is held.
+    producer
+        .on_dead_slot(if is_bootstrap_case { 99 } else { 101 })
+        .expect("non-blocking revocation during COMMITTING");
+
+    // Racing reader tries to Pin the generation whose `latest_generation` was just stored.
+    let ep_pin = Arc::clone(&ep);
+    let pin_handle =
+        std::thread::spawn(move || ep_pin.pin_generation(79, &src_digest, target_gen, &[0u8; 32]));
+
+    resume_tx.send(()).expect("release COMMITTING barrier");
+    if let Some(h) = finish_handle {
+        assert!(
+            h.join().expect("join finish").is_err(),
+            "bootstrap revoked during COMMITTING must fail"
+        );
+    }
+    let pin_res = pin_handle.join().expect("join racing pin");
+    assert!(
+        matches!(pin_res, Err(PublicationError::Revoked { .. })),
+        "racing Pin must be rejected with Revoked when revocation lands during COMMITTING, got {pin_res:?}"
+    );
+    producer.flush().expect("flush");
+    let snap = producer.control_snapshot().expect("ctrl");
+    assert_eq!(snap.state, Some(ControlState::Invalid));
+    assert!(!ep.generation_path(target_gen).exists());
+    assert!(ep
+        .pin_generation(79, &src_digest, target_gen, &[0u8; 32])
+        .is_err());
+}
+
+#[cfg(feature = "lsb-test-hooks")]
+#[rstest::rstest]
+fn rev_rw3_continuous_revocation_progress() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use yellowstone_grpc_geyser::publication::producer::MAX_REVOCATION_PUBLISH_RETRIES;
+
+    let td = TestDir::new("rev-rw3-continuous-revocation-progress");
+    let producer = start_producer(
+        &td,
+        147,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    producer.observe_callback(97);
+    let manifest = standard_manifest();
+    let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+    let ep = producer.active_epoch().expect("active epoch");
+    let src_digest = producer.registry().source_digest();
+    let t0 = now_ns();
+
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
+    complete_bank_events(
+        &producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 10_000,
+    );
+    complete_bank_events(
+        &producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 20_000,
+    );
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        100,
+        100,
+        98,
+        0,
+        &manifest,
+        &[
+            Some(([0x02; 32], 41, true, 9, vec![0x00, 0x01, 0xfd])),
+            None,
+            Some((SYSVAR_OWNER, 1, false, 0, clock_data(100))),
+        ],
+    );
+    producer.submit_baseline(b0).expect("submit b0");
+
+    // Part 1: Continuous unrelated revocations during BootstrapRoot must hit retry bound and
+    // return non-fatal NotReady without livelocking.
+    let storm_active = Arc::new(AtomicBool::new(true));
+    let storm_hits = Arc::new(AtomicUsize::new(0));
+    let prod_hook = Arc::clone(&producer);
+    let storm_active_cl = Arc::clone(&storm_active);
+    let storm_hits_cl = Arc::clone(&storm_hits);
+    producer.set_post_check_pre_commit_hook_for_test(Some(Arc::new(move |_gen, _is_boot| {
+        if storm_active_cl.load(Ordering::Acquire) {
+            let n = storm_hits_cl.fetch_add(1, Ordering::SeqCst) as u64;
+            let _ = prod_hook.on_cleared_bank(200 + n, 2000 + n);
+        }
+    })));
+
+    let err = producer
+        .finish_baseline()
+        .expect_err("continuous revocation storm must hit bounded retry and return NotReady");
+    assert!(
+        matches!(err, PublicationError::NotReady { .. }),
+        "expected non-fatal NotReady on retry bound, got {err:?}"
+    );
+    assert_eq!(
+        storm_hits.load(Ordering::SeqCst),
+        MAX_REVOCATION_PUBLISH_RETRIES,
+        "bootstrap must stop at exactly MAX_REVOCATION_PUBLISH_RETRIES attempts"
+    );
+    assert!(!ep.is_revoked(), "bounded retry must remain non-fatal");
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        0
+    );
+
+    // Stop the storm: subsequent finish_baseline makes forward progress and publishes gen 1.
+    storm_active.store(false, Ordering::Release);
+    let boot_id = producer
+        .finish_baseline()
+        .expect("finish_baseline must succeed once storm stops");
+    assert_eq!(boot_id.generation, 1);
+
+    // Part 2: Continuous unrelated revocations during Descendant publish must yield back to the
+    // worker command loop within MAX_REVOCATION_PUBLISH_RETRIES (no livelock, worker responsive).
+    storm_hits.store(0, Ordering::SeqCst);
+    storm_active.store(true, Ordering::Release);
+    let receipt = feed_bank_events_without_receipt(
+        &producer,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            55,
+            true,
+            9,
+            &[0xaa, 0xbb, 0xcc],
+            21,
+            None,
+        )],
+        0,
+        0,
+        t0 + 40_000,
+    );
+    producer
+        .on_reconstructed(receipt)
+        .expect("on_reconstructed 101");
+
+    // Flush returns promptly instead of livelocking under the continuous revocation storm.
+    producer
+        .flush()
+        .expect("worker must yield cleanly to command loop under continuous revocations");
+    let desc_hits = storm_hits.load(Ordering::SeqCst);
+    assert!(
+        desc_hits >= MAX_REVOCATION_PUBLISH_RETRIES
+            && desc_hits <= MAX_REVOCATION_PUBLISH_RETRIES * 3,
+        "descendant retry must be bounded per turn (observed {desc_hits})"
+    );
+    assert!(!ep.is_revoked(), "epoch must stay Ready");
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        1
+    );
+
+    // Worker remains responsive to commands while storm is active; stopping the storm lets gen 2 publish.
+    storm_active.store(false, Ordering::Release);
+    producer.flush().expect("flush after storm stops");
+    assert_eq!(
+        producer.control_snapshot().expect("ctrl").latest_generation,
+        2
+    );
+    let pin = ep
+        .pin_generation(80, &src_digest, 2, &[0u8; 32])
+        .expect("pin gen 2 after storm subsides");
+    ep.release_pin(80, pin.pin_id).expect("release pin");
+}
