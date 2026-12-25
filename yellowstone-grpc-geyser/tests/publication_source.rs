@@ -7675,6 +7675,7 @@ fn run_deterministic_bootstrap_and_descendants(
     published_files
 }
 
+#[cfg(feature = "lsb-test-hooks")]
 #[test]
 fn c9_diagnostic_timing_enabled_records_monotonic_bootstrap_and_descendants() {
     let td = TestDir::new("c9-timing-on");
@@ -7782,6 +7783,7 @@ fn c9_diagnostic_timing_enabled_records_monotonic_bootstrap_and_descendants() {
     }
 }
 
+#[cfg(feature = "lsb-test-hooks")]
 #[test]
 fn c9_diagnostic_timing_disabled_emits_no_records() {
     let td = TestDir::new("c9-timing-off");
@@ -7988,6 +7990,7 @@ fn large_manifest_c9_timing_and_equivalence() {
     const NUM_DESCENDANTS: u64 = 20;
     const CHANGED_KEYS_PER_DESC: usize = 8;
 
+    #[cfg(feature = "lsb-test-hooks")]
     fn nearest_rank_ms(samples_ns: &[u64], pct: f64) -> f64 {
         let mut sorted = samples_ns.to_vec();
         sorted.sort_unstable();
@@ -8057,10 +8060,14 @@ fn large_manifest_c9_timing_and_equivalence() {
         timing,
         false,
     );
-    let (sink_tx, sink_rx) = crossbeam_channel::bounded::<PublicationTimingRecord>(64);
-    producer
-        .set_timing_sink_for_test(Some(sink_tx))
-        .expect("attach timing sink");
+    #[cfg(feature = "lsb-test-hooks")]
+    let sink_rx = {
+        let (sink_tx, sink_rx) = crossbeam_channel::bounded::<PublicationTimingRecord>(64);
+        producer
+            .set_timing_sink_for_test(Some(sink_tx))
+            .expect("attach timing sink");
+        sink_rx
+    };
 
     producer.observe_callback(97);
     let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
@@ -8281,73 +8288,76 @@ fn large_manifest_c9_timing_and_equivalence() {
         "last descendant must be byte-identical to reference PublicationInputs re-encode"
     );
 
-    // Collect and validate all C9 timing records, then print summary (no wall-clock assertions).
-    let mut records = Vec::new();
-    while let Ok(rec) = sink_rx.try_recv() {
-        records.push(rec);
-    }
-    assert_eq!(records.len(), (1 + NUM_DESCENDANTS) as usize);
-
-    let mut desc_total_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
-    let mut desc_verify_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
-    let mut desc_write_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
-    let mut desc_acl_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
-    let mut boot_total_ms = 0.0f64;
-
-    for (idx, rec) in records.iter().enumerate() {
-        let t_begin = rec.t_begin.expect("t_begin");
-        let t_comp = rec.t_completion_verified.expect("t_completion_verified");
-        let t_enc = rec.t_encoded.expect("t_encoded");
-        let t_file = rec.t_file_done.expect("t_file_done");
-        let t_acl = rec.t_acl_done.expect("t_acl_done");
-        let t_rel_b = rec.t_release_before.expect("t_release_before");
-        let t_rel_a = rec.t_release_after.expect("t_release_after");
-        assert!(
-            t_begin <= t_comp
-                && t_comp <= t_enc
-                && t_enc <= t_file
-                && t_file <= t_acl
-                && t_acl <= t_rel_b
-                && t_rel_b <= t_rel_a,
-            "non-monotonic timing at gen {}: {rec}",
-            rec.generation
-        );
-        if idx == 0 {
-            assert_eq!(rec.completion_kind, CompletionKind::BootstrapRoot);
-            boot_total_ms = (t_rel_a - t_begin) as f64 / 1_000_000.0;
-        } else {
-            assert_eq!(rec.completion_kind, CompletionKind::Descendant);
-            desc_total_ns.push(t_rel_a - t_begin);
-            desc_verify_ns.push(t_enc - t_comp);
-            desc_write_ns.push(t_file - t_enc);
-            desc_acl_ns.push(t_acl - t_file);
+    // Collect and validate all C9 timing records when test hooks are enabled (P2-04).
+    #[cfg(feature = "lsb-test-hooks")]
+    {
+        let mut records = Vec::new();
+        while let Ok(rec) = sink_rx.try_recv() {
+            records.push(rec);
         }
-    }
+        assert_eq!(records.len(), (1 + NUM_DESCENDANTS) as usize);
 
-    let last_rec = records.last().expect("last timing record");
-    eprintln!(
-        "[C9-LARGE-MANIFEST-SUMMARY] keys={NUM_KEYS} batches={NUM_BATCHES} descendants={NUM_DESCENDANTS} \
-         file_len={} scratch_est={} boot_total_ms={:.2} \
-         desc_total_ms(p50={:.2},p95={:.2},max={:.2}) \
-         desc_verify_ms(p50={:.2},p95={:.2},max={:.2}) \
-         desc_write_ms(p50={:.2},p95={:.2},max={:.2}) \
-         desc_acl_ms(p50={:.2},p95={:.2},max={:.2})",
-        last_rec.file_len,
-        last_rec.scratch_est_bytes,
-        boot_total_ms,
-        nearest_rank_ms(&desc_total_ns, 0.50),
-        nearest_rank_ms(&desc_total_ns, 0.95),
-        nearest_rank_ms(&desc_total_ns, 1.00),
-        nearest_rank_ms(&desc_verify_ns, 0.50),
-        nearest_rank_ms(&desc_verify_ns, 0.95),
-        nearest_rank_ms(&desc_verify_ns, 1.00),
-        nearest_rank_ms(&desc_write_ns, 0.50),
-        nearest_rank_ms(&desc_write_ns, 0.95),
-        nearest_rank_ms(&desc_write_ns, 1.00),
-        nearest_rank_ms(&desc_acl_ns, 0.50),
-        nearest_rank_ms(&desc_acl_ns, 0.95),
-        nearest_rank_ms(&desc_acl_ns, 1.00),
-    );
+        let mut desc_total_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
+        let mut desc_verify_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
+        let mut desc_write_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
+        let mut desc_acl_ns = Vec::with_capacity(NUM_DESCENDANTS as usize);
+        let mut boot_total_ms = 0.0f64;
+
+        for (idx, rec) in records.iter().enumerate() {
+            let t_begin = rec.t_begin.expect("t_begin");
+            let t_comp = rec.t_completion_verified.expect("t_completion_verified");
+            let t_enc = rec.t_encoded.expect("t_encoded");
+            let t_file = rec.t_file_done.expect("t_file_done");
+            let t_acl = rec.t_acl_done.expect("t_acl_done");
+            let t_rel_b = rec.t_release_before.expect("t_release_before");
+            let t_rel_a = rec.t_release_after.expect("t_release_after");
+            assert!(
+                t_begin <= t_comp
+                    && t_comp <= t_enc
+                    && t_enc <= t_file
+                    && t_file <= t_acl
+                    && t_acl <= t_rel_b
+                    && t_rel_b <= t_rel_a,
+                "non-monotonic timing at gen {}: {rec}",
+                rec.generation
+            );
+            if idx == 0 {
+                assert_eq!(rec.completion_kind, CompletionKind::BootstrapRoot);
+                boot_total_ms = (t_rel_a - t_begin) as f64 / 1_000_000.0;
+            } else {
+                assert_eq!(rec.completion_kind, CompletionKind::Descendant);
+                desc_total_ns.push(t_rel_a - t_begin);
+                desc_verify_ns.push(t_enc - t_comp);
+                desc_write_ns.push(t_file - t_enc);
+                desc_acl_ns.push(t_acl - t_file);
+            }
+        }
+
+        let last_rec = records.last().expect("last timing record");
+        eprintln!(
+            "[C9-LARGE-MANIFEST-SUMMARY] keys={NUM_KEYS} batches={NUM_BATCHES} descendants={NUM_DESCENDANTS} \
+             file_len={} scratch_est={} boot_total_ms={:.2} \
+             desc_total_ms(p50={:.2},p95={:.2},max={:.2}) \
+             desc_verify_ms(p50={:.2},p95={:.2},max={:.2}) \
+             desc_write_ms(p50={:.2},p95={:.2},max={:.2}) \
+             desc_acl_ms(p50={:.2},p95={:.2},max={:.2})",
+            last_rec.file_len,
+            last_rec.scratch_est_bytes,
+            boot_total_ms,
+            nearest_rank_ms(&desc_total_ns, 0.50),
+            nearest_rank_ms(&desc_total_ns, 0.95),
+            nearest_rank_ms(&desc_total_ns, 1.00),
+            nearest_rank_ms(&desc_verify_ns, 0.50),
+            nearest_rank_ms(&desc_verify_ns, 0.95),
+            nearest_rank_ms(&desc_verify_ns, 1.00),
+            nearest_rank_ms(&desc_write_ns, 0.50),
+            nearest_rank_ms(&desc_write_ns, 0.95),
+            nearest_rank_ms(&desc_write_ns, 1.00),
+            nearest_rank_ms(&desc_acl_ns, 0.50),
+            nearest_rank_ms(&desc_acl_ns, 0.95),
+            nearest_rank_ms(&desc_acl_ns, 1.00),
+        );
+    }
 }
 
 #[test]

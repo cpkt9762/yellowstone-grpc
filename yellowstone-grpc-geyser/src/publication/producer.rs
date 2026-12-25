@@ -169,13 +169,21 @@ impl fmt::Display for PublicationTimingRecord {
     }
 }
 
-fn emit_publication_timing(
-    record: &PublicationTimingRecord,
-    test_sink: Option<&Sender<PublicationTimingRecord>>,
-) {
-    log::info!(target: "lsb_pub_timing", "{record}");
-    if let Some(sink) = test_sink {
-        let _ = sink.try_send(*record);
+#[cfg(any(test, feature = "lsb-test-hooks"))]
+#[derive(Default)]
+struct TimingSink(Option<Sender<PublicationTimingRecord>>);
+
+#[cfg(not(any(test, feature = "lsb-test-hooks")))]
+#[derive(Default)]
+struct TimingSink;
+
+impl TimingSink {
+    fn emit(&self, record: &PublicationTimingRecord) {
+        log::info!(target: "lsb_pub_timing", "{record}");
+        #[cfg(any(test, feature = "lsb-test-hooks"))]
+        if let Some(sink) = self.0.as_ref() {
+            let _ = sink.try_send(*record);
+        }
     }
 }
 
@@ -244,6 +252,7 @@ enum WorkerCommand {
     Flush {
         reply: Sender<()>,
     },
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
     SetTimingSinkForTest {
         sink: Option<Sender<PublicationTimingRecord>>,
         reply: Sender<()>,
@@ -769,8 +778,9 @@ impl PublicationProducer {
     }
 
     /// Attaches a bounded test-only sink that receives each emitted [`PublicationTimingRecord`]
-    /// directly from the same struct logged to `lsb_pub_timing`. Never called in production.
-    #[doc(hidden)]
+    /// directly from the same struct logged to `lsb_pub_timing`. Compiled only under `test` or
+    /// the non-default `lsb-test-hooks` feature (P2-04).
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
     pub fn set_timing_sink_for_test(
         &self,
         sink: Option<Sender<PublicationTimingRecord>>,
@@ -1029,7 +1039,7 @@ fn run_producer_worker(
 ) {
     let mut state: Option<WorkerEpochState> = None;
     let mut ancestry_ledger = SourceAncestryLedger::with_loss_state(ancestry_loss);
-    let mut timing_sink: Option<Sender<PublicationTimingRecord>> = None;
+    let mut timing_sink = TimingSink::default();
     // Keep the default 20 ms idle select timeout for production (100 ms heartbeat interval),
     // while scaling down for shorter test intervals so idle waits do not outpace the interval.
     let idle_select_timeout =
@@ -1080,7 +1090,7 @@ fn run_producer_worker(
             // Drain control & intake non-blockingly before waiting, publishing at most one
             // descendant generation per outer iteration. If one was published, return to the loop
             // top immediately to pick up the next ready descendant without sleeping in `select`.
-            if drain_epoch_queues(&registry, st, timing, timing_sink.as_ref()) {
+            if drain_epoch_queues(&registry, st, timing, &timing_sink) {
                 continue;
             }
 
@@ -1090,7 +1100,7 @@ fn run_producer_worker(
                     let _ = registry.revocation_log().maybe_emit_periodic_summary(now);
                 }
                 let _ = st.bank_mgr.poll_pending_and_deadlines(now);
-                if try_publish_descendants(&registry, st, timing, 1, timing_sink.as_ref()) {
+                if try_publish_descendants(&registry, st, timing, 1, &timing_sink) {
                     continue;
                 }
             }
@@ -1147,7 +1157,7 @@ fn run_producer_worker(
                                 st,
                                 timing,
                                 1,
-                                timing_sink.as_ref(),
+                                &timing_sink,
                             );
                         }
                     }
@@ -1159,7 +1169,7 @@ fn run_producer_worker(
                         == IntakeDrainOutcome::Empty
                     {
                         let _ =
-                            try_publish_descendants(&registry, st, timing, 1, timing_sink.as_ref());
+                            try_publish_descendants(&registry, st, timing, 1, &timing_sink);
                     }
                 }
                 Ok(_) | Err(_) => {}
@@ -1257,7 +1267,7 @@ fn drain_epoch_queues(
     registry: &PublicationRegistry,
     st: &mut WorkerEpochState,
     timing: ProducerTimingConfig,
-    timing_sink: Option<&Sender<PublicationTimingRecord>>,
+    timing_sink: &TimingSink,
 ) -> bool {
     drain_intake_only(st, timing);
     while let Ok(ev) = st.control_rx.try_recv() {
@@ -1284,7 +1294,7 @@ fn handle_worker_command(
     ancestry_ledger: &mut SourceAncestryLedger,
     cmd: WorkerCommand,
     timing: ProducerTimingConfig,
-    timing_sink: &mut Option<Sender<PublicationTimingRecord>>,
+    timing_sink: &mut TimingSink,
 ) -> bool {
     match cmd {
         WorkerCommand::InstallEpoch {
@@ -1332,7 +1342,7 @@ fn handle_worker_command(
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
                     // Synchronous command path keeps full intake drain with stride heartbeat refreshes.
-                    let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
+                    let _ = drain_epoch_queues(registry, st, timing, timing_sink);
                     st.baseline
                         .submit_batch(&st.epoch, &mut st.bank_mgr, batch, raw_ticket)
                 }
@@ -1353,7 +1363,7 @@ fn handle_worker_command(
         } => {
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
-                    let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
+                    let _ = drain_epoch_queues(registry, st, timing, timing_sink);
                     st.pending_finish = Some((batch_count, baseline_digest));
                     finish_baseline_in_worker(
                         registry,
@@ -1363,7 +1373,7 @@ fn handle_worker_command(
                         timing,
                         ack_digest,
                         Some((batch_count, baseline_digest)),
-                        timing_sink.as_ref(),
+                        timing_sink,
                     )
                 }
                 _ => Err((
@@ -1381,7 +1391,7 @@ fn handle_worker_command(
         } => {
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
-                    let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
+                    let _ = drain_epoch_queues(registry, st, timing, timing_sink);
                     match st.baseline.submitted_summary() {
                         Ok(summary) => {
                             st.pending_finish = Some(summary);
@@ -1393,7 +1403,7 @@ fn handle_worker_command(
                                 timing,
                                 ack_digest,
                                 Some(summary),
-                                timing_sink.as_ref(),
+                                timing_sink,
                             )
                         }
                         Err(e) => Err(e),
@@ -1414,7 +1424,7 @@ fn handle_worker_command(
         } => {
             let res = match state.as_mut() {
                 Some(st) if st.epoch.coverage_epoch == epoch_num => {
-                    let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
+                    let _ = drain_epoch_queues(registry, st, timing, timing_sink);
                     let pending = st.pending_finish;
                     finish_baseline_in_worker(
                         registry,
@@ -1424,7 +1434,7 @@ fn handle_worker_command(
                         timing,
                         ack_digest,
                         pending,
-                        timing_sink.as_ref(),
+                        timing_sink,
                     )
                 }
                 _ => Err((
@@ -1438,7 +1448,7 @@ fn handle_worker_command(
         WorkerCommand::GetBankAnchor { slot, reply } => {
             let res = match state.as_mut() {
                 Some(st) => {
-                    let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
+                    let _ = drain_epoch_queues(registry, st, timing, timing_sink);
                     if let Some(root) = st.bank_mgr.root_for_slot(slot) {
                         if let Some(delta) = st.bank_mgr.completed((slot, root.bank_id)) {
                             Ok(BankAnchorAck {
@@ -1468,7 +1478,7 @@ fn handle_worker_command(
         }
         WorkerCommand::QueryBankStatus { key, reply } => {
             let res = state.as_mut().map(|st| {
-                let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
+                let _ = drain_epoch_queues(registry, st, timing, timing_sink);
                 let summary = st.bank_mgr.completed(key).map(|d| CompletedBankSummary {
                     completion: d.completion,
                     key_counts: d.key_counts.clone(),
@@ -1486,9 +1496,9 @@ fn handle_worker_command(
         }
         WorkerCommand::TickNow { now_mono_ns, reply } => {
             if let Some(st) = state.as_mut() {
-                let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
+                let _ = drain_epoch_queues(registry, st, timing, timing_sink);
                 let _ = st.bank_mgr.poll_pending_and_deadlines(now_mono_ns);
-                while try_publish_descendants(registry, st, timing, 1, timing_sink.as_ref()) {}
+                while try_publish_descendants(registry, st, timing, 1, timing_sink) {}
             }
             let _ = reply.send(());
             true
@@ -1497,14 +1507,15 @@ fn handle_worker_command(
             if let Some(st) = state.as_mut() {
                 // Synchronous Flush keeps full drain semantics while stepping through
                 // ready descendants one generation at a time with heartbeat refreshes.
-                let _ = drain_epoch_queues(registry, st, timing, timing_sink.as_ref());
-                while try_publish_descendants(registry, st, timing, 1, timing_sink.as_ref()) {}
+                let _ = drain_epoch_queues(registry, st, timing, timing_sink);
+                while try_publish_descendants(registry, st, timing, 1, timing_sink) {}
             }
             let _ = reply.send(());
             true
         }
+        #[cfg(any(test, feature = "lsb-test-hooks"))]
         WorkerCommand::SetTimingSinkForTest { sink, reply } => {
-            *timing_sink = sink;
+            timing_sink.0 = sink;
             let _ = reply.send(());
             true
         }
@@ -1521,7 +1532,7 @@ fn finish_baseline_in_worker(
     timing: ProducerTimingConfig,
     ack_digest: [u8; 32],
     checked_args: Option<(u32, [u8; 32])>,
-    timing_sink: Option<&Sender<PublicationTimingRecord>>,
+    timing_sink: &TimingSink,
 ) -> Result<ReadyAck, (IpcErrorCode, String)> {
     if st.epoch.is_revoked() {
         let reason = st
@@ -1724,7 +1735,7 @@ fn finish_baseline_in_worker(
                 t_release_before: rt.t_release_before,
                 t_release_after: rt.t_release_after,
             };
-            emit_publication_timing(&record, timing_sink);
+            timing_sink.emit(&record);
         }
 
         // P1-15 (strict policy): do NOT publish successor Descendants before returning the
@@ -1750,7 +1761,7 @@ fn try_publish_descendants(
     st: &mut WorkerEpochState,
     timing: ProducerTimingConfig,
     max_generations: usize,
-    timing_sink: Option<&Sender<PublicationTimingRecord>>,
+    timing_sink: &TimingSink,
 ) -> bool {
     let mut published_any = false;
     let mut published_count = 0usize;
@@ -2184,7 +2195,7 @@ fn try_publish_descendants(
                 t_release_before: rt.t_release_before,
                 t_release_after: rt.t_release_after,
             };
-            emit_publication_timing(&record, timing_sink);
+            timing_sink.emit(&record);
         }
     }
     published_any

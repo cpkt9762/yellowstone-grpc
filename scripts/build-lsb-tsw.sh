@@ -25,15 +25,157 @@ CARGO_TIMEOUT_SECS=1200
 
 usage() {
   cat <<'EOF'
-Usage: scripts/build-lsb-tsw.sh [--sysroot <abs-dir>] [--out <dir>] [--jobs <N>] [--max-glibc <X.Y>]
+Usage: scripts/build-lsb-tsw.sh [--sysroot <abs-dir>] [--out <dir>] [--jobs <N>] [--max-glibc <X.Y>] [--self-test]
 
 Defaults:
   --sysroot    <A-LS>/.cross/x86_64-linux-gnu-sysroot
   --out        <Y-LS>/target/lsb-tsw-release
   --jobs       6
   --max-glibc  2.39
+  --self-test  Run offline ABI/symbol/GLIBC verifier self-tests (positive + negative) and exit
 EOF
 }
+
+# Verify Agave Geyser plugin `_create_plugin` export strictly from `llvm-readelf --wide --dyn-syms`:
+# exact symbol name `_create_plugin`, defined section index (not UND), GLOBAL bind, DEFAULT visibility,
+# and FUNC type (P2-04).
+verify_create_plugin_dyn_sym() {
+  local dyn_syms_out="$1"
+  python3 - "${dyn_syms_out}" <<'PY'
+import re, sys
+
+dyn_syms = sys.argv[1]
+row_re = re.compile(
+    r"^\s*\d+:\s+[0-9a-fA-F]+\s+(?:0x[0-9a-fA-F]+|\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+.*)?$"
+)
+matches = []
+for line in dyn_syms.splitlines():
+    m = row_re.match(line)
+    if not m:
+        continue
+    sym_type, sym_bind, sym_vis, sym_ndx, sym_name = m.groups()
+    if sym_name != "_create_plugin":
+        continue
+    if (
+        sym_type == "FUNC"
+        and sym_bind == "GLOBAL"
+        and sym_vis == "DEFAULT"
+        and sym_ndx != "UND"
+        and sym_ndx.isdigit()
+    ):
+        matches.append((sym_type, sym_bind, sym_vis, sym_ndx, sym_name))
+
+if len(matches) != 1:
+    sys.stderr.write(
+        "error: missing required exact exported dynamic symbol _create_plugin "
+        "(expected exactly 1 defined FUNC GLOBAL DEFAULT entry, "
+        f"found {len(matches)})\n"
+    )
+    sys.exit(1)
+PY
+}
+
+# Verify all GLIBC_* symbol-version requirements are readable and <= MAX_GLIBC (no `|| true`, P2-05).
+verify_glibc_versions() {
+  local version_info_out="$1"
+  local needed_list="$2"
+  local max_glibc="$3"
+  local out_json="$4"
+  python3 - "${version_info_out}" "${needed_list}" "${max_glibc}" "${out_json}" <<'PY'
+import json, re, sys
+
+version_info, needed_raw, max_glibc, out_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+needed = [line.strip() for line in needed_raw.splitlines() if line.strip()]
+raw_matches = set(re.findall(r"GLIBC_([0-9]+\.[0-9]+(?:\.[0-9]+)?)", version_info))
+
+def parse_ver(v):
+    return tuple(int(x) for x in v.split("."))
+
+sorted_vers = sorted(raw_matches, key=parse_ver)
+needs_libc = any(lib.startswith("libc.so.") for lib in needed)
+if needs_libc and not sorted_vers:
+    sys.stderr.write("error: ELF links libc.so but no GLIBC_* symbol versions were extracted from --version-info\n")
+    sys.exit(1)
+
+highest = sorted_vers[-1] if sorted_vers else "none"
+if sorted_vers:
+    if parse_ver(highest) > parse_ver(max_glibc):
+        sys.stderr.write(f"error: ELF requires GLIBC_{highest} > allowed GLIBC_{max_glibc}\n")
+        sys.exit(1)
+
+if out_json:
+    with open(out_json, "w", encoding="utf-8") as fp:
+        json.dump(
+            {
+                "highest_glibc": highest,
+                "glibc_versions": [f"GLIBC_{v}" for v in sorted_vers],
+            },
+            fp,
+            sort_keys=True,
+        )
+PY
+}
+
+run_self_test() {
+  local header="Symbol table '.dynsym' contains 2 entries:
+   Num:    Value          Size Type    Bind   Vis      Ndx Name"
+
+  # 1. Positive: exact defined FUNC GLOBAL DEFAULT _create_plugin.
+  verify_create_plugin_dyn_sym "${header}
+     1: 0000000000123456    42 FUNC    GLOBAL DEFAULT   14 _create_plugin"
+
+  # 2. Negative: undefined (UND) _create_plugin must be rejected.
+  if verify_create_plugin_dyn_sym "${header}
+     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND _create_plugin" 2>/dev/null; then
+    echo "self-test FAILED: UND _create_plugin was accepted" >&2
+    exit 1
+  fi
+
+  # 3. Negative: near-miss symbol names must be rejected.
+  for near_miss in "_create_plugin_extra" "my_create_plugin" "_create_plugin2" "_create_plugin@GLIBC_2.2.5"; do
+    if verify_create_plugin_dyn_sym "${header}
+     1: 0000000000123456    42 FUNC    GLOBAL DEFAULT   14 ${near_miss}" 2>/dev/null; then
+      echo "self-test FAILED: near-miss symbol '${near_miss}' was accepted" >&2
+      exit 1
+    fi
+  done
+
+  # 4. Negative: wrong type/bind/visibility/section must be rejected.
+  for bad_row in \
+    "1: 0000000000123456    42 OBJECT  GLOBAL DEFAULT   14 _create_plugin" \
+    "1: 0000000000123456    42 FUNC    LOCAL  DEFAULT   14 _create_plugin" \
+    "1: 0000000000123456    42 FUNC    WEAK   DEFAULT   14 _create_plugin" \
+    "1: 0000000000123456    42 FUNC    GLOBAL HIDDEN    14 _create_plugin" \
+    "1: 0000000000123456    42 FUNC    GLOBAL PROTECTED 14 _create_plugin" \
+    "1: 0000000000123456    42 FUNC    GLOBAL DEFAULT  ABS _create_plugin"; do
+    if verify_create_plugin_dyn_sym "${header}
+     ${bad_row}" 2>/dev/null; then
+      echo "self-test FAILED: invalid dynsym row was accepted: ${bad_row}" >&2
+      exit 1
+    fi
+  done
+
+  # 5. Positive: GLIBC versions within cap (<= 2.39).
+  verify_glibc_versions "0x0010: Name: GLIBC_2.2.5
+0x0020: Name: GLIBC_2.39" "libc.so.6" "2.39" ""
+
+  # 6. Negative: GLIBC version exceeding cap (> 2.39) must be rejected.
+  if verify_glibc_versions "0x0010: Name: GLIBC_2.2.5
+0x0020: Name: GLIBC_2.40" "libc.so.6" "2.39" "" 2>/dev/null; then
+    echo "self-test FAILED: GLIBC_2.40 > 2.39 was accepted" >&2
+    exit 1
+  fi
+
+  # 7. Negative: libc.so.6 in NEEDED with no GLIBC_* versions must be rejected.
+  if verify_glibc_versions "" "libc.so.6" "2.39" "" 2>/dev/null; then
+    echo "self-test FAILED: missing GLIBC versions for libc.so.6 was accepted" >&2
+    exit 1
+  fi
+
+  echo "[lsb-build] self-test OK (symbol exactness, UND/near-miss/attr rejections, GLIBC cap)"
+}
+
+SELF_TEST=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -58,6 +200,10 @@ while [[ $# -gt 0 ]]; do
       MAX_GLIBC="$2"
       shift 2
       ;;
+    --self-test)
+      SELF_TEST=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -69,6 +215,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$SELF_TEST" -eq 1 ]]; then
+  run_self_test
+  exit 0
+fi
 
 if [[ "$OUT_EXPLICIT" -eq 0 ]]; then
   OUT_DIR="${DEFAULT_OUT}"
@@ -451,11 +602,10 @@ echo "${ELF_HDR}" | grep -q "Class:[[:space:]]*ELF64" || { echo "error: not ELF6
 echo "${ELF_HDR}" | grep -q "Machine:[[:space:]]*Advanced Micro Devices X86-64" || { echo "error: not x86-64" >&2; exit 1; }
 echo "${ELF_HDR}" | grep -q "Type:[[:space:]]*DYN" || { echo "error: not DYN shared object" >&2; exit 1; }
 
-# Verify Agave Geyser plugin entry symbol exists.
-"${LLVM_READELF_BIN}" --dyn-syms "${OUT_SO}" | grep -q "_create_plugin" || {
-  echo "error: missing required _create_plugin exported symbol" >&2
-  exit 1
-}
+# Verify Agave Geyser plugin entry symbol strictly in dynamic symbol table (P2-04):
+# exact name `_create_plugin`, defined section (not UND), GLOBAL, DEFAULT visibility, FUNC.
+DYN_SYMS_OUT="$("${LLVM_READELF_BIN}" --wide --dyn-syms "${OUT_SO}")"
+verify_create_plugin_dyn_sym "${DYN_SYMS_OUT}"
 
 # Verify NEEDED entries have no host macOS libraries or absolute paths.
 DYNAMIC_SEC="$("${LLVM_READELF_BIN}" -d "${OUT_SO}")"
@@ -475,38 +625,7 @@ done <<< "${NEEDED_LIST}"
 # Verify all GLIBC_* symbol-version requirements are readable and <= MAX_GLIBC (no `|| true`, P2-05).
 VERSION_INFO_OUT="$("${LLVM_READELF_BIN}" --version-info "${OUT_SO}")"
 GLIBC_INFO_JSON="${CROSS_TARGET_DIR}/glibc-info.json"
-python3 - "${VERSION_INFO_OUT}" "${NEEDED_LIST}" "${MAX_GLIBC}" "${GLIBC_INFO_JSON}" <<'PY'
-import json, re, sys
-
-version_info, needed_raw, max_glibc, out_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-needed = [line.strip() for line in needed_raw.splitlines() if line.strip()]
-raw_matches = set(re.findall(r"GLIBC_([0-9]+\.[0-9]+(?:\.[0-9]+)?)", version_info))
-
-def parse_ver(v):
-    return tuple(int(x) for x in v.split("."))
-
-sorted_vers = sorted(raw_matches, key=parse_ver)
-needs_libc = any(lib.startswith("libc.so.") for lib in needed)
-if needs_libc and not sorted_vers:
-    sys.stderr.write("error: ELF links libc.so but no GLIBC_* symbol versions were extracted from --version-info\n")
-    sys.exit(1)
-
-highest = sorted_vers[-1] if sorted_vers else "none"
-if sorted_vers:
-    if parse_ver(highest) > parse_ver(max_glibc):
-        sys.stderr.write(f"error: ELF requires GLIBC_{highest} > allowed GLIBC_{max_glibc}\n")
-        sys.exit(1)
-
-with open(out_json, "w", encoding="utf-8") as fp:
-    json.dump(
-        {
-            "highest_glibc": highest,
-            "glibc_versions": [f"GLIBC_{v}" for v in sorted_vers],
-        },
-        fp,
-        sort_keys=True,
-    )
-PY
+verify_glibc_versions "${VERSION_INFO_OUT}" "${NEEDED_LIST}" "${MAX_GLIBC}" "${GLIBC_INFO_JSON}"
 HIGHEST_GLIBC="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["highest_glibc"])' "${GLIBC_INFO_JSON}")"
 
 # Extract embedded GetVersion git string & full ORDER_GIT_SHA from the built .so.
