@@ -378,7 +378,8 @@ impl BankManager {
         self.published_head
     }
 
-    /// Returns completed child banks whose resolved parent matches `parent_key` and `slot > parent_slot`.
+    /// Returns completed child banks whose resolved parent matches `parent_key` and `slot > parent_slot`,
+    /// excluding any child already published, retired, or ruled out by a validated Confirmed/Rooted edge.
     pub fn completed_children_of(&self, parent_key: BankKey) -> Vec<BankKey> {
         let Some(parent_delta) = self.completed.get(&parent_key) else {
             return Vec::new();
@@ -395,6 +396,12 @@ impl BankManager {
                     && d.bank.parent_last_blockhash == parent_hash
                     && !self.published_chain.contains(&k)
                     && !self.retired.contains_key(&k)
+                    && !is_abandoned(&self.roots, k)
+                    && !is_abandoned_by_confirmed(&self.confirmed, k)
+                    && self
+                        .authoritative_by_slot
+                        .get(&k.0)
+                        .is_none_or(|&winner| winner == k.1)
                 {
                     Some(k)
                 } else {
@@ -1434,6 +1441,15 @@ impl BankManager {
                     "conflicting_confirmed_parent_slot",
                 ));
             }
+            if existing_conf
+                .validated_parent
+                .is_some_and(|(vp, _)| parent_slot.is_some_and(|p| p != vp))
+            {
+                return Err(self.fail_epoch(
+                    Invalidation::SourceConflict,
+                    "conflicting_confirmed_parent_slot",
+                ));
+            }
         }
 
         // If any protected bank (published, baseline, or normalization ancestor closure) is
@@ -1505,10 +1521,14 @@ impl BankManager {
     }
 
     /// Validates recorded `ConfirmedRecord` parent edges against each confirmed bank's
-    /// `BlockMeta`/hash and unique known exact parent identity (D3).
+    /// `BlockMeta`/hash and unique known exact parent identity (D3 / P0-02).
     ///
-    /// - Insufficient evidence (no `parent_slot`, missing `BlockMeta`, or parent not yet
-    ///   completed/published) keeps pending banks untouched and retries on subsequent arrivals.
+    /// - When `Confirmed` carries `parent_slot = None` (real Agave 4.5.2 callback shape), derives
+    ///   `confirmed_parent_slot` from the exact `(slot, bank_id)`'s verified `BlockMeta` (cross-checked
+    ///   against `CreatedBank`, `Processed`, and `Receipt` where present) and resolves the unique
+    ///   parent bank matching `parent_last_blockhash`.
+    /// - Insufficient evidence (missing `BlockMeta`, or parent not yet completed/published) keeps
+    ///   pending banks untouched and retries on subsequent arrivals.
     /// - Contradiction (parent_slot mismatch, parent hash conflict against published/authoritative
     ///   bank, or multiple banks at `parent_slot` sharing `parent_last_blockhash`) revokes.
     /// - Validated skip range `(parent_slot, slot)` retires unpublished banks in that range and
@@ -1523,10 +1543,7 @@ impl BankManager {
             else {
                 continue;
             };
-            let Some(confirmed_parent_slot) = parent_slot_opt else {
-                continue;
-            };
-            if confirmed_parent_slot >= slot {
+            if parent_slot_opt.is_some_and(|p| p >= slot) {
                 return Err(self.fail_epoch(
                     Invalidation::SourceConflict,
                     "confirmed_parent_slot_not_less_than_slot",
@@ -1534,17 +1551,26 @@ impl BankManager {
             }
 
             // 1. Cross-check against the confirmed bank's own callbacks / BlockMeta / CompletedDelta.
-            let (meta_parent_hash, completed_parent_id) =
+            let (confirmed_parent_slot, meta_parent_hash, completed_parent_id) =
                 if let Some(delta) = self.completed.get(&(slot, bank_id)) {
-                    if delta.bank.parent_slot != confirmed_parent_slot {
+                    let derived_parent_slot = delta.bank.parent_slot;
+                    if let Some(explicit_parent) = parent_slot_opt {
+                        if derived_parent_slot != explicit_parent {
+                            return Err(self.fail_epoch(
+                                Invalidation::SourceConflict,
+                                "confirmed_parent_slot_mismatch_with_blockmeta",
+                            ));
+                        }
+                    }
+                    if derived_parent_slot >= slot {
                         return Err(self.fail_epoch(
                             Invalidation::SourceConflict,
-                            "confirmed_parent_slot_mismatch_with_blockmeta",
+                            "confirmed_parent_slot_not_less_than_slot",
                         ));
                     }
                     let cid = ((delta.bank.flags & BANK_FLAG_PARENT_ID_PRESENT) != 0)
                         .then_some(delta.bank.parent_bank_id);
-                    (delta.bank.parent_last_blockhash, cid)
+                    (derived_parent_slot, delta.bank.parent_last_blockhash, cid)
                 } else if let Some(acc) = self.pending.get(&(slot, bank_id)) {
                     match acc.consistent_declared_parent_slot() {
                         Err(()) => {
@@ -1553,19 +1579,30 @@ impl BankManager {
                                 "confirmed_bank_parent_slot_conflict",
                             ));
                         }
-                        Ok(Some(decl_p)) if decl_p != confirmed_parent_slot => {
-                            return Err(self.fail_epoch(
-                                Invalidation::SourceConflict,
-                                "confirmed_parent_slot_mismatch_with_blockmeta",
-                            ));
+                        Ok(Some(decl_p)) => {
+                            if let Some(explicit_parent) = parent_slot_opt {
+                                if decl_p != explicit_parent {
+                                    return Err(self.fail_epoch(
+                                        Invalidation::SourceConflict,
+                                        "confirmed_parent_slot_mismatch_with_blockmeta",
+                                    ));
+                                }
+                            }
                         }
-                        Ok(_) => {}
+                        Ok(None) => {}
                     }
                     let Some((meta, _)) = acc.blockmeta else {
                         // Insufficient evidence: BlockMeta/hash not yet observed.
                         continue;
                     };
-                    (meta.parent_last_blockhash, None)
+                    let derived_parent_slot = meta.parent_slot;
+                    if derived_parent_slot >= slot {
+                        return Err(self.fail_epoch(
+                            Invalidation::SourceConflict,
+                            "confirmed_parent_slot_not_less_than_slot",
+                        ));
+                    }
+                    (derived_parent_slot, meta.parent_last_blockhash, None)
                 } else {
                     // Insufficient evidence: Confirmed arrived before bank metadata.
                     continue;
@@ -3235,5 +3272,169 @@ mod tests {
         assert_eq!(mgr.epoch().budgets.root_retired_entries.used(), 1);
         assert!(!mgr.epoch().is_revoked());
         assert_eq!(mgr.root_for_slot(102).map(|r| r.bank_id), Some(1020));
+    }
+
+    fn insert_completed_unit_bank(
+        mgr: &mut BankManager,
+        slot: u64,
+        bank_id: u64,
+        parent_slot: u64,
+        parent_bank_id: Option<u64>,
+        last_blockhash: [u8; 32],
+        parent_last_blockhash: [u8; 32],
+        seq_base: u64,
+        t0: u64,
+    ) {
+        let mut flags = 0u64;
+        if parent_bank_id.is_some() {
+            flags |= BANK_FLAG_PARENT_ID_PRESENT;
+        }
+        let bank = BankRecord {
+            slot,
+            bank_id,
+            parent_slot,
+            parent_bank_id: parent_bank_id.unwrap_or(0),
+            flags,
+            last_blockhash,
+            parent_last_blockhash,
+            bank_hash: [0u8; 32],
+            footer_digest: [0u8; 32],
+            created_seq: seq_base,
+            processed_seq: seq_base + 2,
+            blockmeta_seq: seq_base + 1,
+            created_mono_ns: t0,
+            processed_mono_ns: t0 + 30,
+            blockmeta_mono_ns: t0 + 20,
+        };
+        let key_counts: Vec<KeyCountRecord> = mgr
+            .epoch
+            .manifest
+            .iter()
+            .map(|e| KeyCountRecord {
+                key: e.key,
+                admitted: 0,
+                retained: 0,
+                last_ingress_seq: 0,
+                selected_write_version: 0,
+            })
+            .collect();
+        let completion = CompletionRecord {
+            kind: CompletionKind::DeltaProof,
+            checks: COMPLETION_CHECKS_FULL,
+            account_fence_seq: seq_base + 1,
+            admitted_account_callbacks: 0,
+            retained_account_callbacks: 0,
+            signed_callbacks: 0,
+            null_callbacks: 0,
+            expected_transactions: 0,
+            observed_transactions: 0,
+            expected_entries: 0,
+            observed_entries: 0,
+            first_account_seq: 0,
+            last_account_seq: 0,
+            distinct_changed_keys: 0,
+            duplicate_account_callbacks: 0,
+            parent_publication_id: [0u8; 32],
+            baseline_root_digest: [0u8; 32],
+            key_counts_digest: [0u8; 32],
+            account_events_digest: [0u8; 32],
+            transactions_digest: [0u8; 32],
+            entries_digest: [0u8; 32],
+            delta_digest: [0u8; 32],
+            blockmeta_digest: hash_blockmeta(&bank, 0, 0),
+            processed_digest: hash_processed(&bank),
+            footer_digest: [0u8; 32],
+            normalization_path_digest: [0u8; 32],
+            first_account_mono_ns: 0,
+            last_account_mono_ns: 0,
+            seal_mono_ns: t0 + 40,
+            error_code: 0,
+            flags: 0,
+        };
+        let delta = CompletedDelta {
+            bank,
+            completion,
+            key_counts,
+            delta_accounts: Vec::new(),
+            executed_transaction_count: 0,
+            entries_count: 0,
+            seal_mono_ns: t0 + 40,
+            _delta_ticket: mgr.epoch.budgets.retained_delta_bytes.reserve(1).expect("dt"),
+            _meta_ticket: mgr.epoch.budgets.metadata_index_bytes.reserve(1).expect("mt"),
+        };
+        mgr.sealed_banks.insert((slot, bank_id));
+        if let Some(pbid) = parent_bank_id {
+            mgr.lineage_parents.insert((slot, bank_id), (parent_slot, pbid));
+        }
+        mgr.completed.insert((slot, bank_id), delta);
+    }
+
+    #[test]
+    fn rw2_p0_02_completed_children_of_excludes_child_ruled_out_by_confirmed_none_edge() {
+        let (mut mgr, _dir) = test_bank_manager("p002-completed-child", ExtraBudgetCaps::hard_caps());
+        let t0: u64 = 4_000_000_000;
+
+        // Complete and publish H=(100, 1000) (parent 99 <= activation 99).
+        insert_completed_unit_bank(&mut mgr, 100, 1000, 99, None, [0xaa; 32], [0x99; 32], 10, t0);
+        mgr.mark_published_bank((100, 1000));
+
+        // L=(101, 1010) completes BEFORE W=(102, 1020)'s Confirmed edge is provable.
+        insert_completed_unit_bank(
+            &mut mgr,
+            101,
+            1010,
+            100,
+            Some(1000),
+            [0x11; 32],
+            [0xaa; 32],
+            20,
+            t0 + 100,
+        );
+        assert_eq!(mgr.completed_children_of((100, 1000)), vec![(101, 1010)]);
+
+        // Confirmed(102, None, 1020) arrives before W's BlockMeta -> not yet provable.
+        mgr.on_confirmed(102, 1020, None, 30)
+            .expect("confirmed W None");
+        assert_eq!(mgr.completed_children_of((100, 1000)), vec![(101, 1010)]);
+
+        // Now W's BlockMeta arrives (parent=100, parent_hash=[0xaa; 32]), even while W is still pending!
+        mgr.on_block_meta(
+            BankMeta {
+                slot: 102,
+                bank_id: 1020,
+                parent_slot: 100,
+                last_blockhash: [0x22; 32],
+                parent_last_blockhash: [0xaa; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 200,
+            },
+            31,
+            t0 + 200,
+        )
+        .expect("blockmeta W");
+
+        // Confirmed edge (100, 1000) -> (102, 1020) is now validated: L must be retired and
+        // excluded from completed_children_of((100, 1000)).
+        assert!(mgr.is_retired((101, 1010)));
+        assert!(mgr.completed_children_of((100, 1000)).is_empty());
+
+        // Defense-in-depth check: even if a completed child remained in `self.completed` at a
+        // skipped slot, `completed_children_of` must still exclude it via `is_abandoned_by_confirmed`.
+        insert_completed_unit_bank(
+            &mut mgr,
+            101,
+            1011,
+            100,
+            Some(1000),
+            [0x12; 32],
+            [0xaa; 32],
+            40,
+            t0 + 300,
+        );
+        assert!(
+            mgr.completed_children_of((100, 1000)).is_empty(),
+            "completed_children_of must exclude any child ruled out by a validated Confirmed edge"
+        );
     }
 }

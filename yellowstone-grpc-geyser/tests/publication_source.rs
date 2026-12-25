@@ -10258,3 +10258,534 @@ fn rw2_p0_01_bootstrap_revocation_during_pre_release_barrier(
         }
     }
 }
+
+#[derive(Debug, Clone, Copy)]
+enum P002ArrivalOrder {
+    /// Confirmed(None) arrives AFTER W's BlockMeta and Processed (W completed).
+    ConfirmedAfterBlockMetaAndProcessed,
+    /// Confirmed(None) arrives BEFORE W's Processed and BlockMeta (Processed -> BlockMeta).
+    ConfirmedBeforeProcessedThenBlockMeta,
+    /// Confirmed(None) arrives BEFORE W's BlockMeta and Processed (BlockMeta -> Processed).
+    ConfirmedBeforeBlockMetaThenProcessed,
+}
+
+#[rstest::rstest]
+#[case::confirmed_after(P002ArrivalOrder::ConfirmedAfterBlockMetaAndProcessed)]
+#[case::confirmed_before_proc_then_meta(P002ArrivalOrder::ConfirmedBeforeProcessedThenBlockMeta)]
+#[case::confirmed_before_meta_then_proc(P002ArrivalOrder::ConfirmedBeforeBlockMetaThenProcessed)]
+fn rw2_p0_02_confirmed_none_validates_parent_from_blockmeta_and_retires_skipped_loser(
+    #[case] order: P002ArrivalOrder,
+) {
+    let tag = format!("rw2-p0-02-none-{order:?}");
+    let td = TestDir::new(&tag);
+    let producer = start_producer(
+        &td,
+        132,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+    let ep = producer.active_epoch().expect("ep");
+    let t0 = now_ns() + 50_000;
+
+    // Skipped loser L=(101, 1010) (missing receipt) and its descendant D=(103, 1030).
+    let hash_l = [0x11; 32];
+    let _ = feed_bank_events_without_receipt(
+        &producer,
+        101,
+        1010,
+        100,
+        hash_l,
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        t0,
+    );
+    complete_bank_events(
+        &producer,
+        103,
+        1030,
+        101,
+        [0x33; 32],
+        hash_l,
+        &[],
+        0,
+        0,
+        false,
+        t0 + 5_000,
+    );
+
+    let w_meta = BankMeta {
+        slot: 102,
+        bank_id: 1020,
+        parent_slot: 100,
+        last_blockhash: [0x22; 32],
+        parent_last_blockhash: [100u8; 32],
+        executed_transaction_count: 0,
+        entries_count: 0,
+        callback_mono_ns: t0 + 10_300,
+    };
+
+    match order {
+        P002ArrivalOrder::ConfirmedAfterBlockMetaAndProcessed => {
+            complete_bank_events(
+                &producer,
+                102,
+                1020,
+                100,
+                [0x22; 32],
+                [100u8; 32],
+                &[],
+                0,
+                0,
+                false,
+                t0 + 10_000,
+            );
+            // Before Confirmed, L and D are still pending.
+            let pre = producer
+                .query_bank_status((101, 1010))
+                .expect("q pre")
+                .expect("ep");
+            assert!(!pre.target_retired && pre.pending_count == 2);
+
+            // Real Agave 4.5.2 Confirmed shape: parent_slot = None.
+            producer
+                .on_confirmed(102, 1020, None, t0 + 15_000)
+                .expect("confirmed W None");
+            producer.flush().expect("flush confirmed W None");
+        }
+        P002ArrivalOrder::ConfirmedBeforeProcessedThenBlockMeta => {
+            // Confirmed(None) arrives first -> missing BlockMeta, must stay pending.
+            producer
+                .on_confirmed(102, 1020, None, t0 + 8_000)
+                .expect("early confirmed W None");
+            producer
+                .on_created_bank(102, 1020, Some(100), t0 + 9_000)
+                .expect("cb W");
+            producer
+                .on_processed(102, 1020, Some(100), t0 + 9_500)
+                .expect("proc W");
+            producer.flush().expect("flush before blockmeta");
+
+            // Still missing BlockMeta -> L and D MUST NOT be retired yet!
+            let mid = producer
+                .query_bank_status((101, 1010))
+                .expect("q mid")
+                .expect("ep");
+            assert!(
+                !mid.target_retired,
+                "Confirmed(None) + Processed without BlockMeta must stay pending"
+            );
+
+            // Now BlockMeta arrives -> revalidation derives parent=100 and retires L + D!
+            feed_four_sysvars(&producer, 102, 1020, t0 + 10_010);
+            producer.close_accounts(w_meta).expect("close W");
+            producer.flush().expect("flush blockmeta W");
+        }
+        P002ArrivalOrder::ConfirmedBeforeBlockMetaThenProcessed => {
+            producer
+                .on_confirmed(102, 1020, None, t0 + 8_000)
+                .expect("early confirmed W None");
+            producer
+                .on_created_bank(102, 1020, Some(100), t0 + 9_000)
+                .expect("cb W");
+            feed_four_sysvars(&producer, 102, 1020, t0 + 10_010);
+            producer.close_accounts(w_meta).expect("close W");
+            producer.flush().expect("flush blockmeta W");
+
+            // Late Processed arrives with matching parent -> stays valid & Ready.
+            producer
+                .on_processed(102, 1020, Some(100), t0 + 11_000)
+                .expect("late proc W");
+            producer.flush().expect("flush late proc W");
+        }
+    }
+
+    // L and D must be retired and never published.
+    let st_l = producer
+        .query_bank_status((101, 1010))
+        .expect("q L")
+        .expect("ep");
+    let st_d = producer
+        .query_bank_status((103, 1030))
+        .expect("q D")
+        .expect("ep");
+    assert!(st_l.target_retired && !st_l.target_completed, "L must retire");
+    assert!(st_d.target_retired && !st_d.target_completed, "D must retire");
+
+    // Finish W if not yet completed, so W publishes as gen 2 (never L!).
+    if !matches!(order, P002ArrivalOrder::ConfirmedAfterBlockMetaAndProcessed) {
+        producer
+            .on_reconstructed(ReconstructionReceipt {
+                slot: 102,
+                bank_id: 1020,
+                parent_slot: 100,
+                sysvar_mask: 0x0f,
+                footer_required: false,
+                footer_present: false,
+                tx_count: 0,
+                entry_count: 0,
+                blockmeta_digest: hash_block_meta_fields(
+                    102,
+                    1020,
+                    100,
+                    [0x22; 32],
+                    [100u8; 32],
+                    0,
+                    0,
+                ),
+                footer_digest: [0u8; 32],
+            })
+            .expect("receipt W");
+        producer.flush().expect("flush W complete");
+    }
+
+    let snap = producer.control_snapshot().expect("ctrl");
+    assert_eq!(snap.state, Some(ControlState::Ready));
+    assert_eq!(snap.fatal_code, 0);
+    assert_eq!(snap.latest_generation, 2);
+    let page2 = read_generation_page(&producer, ep.coverage_epoch, 2);
+    assert_eq!(page2.bank().slot, 102);
+
+    // Past L's 15s deadline: no CompletionTimeout!
+    producer
+        .tick_deadlines_at(t0 + 15_000_000_000)
+        .expect("tick past L deadline");
+    let snap_after = producer.control_snapshot().expect("ctrl after");
+    assert_eq!(snap_after.state, Some(ControlState::Ready));
+    assert_eq!(snap_after.fatal_code, 0);
+}
+
+#[test]
+fn rw2_p0_02_confirmed_none_missing_blockmeta_stays_pending_and_contradictory_fails() {
+    // Subcase A: Confirmed(None) with CreatedBank + Processed but NO BlockMeta must stay pending.
+    {
+        let td = TestDir::new("rw2-p0-02-none-no-meta");
+        let producer = start_producer(
+            &td,
+            133,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let t0 = now_ns() + 50_000;
+
+        producer
+            .on_created_bank(101, 1010, Some(100), t0)
+            .expect("cb L");
+        producer
+            .on_created_bank(102, 1020, Some(100), t0 + 100)
+            .expect("cb W");
+        producer
+            .on_processed(102, 1020, Some(100), t0 + 200)
+            .expect("proc W");
+        producer
+            .on_confirmed(102, 1020, None, t0 + 300)
+            .expect("confirmed W None");
+        producer.flush().expect("flush");
+
+        let st_l = producer
+            .query_bank_status((101, 1010))
+            .expect("q L")
+            .expect("ep");
+        assert!(
+            !st_l.target_retired,
+            "Confirmed(None) without BlockMeta must never retire L from slot numbers alone"
+        );
+        assert_eq!(st_l.pending_count, 2);
+
+        producer
+            .tick_deadlines_at(t0 + 15_000_000_000)
+            .expect("tick 15s");
+        let snap = producer.control_snapshot().expect("ctrl");
+        assert_eq!(snap.state, Some(ControlState::Invalid));
+        assert_eq!(snap.fatal_code, Invalidation::CompletionTimeout.code());
+    }
+
+    // Subcase B: Confirmed(None) with contradictory CreatedBank vs BlockMeta parent_slot fails SourceConflict.
+    {
+        let td = TestDir::new("rw2-p0-02-none-contradict-parent");
+        let producer = start_producer(
+            &td,
+            134,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("ep");
+        let t0 = now_ns() + 50_000;
+
+        producer
+            .on_created_bank(101, 1010, Some(100), t0)
+            .expect("cb L");
+        producer
+            .on_created_bank(102, 1020, Some(101), t0 + 100)
+            .expect("cb W parent=101");
+        producer
+            .on_confirmed(102, 1020, None, t0 + 200)
+            .expect("confirmed W None");
+        producer
+            .close_accounts(BankMeta {
+                slot: 102,
+                bank_id: 1020,
+                parent_slot: 100, // contradicts CreatedBank parent=101
+                last_blockhash: [0x22; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 300,
+            })
+            .expect("contradictory blockmeta");
+        producer.flush().expect("flush");
+
+        assert!(ep.is_revoked());
+        assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
+        assert_eq!(ep.fatal_trigger(), Some("confirmed_bank_parent_slot_conflict"));
+    }
+
+    // Subcase C: Confirmed(None) + BlockMeta(parent=100) validated, then late Processed(parent=101) contradicts -> SourceConflict.
+    {
+        let td = TestDir::new("rw2-p0-02-none-late-proc-contradict");
+        let producer = start_producer(
+            &td,
+            135,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("ep");
+        let t0 = now_ns() + 50_000;
+
+        producer
+            .on_confirmed(102, 1020, None, t0 + 100)
+            .expect("confirmed W None");
+        producer
+            .close_accounts(BankMeta {
+                slot: 102,
+                bank_id: 1020,
+                parent_slot: 100,
+                last_blockhash: [0x22; 32],
+                parent_last_blockhash: [100u8; 32],
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 200,
+            })
+            .expect("blockmeta W");
+        producer.flush().expect("flush valid edge");
+        assert!(!ep.is_revoked());
+
+        producer
+            .on_processed(102, 1020, Some(101), t0 + 300)
+            .expect("late contradicting processed");
+        producer.flush().expect("flush late proc");
+
+        assert!(ep.is_revoked());
+        assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
+        assert_eq!(ep.fatal_trigger(), Some("confirmed_bank_parent_slot_conflict"));
+    }
+
+    // Subcase D: Confirmed(None) + BlockMeta with contradicting parent_last_blockhash fails ForkSuperseded.
+    {
+        let td = TestDir::new("rw2-p0-02-none-contradict-hash");
+        let producer = start_producer(
+            &td,
+            136,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+        let ep = producer.active_epoch().expect("ep");
+        let t0 = now_ns() + 50_000;
+
+        producer
+            .on_confirmed(102, 1020, None, t0 + 100)
+            .expect("confirmed W None");
+        producer
+            .close_accounts(BankMeta {
+                slot: 102,
+                bank_id: 1020,
+                parent_slot: 100,
+                last_blockhash: [0x22; 32],
+                parent_last_blockhash: [0xee; 32], // contradicts published H100=[100u8; 32]
+                executed_transaction_count: 0,
+                entries_count: 0,
+                callback_mono_ns: t0 + 200,
+            })
+            .expect("wrong parent hash blockmeta");
+        producer.flush().expect("flush");
+
+        assert!(ep.is_revoked());
+        assert_eq!(ep.fatal_reason(), Some(Invalidation::ForkSuperseded));
+        assert_eq!(
+            ep.fatal_trigger(),
+            Some("confirmed_parent_hash_conflicts_with_published_slot")
+        );
+    }
+}
+
+#[test]
+fn rw2_p0_02_l101_completes_before_w102_edge_provable_must_not_publish() {
+    let td = TestDir::new("rw2-p0-02-l101-before-w102");
+    let producer = start_producer(
+        &td,
+        137,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    producer.observe_callback(97);
+    let manifest = standard_manifest();
+    let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+    let ep = producer.active_epoch().expect("ep");
+    let t0 = now_ns();
+
+    complete_bank_events(&producer, 98, 98, 97, [98u8; 32], [97u8; 32], &[], 0, 0, true, t0);
+    complete_bank_events(
+        &producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            42,
+            true,
+            9,
+            &[0x00, 0x01, 0xfe],
+            11,
+            None,
+        )],
+        0,
+        0,
+        true,
+        t0 + 10_000,
+    );
+    complete_bank_events(
+        &producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 20_000,
+    );
+
+    // L=(101, 1010) completes BEFORE W=(102, 1020)'s Confirmed(None) edge is provable.
+    complete_bank_events(
+        &producer,
+        101,
+        1010,
+        100,
+        [0x11; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        t0 + 25_000,
+    );
+    let st_l_pre = producer
+        .query_bank_status((101, 1010))
+        .expect("q L pre")
+        .expect("ep");
+    assert!(st_l_pre.target_completed && !st_l_pre.target_retired);
+
+    // W=(102, 1020) gets Confirmed(None) first (unprovable without BlockMeta), then BlockMeta
+    // (still missing receipt, so W itself is not completed yet).
+    producer
+        .on_confirmed(102, 1020, None, t0 + 30_000)
+        .expect("confirmed W None");
+    let receipt_w = feed_bank_events_without_receipt(
+        &producer,
+        102,
+        1020,
+        100,
+        [0x22; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        t0 + 31_000,
+    );
+    producer.flush().expect("flush proven W edge");
+
+    let st_l_post = producer
+        .query_bank_status((101, 1010))
+        .expect("q L post")
+        .expect("ep");
+    assert!(
+        st_l_post.target_retired && !st_l_post.target_completed,
+        "L101 must be retired once W102's Confirmed(None) edge is proven via BlockMeta"
+    );
+
+    // Submit baselines and finish BootstrapRoot at H100 (gen 1) -> L101 must NOT publish as gen 2!
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        98,
+        98,
+        98,
+        0,
+        &manifest[0..1],
+        &[Some(([0x02; 32], 41, true, 9, vec![0x00, 0x01, 0xfd]))],
+    );
+    let b1 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        1,
+        99,
+        99,
+        98,
+        1,
+        &manifest[1..2],
+        &[None],
+    );
+    let b2 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        2,
+        99,
+        99,
+        98,
+        2,
+        &manifest[2..3],
+        &[Some((SYSVAR_OWNER, 1, false, 0, clock_data(99)))],
+    );
+    producer.submit_baseline(b0).expect("b0");
+    producer.submit_baseline(b1).expect("b1");
+    producer.submit_baseline(b2).expect("b2");
+    let id1 = producer.finish_baseline().expect("finish bootstrap gen 1");
+    assert_eq!(id1.generation, 1);
+    producer.flush().expect("flush after bootstrap");
+
+    let snap1 = producer.control_snapshot().expect("ctrl 1");
+    assert_eq!(snap1.state, Some(ControlState::Ready));
+    assert_eq!(
+        snap1.latest_generation, 1,
+        "L101 must never be published after W102's Confirmed edge is proven"
+    );
+
+    // When W102 receives its receipt, W102 publishes as gen 2.
+    producer.on_reconstructed(receipt_w).expect("receipt W");
+    producer.flush().expect("flush W gen 2");
+    let snap2 = producer.control_snapshot().expect("ctrl 2");
+    assert_eq!(snap2.state, Some(ControlState::Ready));
+    assert_eq!(snap2.latest_generation, 2);
+    assert_eq!(read_generation_page(&producer, ep.coverage_epoch, 2).bank().slot, 102);
+}
