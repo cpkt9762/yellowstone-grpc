@@ -140,6 +140,33 @@ impl PluginInner {
     }
 }
 
+/// RAII startup guard that shuts down a newly started [`PublicationProducer`] (joining its
+/// worker/IPC threads and unlinking its control socket) if any subsequent `on_load` step exits
+/// early with `?` before [`PluginInner`] takes ownership (P1-10).
+struct PublicationStartupGuard(Option<Arc<crate::publication::PublicationProducer>>);
+
+impl PublicationStartupGuard {
+    const fn new(producer: Option<Arc<crate::publication::PublicationProducer>>) -> Self {
+        Self(producer)
+    }
+
+    fn as_ref(&self) -> Option<&Arc<crate::publication::PublicationProducer>> {
+        self.0.as_ref()
+    }
+
+    fn disarm(mut self) -> Option<Arc<crate::publication::PublicationProducer>> {
+        self.0.take()
+    }
+}
+
+impl Drop for PublicationStartupGuard {
+    fn drop(&mut self) {
+        if let Some(producer) = self.0.take() {
+            producer.shutdown();
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Plugin {
     inner: Option<PluginInner>,
@@ -247,6 +274,8 @@ impl GeyserPlugin for Plugin {
                 _ => None,
             };
 
+        let publication_guard = PublicationStartupGuard::new(publication);
+
         // Setup logger
         solana_logger::setup_with_default(&config.log.level);
 
@@ -288,7 +317,7 @@ impl GeyserPlugin for Plugin {
         let dynamic_pre_accounts_for_grpc = Arc::clone(&dynamic_pre_accounts_program_ids);
         let shm_state_for_grpc = Arc::clone(&shm_state);
         let shm_path_for_grpc = shm_path.clone();
-        let publication_for_grpc = publication.as_ref().map(Arc::clone);
+        let publication_for_grpc = publication_guard.as_ref().map(Arc::clone);
         let result = runtime.block_on(async move {
             static CRYPTO_PROVIDER_INIT: Once = Once::new();
 
@@ -348,7 +377,7 @@ impl GeyserPlugin for Plugin {
             dynamic_pre_accounts_program_ids,
             shm_state,
             shm_path,
-            publication,
+            publication: publication_guard.disarm(),
             owner_reject_registry: grpc_service_result.owner_reject_registry,
             plugin_cancellation_token,
             plugin_task_tracker,

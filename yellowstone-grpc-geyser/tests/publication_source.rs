@@ -11087,3 +11087,113 @@ fn rw2_p1_01_confirmed_to_rooted_then_contradictory_blockmeta_fails_closed() {
         );
     }
 }
+
+#[test]
+fn rw2_p1_10_on_load_failure_cleans_up_socket_and_allows_retry_on_same_path() {
+    let td = TestDir::new("rw2-p1-10-onload-fail");
+    // Occupy an ephemeral localhost TCP port so GrpcService::create fails AFTER
+    // PublicationProducer::start has already bound `td.sock_path` and spawned threads.
+    let occupant =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupant tcp listener");
+    let occupied_addr = occupant.local_addr().expect("occupant local_addr");
+
+    let cfg_path = td.root.join("plugin-p1-10.json");
+    let cfg_json = serde_json::json!({
+        "libpath": "/unused.so",
+        "grpc": {
+            "address": occupied_addr.to_string(),
+            "channel_capacity": "128"
+        },
+        "publication": {
+            "enabled": true,
+            "control_socket": td.sock_path.to_string_lossy(),
+            "data_root": td.data_root().to_string_lossy(),
+            "consumer_uid": current_euid(),
+            "node_binding": {
+                "genesis_hash": bs58::encode([0x09; 32]).into_string(),
+                "validator_identity": bs58::encode([0x0a; 32]).into_string(),
+                "validator_git": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+                "build_manifest_hash": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+                "deployment_binding_hash": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+            }
+        }
+    });
+    fs::write(
+        &cfg_path,
+        serde_json::to_vec(&cfg_json).expect("serialize plugin config"),
+    )
+    .expect("write plugin config");
+    let cfg_str = cfg_path.to_str().expect("utf8 cfg path");
+
+    // 1. First on_load must fail because gRPC listen address is occupied.
+    let mut plugin = Plugin::default();
+    let err = plugin
+        .on_load(cfg_str, false)
+        .expect_err("on_load must fail when gRPC listen address is already occupied");
+    assert!(
+        plugin.publication().is_none(),
+        "failed on_load must leave PluginInner uninstalled (err={err:?})"
+    );
+    assert!(
+        !td.sock_path.exists(),
+        "startup RAII guard must shut down producer and remove control socket on on_load failure"
+    );
+
+    // 2. Free the occupied address; a second on_load on the exact same control socket path must succeed.
+    drop(occupant);
+    plugin
+        .on_load(cfg_str, false)
+        .expect("second on_load on same socket path must succeed once gRPC address is freed");
+    assert!(
+        td.sock_path.exists(),
+        "successful second on_load must bind control socket"
+    );
+    assert!(plugin.publication().is_some());
+
+    // Verify the newly started IPC server responds cleanly to Hello.
+    let mut client =
+        IpcControlClient::connect(&td.sock_path, std::time::Duration::from_secs(2))
+            .expect("connect ipc client");
+    let (src, _limits) = client.hello().expect("ipc hello");
+    assert_eq!(src.genesis_hash, [0x09; 32]);
+    drop(client);
+
+    plugin.on_unload();
+    assert!(
+        !td.sock_path.exists(),
+        "on_unload must clean up control socket"
+    );
+}
+
+#[test]
+fn rw2_p1_10_dropping_producer_without_shutdown_breaks_ipc_cycle_and_cleans_socket() {
+    let td = TestDir::new("rw2-p1-10-drop-cycle");
+    let producer = start_producer(
+        &td,
+        141,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        true,
+    );
+    assert!(td.sock_path.exists());
+
+    // Exercise an IPC client connection (and leave it open/idle) before dropping producer.
+    let mut client =
+        IpcControlClient::connect(&td.sock_path, std::time::Duration::from_secs(2))
+            .expect("connect ipc");
+    let (_src, _limits) = client.hello().expect("ipc hello");
+
+    let weak = Arc::downgrade(&producer);
+    drop(producer);
+
+    assert!(
+        weak.upgrade().is_none(),
+        "dropping last Arc<PublicationProducer> must drop producer (no IPC reference cycle)"
+    );
+    assert!(
+        !td.sock_path.exists(),
+        "Drop of PublicationProducer must join IPC server and remove control socket"
+    );
+    drop(client);
+}

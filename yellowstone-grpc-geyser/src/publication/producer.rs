@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, Weak,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -328,8 +328,10 @@ impl PublicationProducer {
         });
 
         if let Some(socket_path) = control_socket {
-            let cloned = Arc::clone(&producer);
-            let backend: Arc<dyn IpcBackend> = cloned;
+            // Break the IPC accept-thread <-> PublicationProducer strong reference cycle (P1-10)
+            // by passing a `Weak<dyn IpcBackend>` so Drop and shutdown complete cleanly.
+            let weak: Weak<Self> = Arc::downgrade(&producer);
+            let backend: Weak<dyn IpcBackend> = weak;
             let server = PublicationIpcServer::start(socket_path, backend)?;
             if let Ok(mut guard) = producer.ipc_server.lock() {
                 *guard = Some(server);

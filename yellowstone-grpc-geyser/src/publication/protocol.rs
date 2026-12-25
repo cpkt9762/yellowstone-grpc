@@ -3,13 +3,14 @@
 //! Enforces peer UID, strict sequential `request_id`, exact frame sizing, pre-read baseline
 //! raw budget accounting, and owner vs. reader session isolation.
 
+use std::cell::Cell;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Weak,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -162,12 +163,21 @@ pub struct PublicationIpcServer {
     accept_thread: Option<JoinHandle<()>>,
 }
 
+thread_local! {
+    static IN_IPC_CONNECTION_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
 impl PublicationIpcServer {
     pub fn start(
         socket_path: PathBuf,
-        backend: Arc<dyn IpcBackend>,
+        backend: Weak<dyn IpcBackend>,
     ) -> Result<Self, PublicationError> {
-        let consumer_uid = backend.registry().consumer_uid();
+        let consumer_uid = {
+            let be = backend.upgrade().ok_or(PublicationError::SourceUnhealthy {
+                reason: "IPC backend dropped before server start",
+            })?;
+            be.registry().consumer_uid()
+        };
         if let Some(parent) = socket_path.parent() {
             ensure_private_dir(parent)?;
             // Ordering: `ensure_private_dir` unconditionally chmods 0700 (including on reused
@@ -199,22 +209,31 @@ impl PublicationIpcServer {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = Arc::clone(&shutdown);
+        let socket_path_for_thread = socket_path.clone();
         let accept_thread = thread::Builder::new()
             .name("solLsbIpcAccept".to_owned())
             .spawn(move || {
                 let mut next_session_id: u64 = 1;
                 let mut workers: Vec<JoinHandle<()>> = Vec::new();
                 while !shutdown_clone.load(Ordering::Acquire) {
+                    if backend.strong_count() == 0 {
+                        break;
+                    }
                     match listener.accept() {
                         Ok((stream, _addr)) => {
+                            if backend.strong_count() == 0 {
+                                break;
+                            }
                             let session_id = next_session_id;
                             next_session_id = next_session_id.saturating_add(1);
-                            let be = Arc::clone(&backend);
+                            let be = Weak::clone(&backend);
                             let sd = Arc::clone(&shutdown_clone);
                             if let Ok(handle) = thread::Builder::new()
                                 .name(format!("solLsbIpc{session_id:03}"))
                                 .spawn(move || {
+                                    IN_IPC_CONNECTION_THREAD.with(|flag| flag.set(true));
                                     handle_connection(stream, session_id, be, sd);
+                                    IN_IPC_CONNECTION_THREAD.with(|flag| flag.set(false));
                                 })
                             {
                                 workers.push(handle);
@@ -232,6 +251,7 @@ impl PublicationIpcServer {
                 for worker in workers {
                     let _ = worker.join();
                 }
+                let _ = fs::remove_file(&socket_path_for_thread);
             })?;
 
         Ok(Self {
@@ -248,10 +268,15 @@ impl PublicationIpcServer {
 
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        if let Some(handle) = self.accept_thread.take() {
-            let _ = handle.join();
+        let in_ipc_worker = IN_IPC_CONNECTION_THREAD.with(Cell::get);
+        if !in_ipc_worker {
+            if let Some(handle) = self.accept_thread.take() {
+                if handle.thread().id() != thread::current().id() {
+                    let _ = handle.join();
+                }
+            }
+            let _ = fs::remove_file(&self.socket_path);
         }
-        let _ = fs::remove_file(&self.socket_path);
     }
 }
 
@@ -271,7 +296,7 @@ enum SessionRole {
 fn handle_connection(
     mut stream: UnixStream,
     session_id: u64,
-    backend: Arc<dyn IpcBackend>,
+    backend_weak: Weak<dyn IpcBackend>,
     shutdown: Arc<AtomicBool>,
 ) {
     // On macOS/BSD accepted streams inherit O_NONBLOCK from a nonblocking listener.
@@ -281,10 +306,17 @@ fn handle_connection(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
 
-    let registry = backend.registry();
-    let configured_max_frame_bytes = registry.configured_limits().control_frame_bytes;
+    let (configured_max_frame_bytes, expected_uid) = {
+        let Some(backend) = backend_weak.upgrade() else {
+            return;
+        };
+        let registry = backend.registry();
+        (
+            registry.configured_limits().control_frame_bytes,
+            registry.consumer_uid(),
+        )
+    };
     let mut effective_max_frame_bytes = configured_max_frame_bytes;
-    let expected_uid = registry.consumer_uid();
 
     match peer_effective_uid(&stream) {
         Ok(uid) if uid == expected_uid => {}
@@ -311,14 +343,21 @@ fn handle_connection(
         // P1-10: continuously enforce the negotiated lower frame limit once bound to an epoch.
         let hdr = match read_header_idle_tolerant(&mut stream, effective_max_frame_bytes) {
             Ok(Some(h)) => h,
-            Ok(None) => continue,
+            Ok(None) => {
+                if backend_weak.strong_count() == 0 {
+                    break;
+                }
+                continue;
+            }
             Err(PublicationError::UnsupportedFormat { .. }) => {
                 if matches!(role, SessionRole::Owner(_)) {
-                    backend.on_owner_closed(
-                        session_id,
-                        Invalidation::SourceGap,
-                        "ipc_invalid_header_magic_or_version",
-                    );
+                    if let Some(backend) = backend_weak.upgrade() {
+                        backend.on_owner_closed(
+                            session_id,
+                            Invalidation::SourceGap,
+                            "ipc_invalid_header_magic_or_version",
+                        );
+                    }
                 }
                 let _ = send_error(
                     &mut stream,
@@ -332,11 +371,13 @@ fn handle_connection(
             }
             Err(PublicationError::InvalidLength { .. }) => {
                 if matches!(role, SessionRole::Owner(_)) {
-                    backend.on_owner_closed(
-                        session_id,
-                        Invalidation::SourceGap,
-                        "ipc_frame_length_exceeds_limit",
-                    );
+                    if let Some(backend) = backend_weak.upgrade() {
+                        backend.on_owner_closed(
+                            session_id,
+                            Invalidation::SourceGap,
+                            "ipc_frame_length_exceeds_limit",
+                        );
+                    }
                 }
                 let _ = send_error(
                     &mut stream,
@@ -350,6 +391,11 @@ fn handle_connection(
             }
             Err(_) => break,
         };
+
+        let Some(backend) = backend_weak.upgrade() else {
+            break;
+        };
+        let registry = backend.registry();
 
         if hdr.request_id != expected_req_id {
             if matches!(role, SessionRole::Owner(_)) {
@@ -541,18 +587,20 @@ fn handle_connection(
         }
     }
 
-    match role {
-        SessionRole::Owner(_) => {
-            backend.on_owner_closed(
-                session_id,
-                Invalidation::SourceChanged,
-                "ipc_owner_connection_disconnected",
-            );
+    if let Some(backend) = backend_weak.upgrade() {
+        match role {
+            SessionRole::Owner(_) => {
+                backend.on_owner_closed(
+                    session_id,
+                    Invalidation::SourceChanged,
+                    "ipc_owner_connection_disconnected",
+                );
+            }
+            SessionRole::Reader { .. } => {
+                backend.on_reader_disconnected(session_id);
+            }
+            SessionRole::Unassigned => {}
         }
-        SessionRole::Reader { .. } => {
-            backend.on_reader_disconnected(session_id);
-        }
-        SessionRole::Unassigned => {}
     }
 }
 
