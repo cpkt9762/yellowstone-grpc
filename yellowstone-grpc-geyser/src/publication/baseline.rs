@@ -134,6 +134,11 @@ pub struct BootstrapBuildTimings {
 }
 
 /// Normalized bootstrap output returned by [`BaselineStore::build_bootstrap_publication`].
+///
+/// Drop order invariant (N1-10): `verified` (which owns both the encoded generation file bytes
+/// and its decoded `ValidatedPage`) MUST be declared BEFORE `bootstrap_scratch_ticket` so
+/// `publisher_scratch_bytes` is refunded strictly after the encoded file and `ValidatedPage`
+/// are dropped following file write and publish.
 pub struct NormalizedBootstrap {
     pub anchor_key: BankKey,
     pub full_chain: Vec<BankKey>,
@@ -143,6 +148,7 @@ pub struct NormalizedBootstrap {
     pub accounts: Vec<Arc<BudgetedAccountEncoding>>,
     pub head_vec_ticket: BudgetTicket,
     pub baseline_meta_ticket: BudgetTicket,
+    pub bootstrap_scratch_ticket: BudgetTicket,
     pub timing: Option<BootstrapBuildTimings>,
 }
 
@@ -779,7 +785,7 @@ impl BaselineStore {
                     "bootstrap scratch calculation overflow".to_owned(),
                 )
             })?;
-        let _bootstrap_scratch = epoch
+        let bootstrap_scratch_ticket = epoch
             .budgets
             .publisher_scratch_bytes
             .reserve(live_copies_bytes)
@@ -1111,6 +1117,7 @@ impl BaselineStore {
             accounts: shared_accounts,
             head_vec_ticket,
             baseline_meta_ticket,
+            bootstrap_scratch_ticket,
             timing,
         })
     }

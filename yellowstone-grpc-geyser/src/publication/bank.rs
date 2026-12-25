@@ -4,16 +4,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use sha2::{Digest as _, Sha256};
 use solana_shm_accounts::publication::codec::{
-    compute_account_events_digest, compute_delta_digest, compute_key_counts_digest,
+    compute_delta_digest, compute_key_counts_digest, encode_account_record,
 };
 use solana_shm_accounts::publication::identity::{
     hash_blockmeta, hash_entries, hash_processed, hash_transactions, raw_sha256, AccountRecord,
-    BankRecord, CompletionRecord, KeyCountRecord, OwnedAccountRecord, PathProofNode,
+    BankRecord, CompletionRecord, KeyCountRecord, OwnedAccountRecord, PathProofNode, DOMAIN_PREFIX,
 };
 use solana_shm_accounts::publication::layout::{
     AccountSourceKind, AccountState, CompletionKind, ACCOUNT_FLAG_LAST_WRITE_PAIR,
-    ACCOUNT_FLAG_RAW_TOMBSTONE, ACCOUNT_FLAG_SIGNATURE, ACCOUNT_FLAG_WRITE_VERSION,
+    ACCOUNT_FLAG_RAW_TOMBSTONE, ACCOUNT_FLAG_SIGNATURE, ACCOUNT_FLAG_WRITE_VERSION, ACCOUNT_STRIDE,
     BANK_FLAG_FOOTER_PRESENT, BANK_FLAG_FOOTER_REQUIRED, BANK_FLAG_PARENT_ID_PRESENT,
     COMPLETION_CHECKS_FULL, COMPLETION_FLAG_HAS_ACCOUNT_CALLBACKS,
 };
@@ -2958,21 +2959,12 @@ impl BankManager {
         let processed_digest = hash_processed(&bank);
 
         // 8. Compute all digests (charging publisher scratch for EVERY simultaneously live
-        // temporary copy: event_tuples, delta_accounts, key_counts, tx_tuples, entry_tuples; P1-07).
-        let event_tuples_bytes: u64 = acc
-            .account_events
-            .values()
-            .try_fold(0u64, |sum, ev| {
-                account_payload_charge(ev.owned.data.len()).and_then(|c| {
-                    sum.checked_add(c)
-                        .ok_or(PublicationError::ArithmeticOverflow {
-                            context: "event_tuples_scratch",
-                        })
-                })
-            })
-            .map_err(|_| {
-                self.fail_epoch(Invalidation::ResourceLimit, "event_tuples_scratch_overflow")
-            })?;
+        // temporary copy: delta_accounts, key_counts, tx_tuples, entry_tuples; P1-07 / N1-10).
+        // `account_events_digest` is computed via zero-clone streaming over the retained
+        // `Arc<OwnedAccountRecord>` payloads so same-version duplicate callbacks (and event-heavy
+        // banks) allocate zero payload clones at seal. `table_scratch` still scales with
+        // `expected_tx` and `expected_entries` independently of final publication file size and
+        // fails closed with `ResourceLimit` if it exceeds the epoch scratch policy.
         let delta_copy_bytes: u64 = acc
             .selected_by_key
             .values()
@@ -2992,12 +2984,9 @@ impl BankManager {
             .saturating_add(expected_tx.saturating_mul(96))
             .saturating_add(expected_entries.saturating_mul(96))
             .saturating_add(FIXED_ENTRY_OVERHEAD_BYTES * 8);
-        let scratch_est = event_tuples_bytes
-            .checked_add(delta_copy_bytes)
-            .and_then(|v| v.checked_add(table_scratch))
-            .ok_or_else(|| {
-                self.fail_epoch(Invalidation::ResourceLimit, "bank_seal_scratch_overflow")
-            })?;
+        let scratch_est = delta_copy_bytes.checked_add(table_scratch).ok_or_else(|| {
+            self.fail_epoch(Invalidation::ResourceLimit, "bank_seal_scratch_overflow")
+        })?;
         let _scratch_ticket = match self
             .epoch
             .budgets
@@ -3040,18 +3029,12 @@ impl BankManager {
 
         let key_counts_digest = compute_key_counts_digest(&key_counts)
             .map_err(|_| self.fail_epoch(Invalidation::SourceGap, "compute_key_counts_digest"))?;
-        let event_tuples: Vec<(u64, u64, OwnedAccountRecord)> = acc
-            .account_events
-            .values()
-            .map(|ev| {
-                let mut rec = (*ev.owned).clone();
-                rec.record.covered_observed_seq = ev.ingress_seq;
-                (ev.ingress_seq, ev.callback_mono_ns, rec)
-            })
-            .collect();
-        let account_events_digest = compute_account_events_digest(&event_tuples).map_err(|_| {
-            self.fail_epoch(Invalidation::SourceGap, "compute_account_events_digest")
-        })?;
+        let account_events_digest = compute_account_events_digest_streaming(
+            acc.account_events
+                .values()
+                .map(|ev| (ev.ingress_seq, ev.callback_mono_ns, ev.owned.as_ref())),
+        )
+        .map_err(|_| self.fail_epoch(Invalidation::SourceGap, "compute_account_events_digest"))?;
         let delta_digest = compute_delta_digest(&delta_accounts)
             .map_err(|_| self.fail_epoch(Invalidation::SourceGap, "compute_delta_digest"))?;
 
@@ -3267,6 +3250,92 @@ impl BankManager {
 
         Ok(Some(completed_keys))
     }
+}
+
+/// Zero-clone streaming equivalent of
+/// [`solana_shm_accounts::publication::codec::compute_account_events_digest`] (N1-10).
+///
+/// Borrows each retained `OwnedAccountRecord` directly from `acc.account_events` without cloning
+/// account payloads (so same-version duplicate callbacks and multi-event banks allocate zero
+/// payload scratch during digest calculation).
+fn compute_account_events_digest_streaming<'a, I>(events: I) -> Result<[u8; 32], PublicationError>
+where
+    I: ExactSizeIterator<Item = (u64, u64, &'a OwnedAccountRecord)> + Clone,
+{
+    let count = u64::try_from(events.len()).map_err(|_| PublicationError::ArithmeticOverflow {
+        context: "account_events_len",
+    })?;
+    let mut total_len: u64 = 8;
+    for (_, _, acc) in events.clone() {
+        let data_len =
+            u64::try_from(acc.data.len()).map_err(|_| PublicationError::ArithmeticOverflow {
+                context: "account_events_data_len",
+            })?;
+        let item_len = (16u64 + ACCOUNT_STRIDE as u64)
+            .checked_add(data_len)
+            .ok_or(PublicationError::ArithmeticOverflow {
+                context: "account_events_item_len",
+            })?;
+        let framed_len = 8u64
+            .checked_add(item_len)
+            .ok_or(PublicationError::ArithmeticOverflow {
+                context: "account_events_framed_len",
+            })?;
+        total_len =
+            total_len
+                .checked_add(framed_len)
+                .ok_or(PublicationError::ArithmeticOverflow {
+                    context: "account_events_total_len",
+                })?;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN_PREFIX);
+    hasher.update(b"account-events");
+    hasher.update([0u8]);
+    hasher.update(total_len.to_le_bytes());
+    hasher.update(count.to_le_bytes());
+
+    let mut written_len: u64 = 8;
+    for (seq, mono_ns, acc) in events {
+        let data_len =
+            u64::try_from(acc.data.len()).map_err(|_| PublicationError::ArithmeticOverflow {
+                context: "account_events_data_len",
+            })?;
+        let item_len = (16u64 + ACCOUNT_STRIDE as u64)
+            .checked_add(data_len)
+            .ok_or(PublicationError::ArithmeticOverflow {
+                context: "account_events_item_len",
+            })?;
+        let framed_len = 8u64
+            .checked_add(item_len)
+            .ok_or(PublicationError::ArithmeticOverflow {
+                context: "account_events_framed_len",
+            })?;
+        written_len =
+            written_len
+                .checked_add(framed_len)
+                .ok_or(PublicationError::ArithmeticOverflow {
+                    context: "account_events_written_len",
+                })?;
+        let mut rec = acc.record;
+        rec.covered_observed_seq = seq;
+        rec.data_offset = 0;
+        let hdr = encode_account_record(&rec);
+        hasher.update(item_len.to_le_bytes());
+        hasher.update(seq.to_le_bytes());
+        hasher.update(mono_ns.to_le_bytes());
+        hasher.update(hdr);
+        hasher.update(acc.data.as_slice());
+    }
+    if written_len != total_len {
+        return Err(PublicationError::InvalidLength {
+            section: "account_events_digest_stream",
+            expected: total_len,
+            actual: written_len,
+        });
+    }
+    Ok(hasher.finalize().into())
 }
 
 /// Exact abandoned-fork predicate matching `tracked_history.rs:117` (`(parent_slot, root_slot]`).
@@ -3897,5 +3966,77 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn rev_rw3_streaming_account_events_digest_matches_reference_codec() {
+        use solana_shm_accounts::publication::codec::compute_account_events_digest;
+
+        // 1. Empty stream.
+        let empty: Vec<(u64, u64, OwnedAccountRecord)> = Vec::new();
+        let ref_empty = compute_account_events_digest(&empty).expect("ref empty");
+        let stream_empty =
+            compute_account_events_digest_streaming(std::iter::empty()).expect("stream empty");
+        assert_eq!(stream_empty, ref_empty);
+
+        // 2. Multi-key stream with same-version duplicate callbacks sharing one Arc payload.
+        let rec_a = Arc::new(
+            build_committed_account_record(OwnedAccount {
+                slot: 101,
+                bank_id: 1010,
+                key: [0x11; 32],
+                owner: [0x22; 32],
+                lamports: 999,
+                executable: false,
+                rent_epoch: 12,
+                data: vec![0xab; 4096],
+                write_version: 77,
+                signature: Some([0x33; 64]),
+                ingress_seq: 10,
+                callback_mono_ns: 1_000,
+            })
+            .expect("build a")
+            .owned,
+        );
+        let rec_b = Arc::new(
+            build_committed_account_record(OwnedAccount {
+                slot: 101,
+                bank_id: 1010,
+                key: [0x44; 32],
+                owner: [0x55; 32],
+                lamports: 0,
+                executable: false,
+                rent_epoch: 0,
+                data: Vec::new(),
+                write_version: 88,
+                signature: None,
+                ingress_seq: 12,
+                callback_mono_ns: 1_200,
+            })
+            .expect("build b")
+            .owned,
+        );
+        let retained_events = [
+            (10u64, 1_000u64, Arc::clone(&rec_a)),
+            (11u64, 1_100u64, Arc::clone(&rec_a)), // same-version duplicate callback
+            (12u64, 1_200u64, Arc::clone(&rec_b)),
+            (15u64, 1_500u64, Arc::clone(&rec_a)), // another duplicate callback
+        ];
+        let owned_tuples: Vec<(u64, u64, OwnedAccountRecord)> = retained_events
+            .iter()
+            .map(|(seq, mono, arc)| {
+                let mut rec = (**arc).clone();
+                rec.record.covered_observed_seq = *seq;
+                (*seq, *mono, rec)
+            })
+            .collect();
+        let ref_digest = compute_account_events_digest(&owned_tuples).expect("ref digest");
+        let stream_digest = compute_account_events_digest_streaming(
+            retained_events
+                .iter()
+                .map(|(seq, mono, arc)| (*seq, *mono, arc.as_ref())),
+        )
+        .expect("stream digest");
+        assert_eq!(stream_digest, ref_digest);
     }
 }

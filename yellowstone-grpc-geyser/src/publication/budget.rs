@@ -26,17 +26,22 @@ pub const FIXED_CONTROL_QUEUE_JOBS: u64 = 128;
 pub const FIXED_ROOT_RETIRED_ENTRIES: u64 = 16_384;
 
 /// Derives the per-epoch publisher scratch budget from the negotiated
-/// `publication_file_bytes` and `manifest_keys` limits (spec §2.1.6).
+/// `publication_file_bytes` and `manifest_keys` limits (spec §2.1.6 / N1-10).
 ///
 /// Delegates to the shared definition in
 /// [`solana_shm_accounts::publication::layout::derived_publisher_scratch_bytes`]:
 /// `3 * publication_file_bytes + manifest_keys * (64 + 256 + 64) + 2048 + PUBLISHER_SCRATCH_FIXED_SLACK`.
 ///
-/// Why `3 * publication_file_bytes`: during `BootstrapRoot` assembly and verification
-/// (`baseline.rs:724-795`), the live set simultaneously holds two copies of
-/// `(accounts + baselines + path_proof)` plus the encoded file, and each copy is bounded by
-/// `publication_file_bytes`. `PUBLISHER_SCRATCH_FIXED_SLACK` (16 MiB) covers batch tables,
-/// path proof metadata, and alignment.
+/// **Resource policy, not a universal upper bound (N1-10):**
+/// For typical single-hop `BootstrapRoot` assembly (`baseline.rs`), the live set simultaneously
+/// holds two copies of `(accounts + baselines + path_proof)` plus the encoded file (~3x
+/// `publication_file_bytes`), and `PUBLISHER_SCRATCH_FIXED_SLACK` (16 MiB) covers batch tables,
+/// path metadata, and alignment. However, this 3x formula is an explicit per-epoch **resource
+/// policy**, not a strict mathematical upper bound over every possible legal publication file:
+/// a legal file that fits within `publication_file_bytes` can still exceed this scratch cap via
+/// other dimensions — such as a long `BootstrapRoot` normalization path that repeatedly overwrites
+/// one large account across many banks, or tx/entry-heavy banks at seal — and any such excess
+/// fails closed as a typed `Invalidation::ResourceLimit` revocation.
 #[must_use]
 pub const fn derived_publisher_scratch_bytes(
     publication_file_bytes: u64,

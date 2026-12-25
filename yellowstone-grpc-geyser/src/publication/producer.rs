@@ -1653,8 +1653,11 @@ fn finish_baseline_in_worker(
         })?;
         let publish_seq = registry.current_ingress_seq();
 
-        // Full simultaneous-copy scratch accounting is enforced inside build_bootstrap_publication (P1-07).
+        // Full simultaneous-copy scratch accounting is enforced inside build_bootstrap_publication
+        // (P1-07 / N1-10). Bind `bootstrap_scratch_ticket` BEFORE `verified` so on any early exit
+        // reverse local drop order frees `verified` before refunding `publisher_scratch_bytes`.
         let NormalizedBootstrap {
+            bootstrap_scratch_ticket,
             anchor_key: f_key,
             full_chain,
             epoch_key,
@@ -1711,11 +1714,15 @@ fn finish_baseline_in_worker(
         let mut reg_timing = timing
             .diagnostic_timing
             .then(PublishRegistryTimings::default);
-        let identity = match st.epoch.publish_verified_with_timing(
+        let publish_result = st.epoch.publish_verified_with_timing(
             verified,
             expected_rev_obs_seq,
             reg_timing.as_mut(),
-        ) {
+        );
+        // N1-10: `verified` (and its prepared encoded file + ValidatedPage) was consumed and
+        // dropped by `publish_verified_with_timing` after file write and publish/rollback.
+        drop(bootstrap_scratch_ticket);
+        let identity = match publish_result {
             Ok(id) => id,
             Err(PublishAttemptError::RevocationObligationPending) => {
                 // N0-01 / P0-01: a revocation arrived during build/write/pre-commit. Discard this

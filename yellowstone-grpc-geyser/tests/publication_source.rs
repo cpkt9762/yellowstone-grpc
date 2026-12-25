@@ -12768,3 +12768,380 @@ fn rev_rw3_socket_cleanup_after_bind_preserves_replaced_inode() {
     let contents = fs::read(&td.sock_path).expect("read replaced sentinel");
     assert_eq!(contents, b"different-inode-sentinel");
 }
+
+#[rstest::rstest]
+fn rev_rw3_scratch_long_path_and_event_peak_long_path_fails_closed() {
+    // N1-10: A legal BootstrapRoot file (fits within publication_file_bytes = 20 MiB) whose
+    // normalization path repeatedly overwrites one large account (1.6 MiB x 10 hops) exceeds
+    // the 3x derived scratch policy (~107.5 MiB live > 79,696,896 B derived cap) and must fail
+    // closed with a typed ResourceLimit revocation and zero leaked scratch.
+    let td = TestDir::new("rev-rw3-n1-10-long-path");
+    let mut limits = Limits::hard_limits();
+    limits.publication_file_bytes = 20 * 1024 * 1024;
+    limits.manifest_keys = 8;
+
+    let producer = start_producer(
+        &td,
+        152,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let acct_len: usize = 1_677_721; // ~1.6 MiB
+    let big_key = [0x31; 32];
+    let mut manifest = vec![
+        ManifestEntry {
+            key: CLOCK_SYSVAR_KEY,
+            roles: 1,
+            max_data_len: 64,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::ProgramAndRuntime,
+        },
+        ManifestEntry {
+            key: big_key,
+            roles: 1,
+            max_data_len: acct_len as u64,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::AmmState,
+        },
+    ];
+    sorted_manifest(&mut manifest);
+
+    producer.observe_callback(97);
+    let ack = register_epoch(&producer, manifest.clone(), 0, limits);
+    let active = producer.active_epoch().expect("active epoch");
+    assert_eq!(
+        active.budgets.publisher_scratch_bytes.limit(),
+        79_696_896,
+        "expected derived scratch cap for 20 MiB publication_file_bytes + 8 keys"
+    );
+
+    let t0 = now_ns();
+    // Anchor bank 98 (baseline context slot B=98).
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
+    // 10-hop normalization path (slots 99..=108), each overwriting `big_key` with 1.6 MiB.
+    for hop in 0u64..10 {
+        let slot = 99 + hop;
+        let parent_slot = slot - 1;
+        let payload = vec![0x50u8.wrapping_add(hop as u8); acct_len];
+        complete_bank_events(
+            &producer,
+            slot,
+            slot,
+            parent_slot,
+            [slot as u8; 32],
+            [parent_slot as u8; 32],
+            &[(
+                big_key,
+                [0x22; 32],
+                1_000 + hop,
+                false,
+                1,
+                &payload,
+                100 + hop,
+                None,
+            )],
+            0,
+            0,
+            true,
+            t0 + (hop + 1) * 5_000,
+        );
+    }
+
+    let base_payload = vec![0x41u8; acct_len];
+    for (i, entry) in manifest.iter().enumerate() {
+        let val = if entry.key == CLOCK_SYSVAR_KEY {
+            Some((SYSVAR_OWNER, 1, false, 0, clock_data(98)))
+        } else {
+            Some(([0x22; 32], 999, false, 1, base_payload.clone()))
+        };
+        let batch = make_rpc_baseline_batch(
+            ack.coverage.ack_digest,
+            i as u64,
+            98,
+            98,
+            98,
+            i as u32,
+            std::slice::from_ref(entry),
+            &[val],
+        );
+        producer
+            .submit_baseline(batch)
+            .expect("submit baseline batch at B=98");
+    }
+
+    let err = producer
+        .finish_baseline()
+        .expect_err("long path overwriting 1.6 MiB x 10 must fail closed under 3x scratch policy");
+    assert!(
+        matches!(
+            err,
+            PublicationError::ResourceLimit { .. }
+                | PublicationError::Revoked {
+                    reason: Invalidation::ResourceLimit,
+                    ..
+                }
+        ),
+        "expected typed ResourceLimit error, got {err:?}"
+    );
+    assert_eq!(active.fatal_reason(), Some(Invalidation::ResourceLimit));
+    assert_eq!(
+        active.fatal_trigger(),
+        Some("bootstrap_scratch_budget_exhausted")
+    );
+    assert_eq!(
+        active.budgets.publisher_scratch_bytes.used(),
+        0,
+        "scratch budget must be completely refunded after fail-closed rejection"
+    );
+}
+
+#[cfg(feature = "lsb-test-hooks")]
+#[rstest::rstest]
+fn rev_rw3_scratch_long_path_and_event_peak_bootstrap_ticket_held_until_file_complete() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    // N1-10: BootstrapRoot scratch ticket must remain held in NormalizedBootstrap across file
+    // write, ACL grant, and publish_verified_with_timing, and refund only AFTER the encoded file
+    // and ValidatedPage are dropped.
+    let td = TestDir::new("rev-rw3-n1-10-ticket-lifetime");
+    let producer = start_producer(
+        &td,
+        153,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    producer.observe_callback(97);
+    let manifest = standard_manifest();
+    let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+    let ep = producer.active_epoch().expect("active epoch");
+    let t0 = now_ns();
+
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
+    complete_bank_events(
+        &producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 5_000,
+    );
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        99,
+        99,
+        98,
+        0,
+        &manifest,
+        &[
+            Some(([0x02; 32], 41, true, 9, vec![0x00, 0x01, 0xfd])),
+            None,
+            Some((SYSVAR_OWNER, 1, false, 0, clock_data(99))),
+        ],
+    );
+    producer.submit_baseline(b0).expect("submit b0");
+
+    let observed_scratch_at_file_done = Arc::new(AtomicU64::new(0));
+    let observed_file_exists = Arc::new(AtomicBool::new(false));
+    let ep_hook = Arc::clone(&ep);
+    let scratch_cl = Arc::clone(&observed_scratch_at_file_done);
+    let exists_cl = Arc::clone(&observed_file_exists);
+    producer.set_pre_release_hook_for_test(Some(Arc::new(move |gen_num, is_boot| {
+        if is_boot && gen_num == 1 {
+            exists_cl.store(ep_hook.generation_path(1).exists(), Ordering::SeqCst);
+            scratch_cl.store(
+                ep_hook.budgets.publisher_scratch_bytes.used(),
+                Ordering::SeqCst,
+            );
+        }
+    })));
+
+    let id = producer
+        .finish_baseline()
+        .expect("BootstrapRoot publish must succeed");
+    assert_eq!(id.generation, 1);
+    assert!(
+        observed_file_exists.load(Ordering::SeqCst),
+        "pre_release_hook runs after generation file is written to disk"
+    );
+    assert!(
+        observed_scratch_at_file_done.load(Ordering::SeqCst) > 0,
+        "BootstrapRoot scratch ticket must stay held until file write and publish complete (observed 0 = early refund)"
+    );
+    assert_eq!(
+        ep.budgets.publisher_scratch_bytes.used(),
+        0,
+        "BootstrapRoot scratch ticket must refund to 0 once publish_verified drops prepared page"
+    );
+}
+
+#[rstest::rstest]
+fn rev_rw3_scratch_long_path_and_event_peak_duplicate_callbacks_share_payload_at_seal() {
+    // N1-10: Same-version duplicate callbacks share retained Arc payloads and must NOT clone
+    // the payload per duplicate callback at bank seal. With a tight 8 MiB scratch override, 20
+    // identical 1 MiB callbacks (20 MiB if cloned per event) must seal and publish cleanly.
+    let td = TestDir::new("rev-rw3-n1-10-dup-callbacks");
+    let mut extra_caps = ExtraBudgetCaps::hard_caps();
+    extra_caps.publisher_scratch_bytes = 8 * 1024 * 1024; // 8 MiB << 20 * 1 MiB
+    let producer = start_producer(
+        &td,
+        154,
+        Limits::hard_limits(),
+        extra_caps,
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let acct_len: usize = 1024 * 1024; // 1 MiB
+    let target_key = [0x41; 32];
+    let mut manifest = vec![
+        ManifestEntry {
+            key: CLOCK_SYSVAR_KEY,
+            roles: 1,
+            max_data_len: 64,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::ProgramAndRuntime,
+        },
+        ManifestEntry {
+            key: target_key,
+            roles: 1,
+            max_data_len: acct_len as u64,
+            presence_policy: PresencePolicy::AllowProvenAbsent,
+            source_class: SourceClass::AmmState,
+        },
+    ];
+    sorted_manifest(&mut manifest);
+
+    producer.observe_callback(97);
+    let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+    let ep = producer.active_epoch().expect("active epoch");
+    assert_eq!(ep.budgets.publisher_scratch_bytes.limit(), 8 * 1024 * 1024);
+
+    let t0 = now_ns();
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
+    complete_bank_events(
+        &producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 5_000,
+    );
+    let base_vals: Vec<_> = manifest
+        .iter()
+        .map(|entry| {
+            if entry.key == CLOCK_SYSVAR_KEY {
+                Some((SYSVAR_OWNER, 1, false, 0, clock_data(99)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        99,
+        99,
+        98,
+        0,
+        &manifest,
+        &base_vals,
+    );
+    producer.submit_baseline(b0).expect("submit b0");
+    let boot_id = producer
+        .finish_baseline()
+        .expect("bootstrap with absent 1 MiB key fits 8 MiB scratch");
+    assert_eq!(boot_id.generation, 1);
+
+    // Feed 20 identical same-version duplicate callbacks of a 1 MiB account in bank 100.
+    let payload = vec![0x7au8; acct_len];
+    let dup_specs: Vec<ExtraAccountSpec<'_>> = (0..20)
+        .map(|_| {
+            (
+                target_key,
+                [0x22; 32],
+                500u64,
+                false,
+                1u64,
+                payload.as_slice(),
+                777u64,
+                None,
+            )
+        })
+        .collect();
+    complete_bank_events(
+        &producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &dup_specs,
+        0,
+        0,
+        false,
+        t0 + 20_000,
+    );
+    producer.flush().expect("flush bank 100");
+
+    let snap = producer.control_snapshot().expect("ctrl");
+    assert_eq!(
+        snap.state,
+        Some(ControlState::Ready),
+        "20 same-version duplicate 1 MiB callbacks must seal without cloning per duplicate (fatal={:?})",
+        ep.fatal_trigger()
+    );
+    assert_eq!(snap.latest_generation, 2);
+    let page2 = read_generation_page(&producer, ep.coverage_epoch, 2);
+    assert_eq!(page2.completion().duplicate_account_callbacks, 19);
+    assert_eq!(ep.budgets.publisher_scratch_bytes.used(), 0);
+}
