@@ -1755,17 +1755,42 @@ impl BankManager {
     ///   losers `(parent_slot, slot)` AND all other siblings of the same parent (including higher-slot
     ///   siblings) together with their exact descendant closure under D2's atomic closure rules.
     fn revalidate_confirmed_edges(&mut self) -> Result<(), PublicationError> {
-        let mut entries: Vec<(bool, u64, u64, Option<u64>, Option<BankKey>)> = Vec::with_capacity(
-            self.confirmed.len().saturating_add(self.roots.len()),
-        );
+        struct EdgeCandidate {
+            is_root: bool,
+            slot: u64,
+            bank_id: u64,
+            parent_slot_opt: Option<u64>,
+            prev_validated: Option<BankKey>,
+        }
+        let mut entries: Vec<EdgeCandidate> =
+            Vec::with_capacity(self.confirmed.len().saturating_add(self.roots.len()));
         for rec in self.confirmed.values() {
-            entries.push((false, rec.slot, rec.bank_id, rec.parent_slot, rec.validated_parent));
+            entries.push(EdgeCandidate {
+                is_root: false,
+                slot: rec.slot,
+                bank_id: rec.bank_id,
+                parent_slot_opt: rec.parent_slot,
+                prev_validated: rec.validated_parent,
+            });
         }
         for rec in self.roots.values() {
-            entries.push((true, rec.slot, rec.bank_id, rec.parent_slot, rec.validated_parent));
+            entries.push(EdgeCandidate {
+                is_root: true,
+                slot: rec.slot,
+                bank_id: rec.bank_id,
+                parent_slot_opt: rec.parent_slot,
+                prev_validated: rec.validated_parent,
+            });
         }
 
-        for (is_root, slot, bank_id, parent_slot_opt, prev_validated) in entries {
+        for EdgeCandidate {
+            is_root,
+            slot,
+            bank_id,
+            parent_slot_opt,
+            prev_validated,
+        } in entries
+        {
             if prev_validated.is_some_and(|(vp_slot, _)| vp_slot < self.gc_floor_slot) {
                 // Already validated before `reclaim_behind_floor` evicted the parent bank.
                 continue;

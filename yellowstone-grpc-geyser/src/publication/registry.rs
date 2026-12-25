@@ -1308,7 +1308,7 @@ impl PublicationRegistry {
 
     /// Installs a deterministic barrier invoked inside `publish_verified_with_timing` AFTER
     /// `check_publish_preconditions`'s final atomic reads and BEFORE the single commit-point CAS
-    /// + `control.publish_generation`, while holding `pins.lock()` (N0-01 testing; compiled only
+    /// and `control.publish_generation`, while holding `pins.lock()` (N0-01 testing; compiled only
     /// under `test` or `lsb-test-hooks`).
     #[cfg(any(test, feature = "lsb-test-hooks"))]
     pub fn set_post_check_pre_commit_hook_for_test(

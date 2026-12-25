@@ -12187,8 +12187,7 @@ fn rev_rw3_continuous_revocation_progress() {
         .expect("worker must yield cleanly to command loop under continuous revocations");
     let desc_hits = storm_hits.load(Ordering::SeqCst);
     assert!(
-        desc_hits >= MAX_REVOCATION_PUBLISH_RETRIES
-            && desc_hits <= MAX_REVOCATION_PUBLISH_RETRIES * 3,
+        (MAX_REVOCATION_PUBLISH_RETRIES..=MAX_REVOCATION_PUBLISH_RETRIES * 3).contains(&desc_hits),
         "descendant retry must be bounded per turn (observed {desc_hits})"
     );
     assert!(!ep.is_revoked(), "epoch must stay Ready");
