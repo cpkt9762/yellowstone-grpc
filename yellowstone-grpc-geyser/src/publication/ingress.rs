@@ -600,9 +600,6 @@ pub struct EpochIntake {
     gates: Mutex<HashMap<(u64, u64), Arc<BankGate>>>,
     intake_tx: Sender<IntakeEvent>,
     control_tx: Sender<ControlEvent>,
-    /// Count of admitted revocation obligations (`DeadSlot` / `ClearedBank`) not yet consumed by
-    /// the publisher worker (P1-05).
-    in_flight_revocations: AtomicU64,
     /// Proven GC floor slot below which gates are reclaimed and any new callback is LateData (P1-08).
     gc_floor_slot: AtomicU64,
 }
@@ -625,7 +622,6 @@ impl EpochIntake {
             gates: Mutex::new(HashMap::new()),
             intake_tx,
             control_tx,
-            in_flight_revocations: AtomicU64::new(0),
             gc_floor_slot: AtomicU64::new(0),
         })
     }
@@ -650,14 +646,14 @@ impl EpochIntake {
     }
 
     /// Returns the number of admitted revocation events (`DeadSlot` / `ClearedBank`) not yet
-    /// processed by the worker (P1-05).
+    /// processed by the worker (P1-05 / P0-01).
     #[must_use]
     pub fn in_flight_revocations(&self) -> u64 {
-        self.in_flight_revocations.load(Ordering::Acquire)
+        self.epoch.in_flight_revocations()
     }
 
     pub(crate) fn complete_revocation_obligation(&self) {
-        self.in_flight_revocations.fetch_sub(1, Ordering::AcqRel);
+        self.epoch.complete_revocation_obligation();
     }
 
     pub fn create(epoch: Arc<ActiveEpoch>) -> Result<EpochIntakeChannels, PublicationError> {
@@ -1358,8 +1354,8 @@ impl EpochIntake {
             if slot <= intake.epoch.activation_slot_exclusive {
                 return Ok(None);
             }
-            // Record revocation obligation atomically inside linearization before enqueue (P1-05).
-            intake.in_flight_revocations.fetch_add(1, Ordering::AcqRel);
+            // Record revocation obligation atomically inside linearization before enqueue (P1-05 / P0-01).
+            intake.epoch.begin_revocation_obligation();
             Ok(Some((Arc::clone(intake), seq)))
         })?;
         let Some((intake, seq)) = admitted else {
@@ -1369,7 +1365,7 @@ impl EpochIntake {
         {
             Ok(t) => t,
             Err(err) => {
-                intake.in_flight_revocations.fetch_sub(1, Ordering::AcqRel);
+                intake.epoch.complete_revocation_obligation();
                 return Err(err);
             }
         };
@@ -1380,7 +1376,7 @@ impl EpochIntake {
             _byte_ticket: byte_ticket,
         });
         if res.is_err() {
-            intake.in_flight_revocations.fetch_sub(1, Ordering::AcqRel);
+            intake.epoch.complete_revocation_obligation();
         }
         res
     }
@@ -1406,8 +1402,8 @@ impl EpochIntake {
             if slot <= intake.epoch.activation_slot_exclusive {
                 return Ok(None);
             }
-            // Record revocation obligation atomically inside linearization before enqueue (P1-05).
-            intake.in_flight_revocations.fetch_add(1, Ordering::AcqRel);
+            // Record revocation obligation atomically inside linearization before enqueue (P1-05 / P0-01).
+            intake.epoch.begin_revocation_obligation();
             Ok(Some((Arc::clone(intake), seq)))
         })?;
         let Some((intake, seq)) = admitted else {
@@ -1417,7 +1413,7 @@ impl EpochIntake {
         {
             Ok(t) => t,
             Err(err) => {
-                intake.in_flight_revocations.fetch_sub(1, Ordering::AcqRel);
+                intake.epoch.complete_revocation_obligation();
                 return Err(err);
             }
         };
@@ -1429,7 +1425,7 @@ impl EpochIntake {
             _byte_ticket: byte_ticket,
         });
         if res.is_err() {
-            intake.in_flight_revocations.fetch_sub(1, Ordering::AcqRel);
+            intake.epoch.complete_revocation_obligation();
         }
         res
     }

@@ -9865,3 +9865,396 @@ fn v18_publication_disabled_leaves_producer_none_and_callbacks_unchanged(
 
     plugin.on_unload();
 }
+
+#[cfg(feature = "lsb-test-hooks")]
+#[derive(Debug, Clone, Copy)]
+enum P001DescendantCase {
+    DeadChild,
+    DeadAncestor,
+    ClearedChild,
+    UnrelatedSlotRetry,
+}
+
+#[cfg(feature = "lsb-test-hooks")]
+#[rstest::rstest]
+#[case::dead_child(P001DescendantCase::DeadChild)]
+#[case::dead_ancestor(P001DescendantCase::DeadAncestor)]
+#[case::cleared_child(P001DescendantCase::ClearedChild)]
+#[case::unrelated_slot_retry(P001DescendantCase::UnrelatedSlotRetry)]
+fn rw2_p0_01_descendant_revocation_during_pre_release_barrier(
+    #[case] case: P001DescendantCase,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let tag = format!("rw2-p0-01-desc-{case:?}");
+    let td = TestDir::new(&tag);
+    let producer = start_producer(
+        &td,
+        130,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+    let ep = producer.active_epoch().expect("active epoch");
+    let src_digest = producer.registry().source_digest();
+
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded::<(u64, bool)>(4);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(4);
+    let hook_hits = Arc::new(AtomicUsize::new(0));
+    let hook_hits_cl = Arc::clone(&hook_hits);
+
+    producer.set_pre_release_hook_for_test(Some(Arc::new(move |gen_num, is_bootstrap| {
+        let hit = hook_hits_cl.fetch_add(1, Ordering::SeqCst);
+        if hit == 0 {
+            entered_tx.send((gen_num, is_bootstrap)).expect("send entered");
+            resume_rx.recv().expect("recv resume");
+        }
+    })));
+
+    // Enqueue all events for descendant bank (101, 101) without calling flush() on this thread.
+    let t0 = now_ns() + 30_000;
+    let receipt = feed_bank_events_without_receipt(
+        &producer,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            55,
+            true,
+            9,
+            &[0xaa, 0xbb, 0xcc],
+            21,
+            None,
+        )],
+        0,
+        0,
+        t0,
+    );
+    producer.on_reconstructed(receipt).expect("on_reconstructed 101");
+
+    // Wait deterministically until worker is paused AFTER verify_shared + file write and BEFORE
+    // the final Release-store of generation 2.
+    let (paused_gen, is_bootstrap) = entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker must hit pre-release barrier for gen 2");
+    assert_eq!(paused_gen, 2);
+    assert!(!is_bootstrap);
+
+    // Inject the revocation while the worker is paused before Release (must be non-blocking).
+    match case {
+        P001DescendantCase::DeadChild => {
+            producer.on_dead_slot(101).expect("inject Dead(101)");
+        }
+        P001DescendantCase::DeadAncestor => {
+            producer.on_dead_slot(100).expect("inject Dead(100)");
+        }
+        P001DescendantCase::ClearedChild => {
+            producer
+                .on_cleared_bank(101, 101)
+                .expect("inject Cleared(101, 101)");
+        }
+        P001DescendantCase::UnrelatedSlotRetry => {
+            producer
+                .on_dead_slot(200)
+                .expect("inject unrelated Dead(200)");
+        }
+    }
+
+    // Generation 2 is NOT published yet and pin_generation(2) must fail.
+    assert!(
+        ep.pin_generation(77, &src_digest, 2, &[0u8; 32]).is_err(),
+        "gen 2 must not be pinnable before Release"
+    );
+
+    // Release the worker and wait for full drain.
+    resume_tx.send(()).expect("release pre-release barrier");
+    producer.flush().expect("flush after barrier");
+
+    let snap = producer.control_snapshot().expect("ctrl snapshot");
+    match case {
+        P001DescendantCase::DeadAncestor => {
+            assert_eq!(
+                snap.latest_generation, 1,
+                "Dead(100): gen 2 must NEVER be published after ancestor revocation during encoding"
+            );
+            assert!(
+                !ep.generation_path(2).exists(),
+                "Dead(100): prepared gen-2 file must be unlinked"
+            );
+            assert!(
+                ep.pin_generation(77, &src_digest, 2, &[0u8; 32]).is_err(),
+                "Dead(100): pin_generation(2) must fail"
+            );
+            assert_eq!(snap.state, Some(ControlState::Invalid));
+            assert_eq!(snap.fatal_code, Invalidation::DeadFork.code());
+            assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        }
+        P001DescendantCase::DeadChild | P001DescendantCase::ClearedChild => {
+            assert_eq!(
+                snap.latest_generation, 1,
+                "{case:?}: gen 2 must NEVER be published"
+            );
+            assert!(
+                !ep.generation_path(2).exists(),
+                "{case:?}: prepared gen-2 file must be unlinked"
+            );
+            assert!(
+                ep.pin_generation(77, &src_digest, 2, &[0u8; 32]).is_err(),
+                "{case:?}: pin_generation(2) must fail"
+            );
+            // Existing BankManager semantics for an unpublished future child bank (slot > head.0,
+            // no pending descendants): retire the bank and keep the epoch Ready at gen 1.
+            assert_eq!(
+                snap.state,
+                Some(ControlState::Ready),
+                "{case:?}: revoking unpublished future child 101 must keep epoch Ready at gen 1"
+            );
+            assert_eq!(snap.fatal_code, 0);
+            let st = producer
+                .query_bank_status((101, 101))
+                .expect("query 101")
+                .expect("epoch");
+            assert!(st.target_retired && !st.target_completed);
+            assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        }
+        P001DescendantCase::UnrelatedSlotRetry => {
+            assert_eq!(
+                snap.state,
+                Some(ControlState::Ready),
+                "unrelated-slot revocation during encoding must NOT invalidate epoch"
+            );
+            assert_eq!(snap.fatal_code, 0);
+            assert_eq!(
+                snap.latest_generation, 2,
+                "gen 2 must publish after retrying past unrelated-slot revocation"
+            );
+            assert_eq!(
+                hook_hits.load(Ordering::SeqCst),
+                2,
+                "expected first attempt rejected + second attempt published"
+            );
+            let pin = ep
+                .pin_generation(77, &src_digest, 2, &[0u8; 32])
+                .expect("pin gen 2 after retry");
+            assert_eq!(pin.generation, 2);
+            ep.release_pin(77, pin.pin_id).expect("release pin");
+            let page = read_generation_page(&producer, ep.coverage_epoch, 2);
+            assert_eq!(page.bank().slot, 101);
+        }
+    }
+}
+
+#[cfg(feature = "lsb-test-hooks")]
+#[derive(Debug, Clone, Copy)]
+enum P001BootstrapCase {
+    DeadAnchor,
+    DeadAncestor,
+    ClearedAnchor,
+    UnrelatedClearedRetry,
+}
+
+#[cfg(feature = "lsb-test-hooks")]
+#[rstest::rstest]
+#[case::dead_anchor(P001BootstrapCase::DeadAnchor)]
+#[case::dead_ancestor(P001BootstrapCase::DeadAncestor)]
+#[case::cleared_anchor(P001BootstrapCase::ClearedAnchor)]
+#[case::unrelated_cleared_retry(P001BootstrapCase::UnrelatedClearedRetry)]
+fn rw2_p0_01_bootstrap_revocation_during_pre_release_barrier(
+    #[case] case: P001BootstrapCase,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let tag = format!("rw2-p0-01-boot-{case:?}");
+    let td = TestDir::new(&tag);
+    let producer = start_producer(
+        &td,
+        131,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    producer.observe_callback(97);
+    let manifest = standard_manifest();
+    let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+    let ep = producer.active_epoch().expect("active epoch");
+    let src_digest = producer.registry().source_digest();
+    let t0 = now_ns();
+
+    complete_bank_events(&producer, 98, 98, 97, [98u8; 32], [97u8; 32], &[], 0, 0, true, t0);
+    complete_bank_events(
+        &producer,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[(
+            [0x01; 32],
+            [0x02; 32],
+            42,
+            true,
+            9,
+            &[0x00, 0x01, 0xfe],
+            11,
+            None,
+        )],
+        0,
+        0,
+        true,
+        t0 + 10_000,
+    );
+    complete_bank_events(
+        &producer,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0 + 20_000,
+    );
+    if matches!(case, P001BootstrapCase::UnrelatedClearedRetry) {
+        // An unrelated unpublished pending bank at slot 150 to clear during BootstrapRoot build.
+        producer
+            .on_created_bank(150, 1500, Some(100), t0 + 25_000)
+            .expect("created 150");
+        producer.flush().expect("flush 150");
+    }
+
+    // Put batch 2 at slot 100 so (100, 100) is an explicit baseline anchor.
+    let b0 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        0,
+        98,
+        98,
+        98,
+        0,
+        &manifest[0..1],
+        &[Some(([0x02; 32], 41, true, 9, vec![0x00, 0x01, 0xfd]))],
+    );
+    let b1 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        1,
+        99,
+        99,
+        98,
+        1,
+        &manifest[1..2],
+        &[None],
+    );
+    let b2 = make_rpc_baseline_batch(
+        ack.coverage.ack_digest,
+        2,
+        100,
+        100,
+        98,
+        2,
+        &manifest[2..3],
+        &[Some((SYSVAR_OWNER, 1, false, 0, clock_data(100)))],
+    );
+    producer.submit_baseline(b0).expect("submit b0");
+    producer.submit_baseline(b1).expect("submit b1");
+    producer.submit_baseline(b2).expect("submit b2");
+
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded::<(u64, bool)>(4);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(4);
+    let hook_hits = Arc::new(AtomicUsize::new(0));
+    let hook_hits_cl = Arc::clone(&hook_hits);
+
+    producer.set_pre_release_hook_for_test(Some(Arc::new(move |gen_num, is_bootstrap| {
+        let hit = hook_hits_cl.fetch_add(1, Ordering::SeqCst);
+        if hit == 0 {
+            entered_tx.send((gen_num, is_bootstrap)).expect("send entered");
+            resume_rx.recv().expect("recv resume");
+        }
+    })));
+
+    let prod_bg = Arc::clone(&producer);
+    let finish_handle = std::thread::spawn(move || prod_bg.finish_baseline());
+
+    let (paused_gen, is_bootstrap) = entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker must hit pre-release barrier for BootstrapRoot gen 1");
+    assert_eq!(paused_gen, 1);
+    assert!(is_bootstrap);
+
+    match case {
+        P001BootstrapCase::DeadAnchor => {
+            producer.on_dead_slot(100).expect("inject Dead(100)");
+        }
+        P001BootstrapCase::DeadAncestor => {
+            producer.on_dead_slot(98).expect("inject Dead(98)");
+        }
+        P001BootstrapCase::ClearedAnchor => {
+            producer
+                .on_cleared_bank(100, 100)
+                .expect("inject Cleared(100, 100)");
+        }
+        P001BootstrapCase::UnrelatedClearedRetry => {
+            producer
+                .on_cleared_bank(150, 1500)
+                .expect("inject unrelated Cleared(150, 1500)");
+        }
+    }
+
+    assert!(
+        ep.pin_generation(78, &src_digest, 1, &[0u8; 32]).is_err(),
+        "gen 1 must not be pinnable before Release"
+    );
+
+    resume_tx.send(()).expect("release barrier");
+    let finish_res = finish_handle.join().expect("join finish_baseline");
+    producer.flush().expect("flush after bootstrap barrier");
+
+    let snap = producer.control_snapshot().expect("ctrl snapshot");
+    match case {
+        P001BootstrapCase::DeadAnchor | P001BootstrapCase::DeadAncestor => {
+            assert!(finish_res.is_err(), "{case:?}: finish_baseline must fail");
+            assert_eq!(snap.latest_generation, 0, "{case:?}: gen 1 must NEVER publish");
+            assert!(!ep.generation_path(1).exists(), "{case:?}: gen-1 file must be unlinked");
+            assert!(ep.pin_generation(78, &src_digest, 1, &[0u8; 32]).is_err());
+            assert_eq!(snap.state, Some(ControlState::Invalid));
+            assert_eq!(snap.fatal_code, Invalidation::DeadFork.code());
+            assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        }
+        P001BootstrapCase::ClearedAnchor => {
+            assert!(finish_res.is_err(), "ClearedAnchor: finish_baseline must fail");
+            assert_eq!(snap.latest_generation, 0, "ClearedAnchor: gen 1 must NEVER publish");
+            assert!(!ep.generation_path(1).exists(), "ClearedAnchor: gen-1 file must be unlinked");
+            assert!(ep.pin_generation(78, &src_digest, 1, &[0u8; 32]).is_err());
+            assert_eq!(snap.state, Some(ControlState::Invalid));
+            assert_eq!(snap.fatal_code, Invalidation::ClearedBank.code());
+            assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+        }
+        P001BootstrapCase::UnrelatedClearedRetry => {
+            let id = finish_res.expect("unrelated cleared must retry and succeed");
+            assert_eq!(id.generation, 1);
+            assert_eq!(snap.state, Some(ControlState::Ready));
+            assert_eq!(snap.fatal_code, 0);
+            assert_eq!(snap.latest_generation, 1);
+            assert_eq!(hook_hits.load(Ordering::SeqCst), 2);
+            let pin = ep
+                .pin_generation(78, &src_digest, 1, &[0u8; 32])
+                .expect("pin gen 1 after retry");
+            assert_eq!(pin.generation, 1);
+            ep.release_pin(78, pin.pin_id).expect("release pin");
+            let st_150 = producer
+                .query_bank_status((150, 1500))
+                .expect("query 150")
+                .expect("epoch");
+            assert!(st_150.target_retired);
+        }
+    }
+}

@@ -43,8 +43,8 @@ use crate::publication::protocol::{
     PublicationIpcServer, ReadyAck,
 };
 use crate::publication::registry::{
-    ActiveEpoch, PublicationRegistry, PublicationRegistryConfig, PublishRegistryTimings,
-    RegisterManifest, RegisteredEpochBundle, RegistrationAck,
+    ActiveEpoch, PublicationRegistry, PublicationRegistryConfig, PublishAttemptError,
+    PublishRegistryTimings, RegisterManifest, RegisteredEpochBundle, RegistrationAck,
 };
 use crate::publication::revocation_log::{CallbackErrorKind, CallbackLogOutcome};
 
@@ -753,6 +753,17 @@ impl PublicationProducer {
             .map_err(|_| PublicationError::SourceUnhealthy {
                 reason: "producer worker dropped tick reply",
             })
+    }
+
+    /// Installs a deterministic barrier hook invoked after `verify_shared` + file write and
+    /// right before final Release-store (P0-01 testing; compiled only under `test` or
+    /// `lsb-test-hooks`).
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    pub fn set_pre_release_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn(u64, bool) + Send + Sync>>,
+    ) {
+        self.registry.set_pre_release_hook_for_test(hook);
     }
 
     /// Attaches a bounded test-only sink that receives each emitted [`PublicationTimingRecord`]
@@ -1541,162 +1552,185 @@ fn finish_baseline_in_worker(
         }
     };
 
-    let t_begin = if timing.diagnostic_timing {
-        monotonic_now_ns().ok()
-    } else {
-        None
-    };
-
-    let now_mono_ns = monotonic_now_ns().map_err(|_| {
-        st.epoch.invalidate_with_cause(
-            Invalidation::SourceUnhealthy,
-            "finish_baseline_monotonic_clock_read",
-        );
-        (
-            IpcErrorCode::SourceUnhealthy,
-            "monotonic clock read failed".to_owned(),
-        )
-    })?;
-    let publish_seq = registry.current_ingress_seq();
-
-    // P1-01: final ledger drain before resolving BootstrapRoot parent identity.
-    let _ = drain_ancestry_ledger(ledger_rx, ancestry_ledger);
-
-    // Full simultaneous-copy scratch accounting is enforced inside build_bootstrap_publication (P1-07).
-    let NormalizedBootstrap {
-        anchor_key: f_key,
-        full_chain,
-        epoch_key,
-        expected_baseline_digest,
-        verified,
-        accounts: normalized_accounts,
-        head_vec_ticket,
-        baseline_meta_ticket,
-        timing: build_timing,
-    } = st.baseline.build_bootstrap_publication(
-        &st.epoch,
-        *registry.source(),
-        &st.bank_mgr,
-        ancestry_ledger,
-        batch_count,
-        baseline_digest,
-        now_mono_ns,
-        publish_seq,
-        timing.diagnostic_timing,
-    )?;
-
-    // P1-05: process any newly admitted revocation obligations before publishing BootstrapRoot.
-    drain_intake_only(st, timing);
-    // P1-01: re-drain and re-verify pre-activation parent completeness right before publish.
-    let _ = drain_ancestry_ledger(ledger_rx, ancestry_ledger);
-    {
-        let bank = verified.validated().bank();
-        if bank.parent_slot <= st.epoch.activation_slot_exclusive
-            && ancestry_ledger.resolve_rooted_parent(bank.parent_slot, bank.parent_last_blockhash)
-                != Some(bank.parent_bank_id)
-        {
-            st.epoch.invalidate_with_cause(
-                Invalidation::ForkUnproven,
-                "bootstrap_parent_ancestry_incomplete_before_publish",
-            );
+    loop {
+        // P0-01 / P1-05: drain admitted revocation obligations and snapshot
+        // `revocation_obligation_seq` BEFORE checking `in_flight_revocations` and building.
+        drain_intake_only(st, timing);
+        let _ = drain_ancestry_ledger(ledger_rx, ancestry_ledger);
+        if st.epoch.is_revoked() {
+            let reason = st
+                .epoch
+                .fatal_reason()
+                .unwrap_or(Invalidation::SourceChanged);
+            return Err((IpcErrorCode::from(reason), "epoch revoked".to_owned()));
+        }
+        let expected_rev_obs_seq = st.epoch.revocation_obligation_seq();
+        if st.epoch.in_flight_revocations() > 0 {
             return Err((
-                IpcErrorCode::ForkUnproven,
-                "pre-activation parent ancestry became incomplete or ambiguous before publish"
-                    .to_owned(),
+                IpcErrorCode::NotReady,
+                "pending revocation obligations must be processed before publication".to_owned(),
             ));
         }
-    }
-    if st.epoch.is_revoked() {
-        let reason = st
-            .epoch
-            .fatal_reason()
-            .unwrap_or(Invalidation::SourceChanged);
-        return Err((
-            IpcErrorCode::from(reason),
-            "epoch revoked before publish".to_owned(),
-        ));
-    }
-    if st.bank_mgr.intake().in_flight_revocations() > 0 {
-        return Err((
-            IpcErrorCode::NotReady,
-            "pending revocation obligations must be processed before publication".to_owned(),
-        ));
-    }
 
-    let coverage = *verified.validated().coverage();
-    let mut reg_timing = timing
-        .diagnostic_timing
-        .then(PublishRegistryTimings::default);
-    let identity = st
-        .epoch
-        .publish_verified_with_timing(verified, reg_timing.as_mut())
-        .map_err(map_pub_err_to_ipc)?;
+        let t_begin = if timing.diagnostic_timing {
+            monotonic_now_ns().ok()
+        } else {
+            None
+        };
 
-    // C2 / P1-07: release decoded baseline accounts and freeze epoch baselines without cloning Q.
-    if let Err(err) = st.baseline.freeze_after_bootstrap(
-        epoch_key,
-        &st.epoch,
-        expected_baseline_digest,
-        baseline_meta_ticket,
-    ) {
-        st.epoch.invalidate_with_cause(
-            invalidation_for_pub_err(&err),
-            "bootstrap_freeze_epoch_baselines",
-        );
-        return Err(map_pub_err_to_ipc(err));
-    }
-    st.bank_mgr.mark_normalization_chain(&full_chain);
-    st.bank_mgr.mark_published_bank(f_key);
-    // P1-10: mark this epoch owner-approved Ready so authorized readers may now Pin.
-    st.epoch.mark_owner_ready_approved();
-    let ready_ack = ReadyAck {
-        coverage,
-        first_generation: identity.generation,
-        publication_id: identity.publication_id,
-    };
-    st.published = Some(PublishedHeadState {
-        bank_key: f_key,
-        generation: identity.generation,
-        publication_id: identity.publication_id,
-        epoch_key,
-        accounts: normalized_accounts,
-        anchor_slot: coverage.anchor_slot,
-        anchor_bank_id: coverage.anchor_bank_id,
-        anchor_last_blockhash: coverage.anchor_last_blockhash,
-        ready_ack,
-        _head_vec_ticket: head_vec_ticket,
-    });
+        let now_mono_ns = monotonic_now_ns().map_err(|_| {
+            st.epoch.invalidate_with_cause(
+                Invalidation::SourceUnhealthy,
+                "finish_baseline_monotonic_clock_read",
+            );
+            (
+                IpcErrorCode::SourceUnhealthy,
+                "monotonic clock read failed".to_owned(),
+            )
+        })?;
+        let publish_seq = registry.current_ingress_seq();
 
-    if let (Some(bt), Some(rt)) = (build_timing, reg_timing) {
-        let record = PublicationTimingRecord {
-            source_uuid: identity.source_uuid,
-            coverage_epoch: identity.coverage_epoch,
+        // Full simultaneous-copy scratch accounting is enforced inside build_bootstrap_publication (P1-07).
+        let NormalizedBootstrap {
+            anchor_key: f_key,
+            full_chain,
+            epoch_key,
+            expected_baseline_digest,
+            verified,
+            accounts: normalized_accounts,
+            head_vec_ticket,
+            baseline_meta_ticket,
+            timing: build_timing,
+        } = st.baseline.build_bootstrap_publication(
+            &st.epoch,
+            *registry.source(),
+            &st.bank_mgr,
+            ancestry_ledger,
+            batch_count,
+            baseline_digest,
+            now_mono_ns,
+            publish_seq,
+            timing.diagnostic_timing,
+        )?;
+
+        // P1-01: re-drain and re-verify pre-activation parent completeness right before publish.
+        let _ = drain_ancestry_ledger(ledger_rx, ancestry_ledger);
+        {
+            let bank = verified.validated().bank();
+            if bank.parent_slot <= st.epoch.activation_slot_exclusive
+                && ancestry_ledger
+                    .resolve_rooted_parent(bank.parent_slot, bank.parent_last_blockhash)
+                    != Some(bank.parent_bank_id)
+            {
+                st.epoch.invalidate_with_cause(
+                    Invalidation::ForkUnproven,
+                    "bootstrap_parent_ancestry_incomplete_before_publish",
+                );
+                return Err((
+                    IpcErrorCode::ForkUnproven,
+                    "pre-activation parent ancestry became incomplete or ambiguous before publish"
+                        .to_owned(),
+                ));
+            }
+        }
+        if st.epoch.is_revoked() {
+            let reason = st
+                .epoch
+                .fatal_reason()
+                .unwrap_or(Invalidation::SourceChanged);
+            return Err((
+                IpcErrorCode::from(reason),
+                "epoch revoked before publish".to_owned(),
+            ));
+        }
+
+        let coverage = *verified.validated().coverage();
+        let mut reg_timing = timing
+            .diagnostic_timing
+            .then(PublishRegistryTimings::default);
+        let identity = match st.epoch.publish_verified_with_timing(
+            verified,
+            expected_rev_obs_seq,
+            reg_timing.as_mut(),
+        ) {
+            Ok(id) => id,
+            Err(PublishAttemptError::RevocationObligationPending) => {
+                // P0-01: a revocation arrived during build/write. Discard this prepared generation
+                // (dropping tickets cleanly), drain intake at top of loop, re-validate, and retry
+                // without invalidating the epoch.
+                continue;
+            }
+            Err(PublishAttemptError::Fatal(err)) => {
+                return Err(map_pub_err_to_ipc(err));
+            }
+        };
+
+        // C2 / P1-07: release decoded baseline accounts and freeze epoch baselines without cloning Q.
+        if let Err(err) = st.baseline.freeze_after_bootstrap(
+            epoch_key,
+            &st.epoch,
+            expected_baseline_digest,
+            baseline_meta_ticket,
+        ) {
+            st.epoch.invalidate_with_cause(
+                invalidation_for_pub_err(&err),
+                "bootstrap_freeze_epoch_baselines",
+            );
+            return Err(map_pub_err_to_ipc(err));
+        }
+        st.bank_mgr.mark_normalization_chain(&full_chain);
+        st.bank_mgr.mark_published_bank(f_key);
+        // P1-10: mark this epoch owner-approved Ready so authorized readers may now Pin.
+        st.epoch.mark_owner_ready_approved();
+        let ready_ack = ReadyAck {
+            coverage,
+            first_generation: identity.generation,
+            publication_id: identity.publication_id,
+        };
+        st.published = Some(PublishedHeadState {
+            bank_key: f_key,
             generation: identity.generation,
             publication_id: identity.publication_id,
-            slot: bt.slot,
-            bank_id: bt.bank_id,
-            completion_kind: CompletionKind::BootstrapRoot,
-            file_len: rt.file_len,
-            changed_keys: bt.changed_keys,
-            changed_data_bytes: bt.changed_data_bytes,
-            scratch_est_bytes: bt.scratch_est_bytes,
-            t_begin,
-            t_wire: Some(now_mono_ns),
-            t_completion_verified: bt.t_completion_verified,
-            t_encoded: bt.t_encoded,
-            t_file_done: rt.t_file_done,
-            t_acl_done: rt.t_acl_done,
-            t_release_before: rt.t_release_before,
-            t_release_after: rt.t_release_after,
-        };
-        emit_publication_timing(&record, timing_sink);
-    }
+            epoch_key,
+            accounts: normalized_accounts,
+            anchor_slot: coverage.anchor_slot,
+            anchor_bank_id: coverage.anchor_bank_id,
+            anchor_last_blockhash: coverage.anchor_last_blockhash,
+            ready_ack,
+            _head_vec_ticket: head_vec_ticket,
+        });
 
-    // P1-15 (strict policy): do NOT publish successor Descendants before returning the
-    // FinishBaseline/PollReady ACK so the client observes `latest_generation == first_generation`
-    // and can immediately pin & verify BootstrapRoot + PathProof. Subsequent worker ticks will
-    // publish completed descendants while PinRegistryState preserves `first_generation`.
-    Ok(ready_ack)
+        if let (Some(bt), Some(rt)) = (build_timing, reg_timing) {
+            let record = PublicationTimingRecord {
+                source_uuid: identity.source_uuid,
+                coverage_epoch: identity.coverage_epoch,
+                generation: identity.generation,
+                publication_id: identity.publication_id,
+                slot: bt.slot,
+                bank_id: bt.bank_id,
+                completion_kind: CompletionKind::BootstrapRoot,
+                file_len: rt.file_len,
+                changed_keys: bt.changed_keys,
+                changed_data_bytes: bt.changed_data_bytes,
+                scratch_est_bytes: bt.scratch_est_bytes,
+                t_begin,
+                t_wire: Some(now_mono_ns),
+                t_completion_verified: bt.t_completion_verified,
+                t_encoded: bt.t_encoded,
+                t_file_done: rt.t_file_done,
+                t_acl_done: rt.t_acl_done,
+                t_release_before: rt.t_release_before,
+                t_release_after: rt.t_release_after,
+            };
+            emit_publication_timing(&record, timing_sink);
+        }
+
+        // P1-15 (strict policy): do NOT publish successor Descendants before returning the
+        // FinishBaseline/PollReady ACK so the client observes `latest_generation == first_generation`
+        // and can immediately pin & verify BootstrapRoot + PathProof. Subsequent worker ticks will
+        // publish completed descendants while PinRegistryState preserves `first_generation`.
+        return Ok(ready_ack);
+    }
 }
 
 /// Publishes up to `max_generations` ready descendant banks (callers in the main loop and
@@ -1719,12 +1753,14 @@ fn try_publish_descendants(
     let mut published_any = false;
     let mut published_count = 0usize;
     while published_count < max_generations {
-        // P1-05: always drain admitted intake/revocation events before attempting any publication.
+        // P0-01 / P1-05: always drain admitted intake/revocation events and snapshot
+        // `revocation_obligation_seq` BEFORE checking `in_flight_revocations` and building.
         drain_intake_only(st, timing);
         if st.epoch.is_revoked() || !st.epoch.is_ready() {
             return published_any;
         }
-        if st.bank_mgr.intake().in_flight_revocations() > 0 {
+        let expected_rev_obs_seq = st.epoch.revocation_obligation_seq();
+        if st.epoch.in_flight_revocations() > 0 {
             return published_any;
         }
         let Some(ref head) = st.published else {
@@ -2064,12 +2100,29 @@ fn try_publish_descendants(
         let mut reg_timing = timing
             .diagnostic_timing
             .then(PublishRegistryTimings::default);
-        let identity = match st
-            .epoch
-            .publish_verified_with_timing(verified, reg_timing.as_mut())
-        {
+        let identity = match st.epoch.publish_verified_with_timing(
+            verified,
+            expected_rev_obs_seq,
+            reg_timing.as_mut(),
+        ) {
             Ok(id) => id,
-            Err(err) => {
+            Err(PublishAttemptError::RevocationObligationPending) => {
+                // P0-01: a revocation obligation was admitted during encoding/writing. Discard
+                // prepared generation & temporary tickets without invalidating, drain intake,
+                // re-validate the bank, and retry on the next loop iteration.
+                drop(next_shared_accounts);
+                drop(next_head_vec_ticket);
+                drop(_scratch);
+                drain_intake_only(st, timing);
+                if st.epoch.is_revoked()
+                    || !st.epoch.is_ready()
+                    || st.epoch.in_flight_revocations() > 0
+                {
+                    return published_any;
+                }
+                continue;
+            }
+            Err(PublishAttemptError::Fatal(err)) => {
                 if !st.epoch.is_revoked() {
                     st.epoch.invalidate_with_cause(
                         invalidation_for_pub_err(&err),

@@ -19,6 +19,7 @@ name = "config-check"
 [features]
 default = []
 bench = ["dep:solana-storage-proto"]
+lsb-test-hooks = []
 
 [dependencies]
 uuid = { workspace = true, features = ["v4"] }

@@ -210,6 +210,35 @@ pub struct PublishRegistryTimings {
     pub t_release_after: Option<u64>,
 }
 
+#[derive(Debug)]
+pub(crate) enum PublishAttemptError {
+    /// A new revocation obligation (`DeadSlot` / `ClearedBank`) was admitted after the worker
+    /// snapshotted `revocation_obligation_seq` (or is still in flight). Non-fatal: the worker
+    /// must discard the prepared generation, drain intake, re-validate the bank, and retry.
+    RevocationObligationPending,
+    Fatal(PublicationError),
+}
+
+impl From<PublicationError> for PublishAttemptError {
+    fn from(err: PublicationError) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+#[cfg(any(test, feature = "lsb-test-hooks"))]
+type PreReleaseHook = Arc<dyn Fn(u64, bool) + Send + Sync>;
+
+#[cfg(any(test, feature = "lsb-test-hooks"))]
+#[derive(Clone, Default)]
+struct PreReleaseHookSlot(Arc<Mutex<Option<PreReleaseHook>>>);
+
+#[cfg(any(test, feature = "lsb-test-hooks"))]
+impl std::fmt::Debug for PreReleaseHookSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreReleaseHookSlot(..)")
+    }
+}
+
 /// Immutable per-epoch registration context, control region handle, budgets, and pin registry.
 #[derive(Debug)]
 pub struct ActiveEpoch {
@@ -231,6 +260,15 @@ pub struct ActiveEpoch {
     revoked: AtomicBool,
     ready: AtomicBool,
     owner_ready_approved: AtomicBool,
+    /// Count of admitted revocation obligations (`DeadSlot` / `ClearedBank`) not yet processed
+    /// by the worker (P1-05 / P0-01).
+    in_flight_revocations: AtomicU64,
+    /// Monotonic counter incremented inside `with_linearized_intake` alongside
+    /// `in_flight_revocations` so `check_publish_preconditions` detects any revocation admitted
+    /// during encoding/writing (P0-01).
+    revocation_obligation_seq: AtomicU64,
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    pre_release_hook: PreReleaseHookSlot,
 }
 
 impl ActiveEpoch {
@@ -255,6 +293,46 @@ impl ActiveEpoch {
     pub(crate) fn mark_owner_ready_approved(&self) {
         if !self.is_revoked() {
             self.owner_ready_approved.store(true, Ordering::Release);
+        }
+    }
+
+    /// Registers an admitted revocation obligation (`DeadSlot` / `ClearedBank`) inside the
+    /// `with_linearized_intake` critical section (P0-01 / P1-05).
+    ///
+    /// Ordering: increments `in_flight_revocations` BEFORE `revocation_obligation_seq` with
+    /// `SeqCst`. The worker snapshots `revocation_obligation_seq` BEFORE checking
+    /// `in_flight_revocations`, and `check_publish_preconditions` checks
+    /// `revocation_obligation_seq` then `in_flight_revocations` with `SeqCst` under `pins.lock()`.
+    pub(crate) fn begin_revocation_obligation(&self) {
+        self.in_flight_revocations.fetch_add(1, Ordering::SeqCst);
+        self.revocation_obligation_seq
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn complete_revocation_obligation(&self) {
+        self.in_flight_revocations.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn in_flight_revocations(&self) -> u64 {
+        self.in_flight_revocations.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn revocation_obligation_seq(&self) -> u64 {
+        self.revocation_obligation_seq.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    fn fire_pre_release_hook(&self, generation: u64, is_bootstrap: bool) {
+        let hook = self
+            .pre_release_hook
+            .0
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone));
+        if let Some(h) = hook {
+            h(generation, is_bootstrap);
         }
     }
 
@@ -425,18 +503,29 @@ impl ActiveEpoch {
         &self,
         verified: VerifiedPublication,
     ) -> Result<PublicationIdentity, PublicationError> {
-        self.publish_verified_with_timing(verified, None)
+        let expected_rev_obs_seq = self.revocation_obligation_seq();
+        match self.publish_verified_with_timing(verified, expected_rev_obs_seq, None) {
+            Ok(id) => Ok(id),
+            Err(PublishAttemptError::RevocationObligationPending) => {
+                Err(PublicationError::NotReady {
+                    state: self.control.read_snapshot().state_raw,
+                })
+            }
+            Err(PublishAttemptError::Fatal(err)) => Err(err),
+        }
     }
 
-    /// Publishes a U1-verified [`VerifiedPublication`] with optional diagnostic timing capture.
+    /// Publishes a U1-verified [`VerifiedPublication`] with optional diagnostic timing capture
+    /// and a linearized `expected_revocation_obligation_seq` check (P0-01).
     ///
     /// Publish ordering, locks, and error paths are identical whether `timing_out` is `Some` or
     /// `None`. When `timing_out` is `None`, zero diagnostic clock reads are performed.
     pub(crate) fn publish_verified_with_timing(
         &self,
         verified: VerifiedPublication,
+        expected_revocation_obligation_seq: u64,
         mut timing_out: Option<&mut PublishRegistryTimings>,
-    ) -> Result<PublicationIdentity, PublicationError> {
+    ) -> Result<PublicationIdentity, PublishAttemptError> {
         let prepared = PublicationWriter::verify_and_prepare(verified)?;
         let identity = *prepared.identity();
         let file_len = prepared.file_len();
@@ -446,16 +535,17 @@ impl ActiveEpoch {
         if identity.source_uuid != self.control.source_uuid()
             || prepared.validated().source().os_boot_id != self.control.os_boot_id()
         {
-            return Err(PublicationError::SourceMismatch);
+            return Err(PublicationError::SourceMismatch.into());
         }
         if identity.coverage_epoch != self.coverage_epoch {
             return Err(PublicationError::EpochMismatch {
                 expected: self.coverage_epoch,
                 actual: identity.coverage_epoch,
-            });
+            }
+            .into());
         }
         if prepared.validated().coverage().manifest_digest != self.control.manifest_digest() {
-            return Err(PublicationError::ManifestMismatch);
+            return Err(PublicationError::ManifestMismatch.into());
         }
 
         if let Some(t) = timing_out.as_deref_mut() {
@@ -470,16 +560,23 @@ impl ActiveEpoch {
                 .map_err(|_| PublicationError::SourceUnhealthy {
                     reason: "publish pin registry mutex poisoned",
                 })?;
-            self.check_publish_preconditions(&guard, &prepared, is_bootstrap)?;
+            self.check_publish_preconditions(
+                &guard,
+                &prepared,
+                is_bootstrap,
+                expected_revocation_obligation_seq,
+            )?;
 
             let max_file_bytes = guard.limits.publication_file_bytes;
             if file_len > max_file_bytes {
-                return Err(self.fail_closed_resource_limit(
-                    &mut guard,
-                    "publication_file_bytes",
-                    file_len,
-                    max_file_bytes,
-                ));
+                return Err(self
+                    .fail_closed_resource_limit(
+                        &mut guard,
+                        "publication_file_bytes",
+                        file_len,
+                        max_file_bytes,
+                    )
+                    .into());
             }
 
             guard.reclaim_unpinned_old(file_len);
@@ -491,12 +588,14 @@ impl ActiveEpoch {
             )?;
             let max_pubs = guard.limits.retained_publications;
             if next_count > max_pubs {
-                return Err(self.fail_closed_resource_limit(
-                    &mut guard,
-                    "retained_publications",
-                    next_count,
-                    max_pubs,
-                ));
+                return Err(self
+                    .fail_closed_resource_limit(
+                        &mut guard,
+                        "retained_publications",
+                        next_count,
+                        max_pubs,
+                    )
+                    .into());
             }
 
             let next_bytes = guard.retained_shm_bytes.checked_add(file_len).ok_or(
@@ -506,12 +605,14 @@ impl ActiveEpoch {
             )?;
             let max_bytes = guard.limits.retained_shm_bytes;
             if next_bytes > max_bytes {
-                return Err(self.fail_closed_resource_limit(
-                    &mut guard,
-                    "retained_shm_bytes",
-                    next_bytes,
-                    max_bytes,
-                ));
+                return Err(self
+                    .fail_closed_resource_limit(
+                        &mut guard,
+                        "retained_shm_bytes",
+                        next_bytes,
+                        max_bytes,
+                    )
+                    .into());
             }
         }
 
@@ -524,7 +625,7 @@ impl ActiveEpoch {
                         Invalidation::IoFailure,
                         "publish_create_generation_file",
                     );
-                    return Err(err);
+                    return Err(err.into());
                 }
             };
             if let Err(err) = file
@@ -537,7 +638,7 @@ impl ActiveEpoch {
                     Invalidation::IoFailure,
                     "publish_write_generation_file",
                 );
-                return Err(PublicationError::Io(err));
+                return Err(PublicationError::Io(err).into());
             }
             if let Some(t) = timing_out.as_deref_mut() {
                 t.t_file_done = monotonic_now_ns().ok();
@@ -548,13 +649,17 @@ impl ActiveEpoch {
                 drop(file);
                 let _ = fs::remove_file(&gen_path);
                 self.invalidate_with_cause(Invalidation::IoFailure, "publish_grant_generation_acl");
-                return Err(err);
+                return Err(err.into());
             }
             drop(file);
             if let Some(t) = timing_out.as_deref_mut() {
                 t.t_acl_done = monotonic_now_ns().ok();
             }
         }
+
+        // Deterministic P0-01 test barrier between `verify_shared` + file write and final Release.
+        #[cfg(any(test, feature = "lsb-test-hooks"))]
+        self.fire_pre_release_hook(gen_num, is_bootstrap);
 
         // Re-check preconditions & install immutable descriptor under the publish lock.
         let mut guard = self.pins.lock().map_err(|_| {
@@ -563,7 +668,12 @@ impl ActiveEpoch {
                 reason: "publish pin registry mutex poisoned",
             }
         })?;
-        if let Err(err) = self.check_publish_preconditions(&guard, &prepared, is_bootstrap) {
+        if let Err(err) = self.check_publish_preconditions(
+            &guard,
+            &prepared,
+            is_bootstrap,
+            expected_revocation_obligation_seq,
+        ) {
             let _ = fs::remove_file(&gen_path);
             return Err(err);
         }
@@ -575,21 +685,25 @@ impl ActiveEpoch {
         let max_bytes = guard.limits.retained_shm_bytes;
         if next_count > max_pubs {
             let _ = fs::remove_file(&gen_path);
-            return Err(self.fail_closed_resource_limit(
-                &mut guard,
-                "retained_publications",
-                next_count,
-                max_pubs,
-            ));
+            return Err(self
+                .fail_closed_resource_limit(
+                    &mut guard,
+                    "retained_publications",
+                    next_count,
+                    max_pubs,
+                )
+                .into());
         }
         if next_bytes > max_bytes {
             let _ = fs::remove_file(&gen_path);
-            return Err(self.fail_closed_resource_limit(
-                &mut guard,
-                "retained_shm_bytes",
-                next_bytes,
-                max_bytes,
-            ));
+            return Err(self
+                .fail_closed_resource_limit(
+                    &mut guard,
+                    "retained_shm_bytes",
+                    next_bytes,
+                    max_bytes,
+                )
+                .into());
         }
 
         guard.retained.insert(
@@ -737,7 +851,8 @@ impl ActiveEpoch {
         guard: &PinRegistryState,
         prepared: &solana_shm_accounts::publication::PreparedGeneration,
         is_bootstrap: bool,
-    ) -> Result<(), PublicationError> {
+        expected_revocation_obligation_seq: u64,
+    ) -> Result<(), PublishAttemptError> {
         let snap = self.control.read_snapshot();
         if guard.revoked
             || self.is_revoked()
@@ -750,13 +865,15 @@ impl ActiveEpoch {
             return Err(PublicationError::Revoked {
                 reason,
                 revocation_epoch: snap.revocation_epoch,
-            });
+            }
+            .into());
         }
         if prepared.validated().publication().revocation_epoch != snap.revocation_epoch {
             return Err(PublicationError::Revoked {
                 reason: Invalidation::SourceChanged,
                 revocation_epoch: snap.revocation_epoch,
-            });
+            }
+            .into());
         }
         let expected_gen =
             guard
@@ -769,28 +886,40 @@ impl ActiveEpoch {
             return Err(PublicationError::GenerationMismatch {
                 expected: expected_gen,
                 actual: prepared.identity().generation,
-            });
+            }
+            .into());
         }
         if is_bootstrap {
             if snap.state != Some(ControlState::CatchingUp) || guard.latest_generation != 0 {
                 return Err(PublicationError::NotReady {
                     state: snap.state_raw,
-                });
+                }
+                .into());
             }
         } else {
             if snap.state != Some(ControlState::Ready) {
                 return Err(PublicationError::NotReady {
                     state: snap.state_raw,
-                });
+                }
+                .into());
             }
             let Some(expected_parent) = guard.last_publication_id else {
                 return Err(PublicationError::InvalidCompletionRecord {
                     reason: "Descendant published without prior parent publication",
-                });
+                }
+                .into());
             };
             if prepared.validated().completion().parent_publication_id != expected_parent {
-                return Err(PublicationError::PublicationIdMismatch);
+                return Err(PublicationError::PublicationIdMismatch.into());
             }
+        }
+        // P0-01: reject with a non-fatal retryable outcome if any revocation obligation
+        // (`DeadSlot` / `ClearedBank`) was admitted after the worker snapshotted
+        // `revocation_obligation_seq` or is still in flight.
+        if self.revocation_obligation_seq() != expected_revocation_obligation_seq
+            || self.in_flight_revocations() > 0
+        {
+            return Err(PublishAttemptError::RevocationObligationPending);
         }
         Ok(())
     }
@@ -885,6 +1014,8 @@ pub struct PublicationRegistry {
     state: Mutex<RegistryState>,
     test_after_sample_s_hook: Mutex<Option<TestPauseHook>>,
     test_after_admit_seq_hook: Mutex<Option<TestPauseHook>>,
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    test_pre_release_hook: PreReleaseHookSlot,
 }
 
 impl std::fmt::Debug for PublicationRegistry {
@@ -963,7 +1094,22 @@ impl PublicationRegistry {
             }),
             test_after_sample_s_hook: Mutex::new(None),
             test_after_admit_seq_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "lsb-test-hooks"))]
+            test_pre_release_hook: PreReleaseHookSlot::default(),
         })
+    }
+
+    /// Installs a deterministic synchronization hook invoked inside `publish_verified_with_timing`
+    /// after `verify_shared` + generation file write and right before the final `pins.lock()` and
+    /// Release-store (P0-01 testing; compiled only under `test` or `lsb-test-hooks`).
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    pub fn set_pre_release_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn(u64, bool) + Send + Sync>>,
+    ) {
+        if let Ok(mut guard) = self.test_pre_release_hook.0.lock() {
+            *guard = hook;
+        }
     }
 
     /// Installs a deterministic synchronization hook invoked inside registration after sampling
@@ -1346,6 +1492,10 @@ impl PublicationRegistry {
             revoked: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             owner_ready_approved: AtomicBool::new(false),
+            in_flight_revocations: AtomicU64::new(0),
+            revocation_obligation_seq: AtomicU64::new(0),
+            #[cfg(any(test, feature = "lsb-test-hooks"))]
+            pre_release_hook: self.test_pre_release_hook.clone(),
         });
         let intake =
             EpochIntake::from_prepared_channels(Arc::clone(&active), intake_tx, control_tx);
