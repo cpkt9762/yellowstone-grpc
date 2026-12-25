@@ -9831,7 +9831,10 @@ fn v18_update_bank_status_dead_revokes_publication() {
         .expect("update_bank_status Dead succeeds");
     producer.flush().expect("flush");
 
-    assert!(ep.is_revoked(), "v18 Dead via update_bank_status must revoke affected epoch");
+    assert!(
+        ep.is_revoked(),
+        "v18 Dead via update_bank_status must revoke affected epoch"
+    );
     assert_eq!(ep.fatal_reason(), Some(Invalidation::DeadFork));
 
     plugin.on_unload();
@@ -9920,12 +9923,7 @@ fn v18_publication_disabled_leaves_producer_none_and_callbacks_unchanged(
         .update_bank_status(10, Some(9), &GeyserSlotStatus::Processed, 10)
         .expect("update_bank_status Processed");
     plugin
-        .update_bank_status(
-            11,
-            Some(10),
-            &GeyserSlotStatus::Dead("dead".to_owned()),
-            11,
-        )
+        .update_bank_status(11, Some(10), &GeyserSlotStatus::Dead("dead".to_owned()), 11)
         .expect("update_bank_status Dead");
 
     plugin.on_unload();
@@ -9946,9 +9944,7 @@ enum P001DescendantCase {
 #[case::dead_ancestor(P001DescendantCase::DeadAncestor)]
 #[case::cleared_child(P001DescendantCase::ClearedChild)]
 #[case::unrelated_slot_retry(P001DescendantCase::UnrelatedSlotRetry)]
-fn rw2_p0_01_descendant_revocation_during_pre_release_barrier(
-    #[case] case: P001DescendantCase,
-) {
+fn rw2_p0_01_descendant_revocation_during_pre_release_barrier(#[case] case: P001DescendantCase) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -9974,7 +9970,9 @@ fn rw2_p0_01_descendant_revocation_during_pre_release_barrier(
     producer.set_pre_release_hook_for_test(Some(Arc::new(move |gen_num, is_bootstrap| {
         let hit = hook_hits_cl.fetch_add(1, Ordering::SeqCst);
         if hit == 0 {
-            entered_tx.send((gen_num, is_bootstrap)).expect("send entered");
+            entered_tx
+                .send((gen_num, is_bootstrap))
+                .expect("send entered");
             resume_rx.recv().expect("recv resume");
         }
     })));
@@ -10002,7 +10000,9 @@ fn rw2_p0_01_descendant_revocation_during_pre_release_barrier(
         0,
         t0,
     );
-    producer.on_reconstructed(receipt).expect("on_reconstructed 101");
+    producer
+        .on_reconstructed(receipt)
+        .expect("on_reconstructed 101");
 
     // Wait deterministically until worker is paused AFTER verify_shared + file write and BEFORE
     // the final Release-store of generation 2.
@@ -10131,9 +10131,7 @@ enum P001BootstrapCase {
 #[case::dead_ancestor(P001BootstrapCase::DeadAncestor)]
 #[case::cleared_anchor(P001BootstrapCase::ClearedAnchor)]
 #[case::unrelated_cleared_retry(P001BootstrapCase::UnrelatedClearedRetry)]
-fn rw2_p0_01_bootstrap_revocation_during_pre_release_barrier(
-    #[case] case: P001BootstrapCase,
-) {
+fn rw2_p0_01_bootstrap_revocation_during_pre_release_barrier(#[case] case: P001BootstrapCase) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -10154,7 +10152,19 @@ fn rw2_p0_01_bootstrap_revocation_during_pre_release_barrier(
     let src_digest = producer.registry().source_digest();
     let t0 = now_ns();
 
-    complete_bank_events(&producer, 98, 98, 97, [98u8; 32], [97u8; 32], &[], 0, 0, true, t0);
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
     complete_bank_events(
         &producer,
         99,
@@ -10241,7 +10251,9 @@ fn rw2_p0_01_bootstrap_revocation_during_pre_release_barrier(
     producer.set_pre_release_hook_for_test(Some(Arc::new(move |gen_num, is_bootstrap| {
         let hit = hook_hits_cl.fetch_add(1, Ordering::SeqCst);
         if hit == 0 {
-            entered_tx.send((gen_num, is_bootstrap)).expect("send entered");
+            entered_tx
+                .send((gen_num, is_bootstrap))
+                .expect("send entered");
             resume_rx.recv().expect("recv resume");
         }
     })));
@@ -10287,17 +10299,32 @@ fn rw2_p0_01_bootstrap_revocation_during_pre_release_barrier(
     match case {
         P001BootstrapCase::DeadAnchor | P001BootstrapCase::DeadAncestor => {
             assert!(finish_res.is_err(), "{case:?}: finish_baseline must fail");
-            assert_eq!(snap.latest_generation, 0, "{case:?}: gen 1 must NEVER publish");
-            assert!(!ep.generation_path(1).exists(), "{case:?}: gen-1 file must be unlinked");
+            assert_eq!(
+                snap.latest_generation, 0,
+                "{case:?}: gen 1 must NEVER publish"
+            );
+            assert!(
+                !ep.generation_path(1).exists(),
+                "{case:?}: gen-1 file must be unlinked"
+            );
             assert!(ep.pin_generation(78, &src_digest, 1, &[0u8; 32]).is_err());
             assert_eq!(snap.state, Some(ControlState::Invalid));
             assert_eq!(snap.fatal_code, Invalidation::DeadFork.code());
             assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
         }
         P001BootstrapCase::ClearedAnchor => {
-            assert!(finish_res.is_err(), "ClearedAnchor: finish_baseline must fail");
-            assert_eq!(snap.latest_generation, 0, "ClearedAnchor: gen 1 must NEVER publish");
-            assert!(!ep.generation_path(1).exists(), "ClearedAnchor: gen-1 file must be unlinked");
+            assert!(
+                finish_res.is_err(),
+                "ClearedAnchor: finish_baseline must fail"
+            );
+            assert_eq!(
+                snap.latest_generation, 0,
+                "ClearedAnchor: gen 1 must NEVER publish"
+            );
+            assert!(
+                !ep.generation_path(1).exists(),
+                "ClearedAnchor: gen-1 file must be unlinked"
+            );
             assert!(ep.pin_generation(78, &src_digest, 1, &[0u8; 32]).is_err());
             assert_eq!(snap.state, Some(ControlState::Invalid));
             assert_eq!(snap.fatal_code, Invalidation::ClearedBank.code());
@@ -10478,8 +10505,14 @@ fn rw2_p0_02_confirmed_none_validates_parent_from_blockmeta_and_retires_skipped_
         .query_bank_status((103, 1030))
         .expect("q D")
         .expect("ep");
-    assert!(st_l.target_retired && !st_l.target_completed, "L must retire");
-    assert!(st_d.target_retired && !st_d.target_completed, "D must retire");
+    assert!(
+        st_l.target_retired && !st_l.target_completed,
+        "L must retire"
+    );
+    assert!(
+        st_d.target_retired && !st_d.target_completed,
+        "D must retire"
+    );
 
     // Finish W if not yet completed, so W publishes as gen 2 (never L!).
     if !matches!(order, P002ArrivalOrder::AfterBlockMetaAndProcessed) {
@@ -10612,7 +10645,10 @@ fn rw2_p0_02_confirmed_none_missing_blockmeta_stays_pending_and_contradictory_fa
 
         assert!(ep.is_revoked());
         assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
-        assert_eq!(ep.fatal_trigger(), Some("confirmed_bank_parent_slot_conflict"));
+        assert_eq!(
+            ep.fatal_trigger(),
+            Some("confirmed_bank_parent_slot_conflict")
+        );
     }
 
     // Subcase C: Confirmed(None) + BlockMeta(parent=100) validated, then late Processed(parent=101) contradicts -> SourceConflict.
@@ -10655,7 +10691,10 @@ fn rw2_p0_02_confirmed_none_missing_blockmeta_stays_pending_and_contradictory_fa
 
         assert!(ep.is_revoked());
         assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
-        assert_eq!(ep.fatal_trigger(), Some("confirmed_bank_parent_slot_conflict"));
+        assert_eq!(
+            ep.fatal_trigger(),
+            Some("confirmed_bank_parent_slot_conflict")
+        );
     }
 
     // Subcase D: Confirmed(None) + BlockMeta with contradicting parent_last_blockhash fails ForkSuperseded.
@@ -10716,7 +10755,19 @@ fn rw2_p0_02_l101_completes_before_w102_edge_provable_must_not_publish() {
     let ep = producer.active_epoch().expect("ep");
     let t0 = now_ns();
 
-    complete_bank_events(&producer, 98, 98, 97, [98u8; 32], [97u8; 32], &[], 0, 0, true, t0);
+    complete_bank_events(
+        &producer,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t0,
+    );
     complete_bank_events(
         &producer,
         99,
@@ -10852,7 +10903,12 @@ fn rw2_p0_02_l101_completes_before_w102_edge_provable_must_not_publish() {
     let snap2 = producer.control_snapshot().expect("ctrl 2");
     assert_eq!(snap2.state, Some(ControlState::Ready));
     assert_eq!(snap2.latest_generation, 2);
-    assert_eq!(read_generation_page(&producer, ep.coverage_epoch, 2).bank().slot, 102);
+    assert_eq!(
+        read_generation_page(&producer, ep.coverage_epoch, 2)
+            .bank()
+            .slot,
+        102
+    );
 }
 
 #[test]
@@ -11104,8 +11160,7 @@ fn rw2_p1_10_on_load_failure_cleans_up_socket_and_allows_retry_on_same_path() {
     let td = TestDir::new("rw2-p1-10-onload-fail");
     // Occupy an ephemeral localhost TCP port so GrpcService::create fails AFTER
     // PublicationProducer::start has already bound `td.sock_path` and spawned threads.
-    let occupant =
-        std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupant tcp listener");
+    let occupant = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupant tcp listener");
     let occupied_addr = occupant.local_addr().expect("occupant local_addr");
 
     let cfg_path = td.root.join("plugin-p1-10.json");
@@ -11162,9 +11217,8 @@ fn rw2_p1_10_on_load_failure_cleans_up_socket_and_allows_retry_on_same_path() {
     assert!(plugin.publication().is_some());
 
     // Verify the newly started IPC server responds cleanly to Hello.
-    let mut client =
-        IpcControlClient::connect(&td.sock_path, std::time::Duration::from_secs(2))
-            .expect("connect ipc client");
+    let mut client = IpcControlClient::connect(&td.sock_path, std::time::Duration::from_secs(2))
+        .expect("connect ipc client");
     let (src, _limits) = client.hello().expect("ipc hello");
     assert_eq!(src.genesis_hash, [0x09; 32]);
     drop(client);
@@ -11190,9 +11244,8 @@ fn rw2_p1_10_dropping_producer_without_shutdown_breaks_ipc_cycle_and_cleans_sock
     assert!(td.sock_path.exists());
 
     // Exercise an IPC client connection (and leave it open/idle) before dropping producer.
-    let mut client =
-        IpcControlClient::connect(&td.sock_path, std::time::Duration::from_secs(2))
-            .expect("connect ipc");
+    let mut client = IpcControlClient::connect(&td.sock_path, std::time::Duration::from_secs(2))
+        .expect("connect ipc");
     let (_src, _limits) = client.hello().expect("ipc hello");
 
     let weak = Arc::downgrade(&producer);
@@ -11207,4 +11260,238 @@ fn rw2_p1_10_dropping_producer_without_shutdown_breaks_ipc_cycle_and_cleans_sock
         "Drop of PublicationProducer must join IPC server and remove control socket"
     );
     drop(client);
+}
+
+#[rstest::rstest]
+fn rw3_scratch_bootstrap_root_above_128mib_succeeds_and_above_derived_cap_fails() {
+    // 1. BootstrapRoot with live_copies_bytes > 128 MiB (~140 MiB) and < derived hard-limit cap
+    //    (421,005,312 B) must now succeed under Limits::hard_limits() + ExtraBudgetCaps::hard_caps().
+    {
+        let td = TestDir::new("rw3-scratch-above-128m-ok");
+        let producer = start_producer(
+            &td,
+            142,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let acct_len: usize = 5 * 1024 * 1024; // 5 MiB x 4 = 20 MiB raw -> ~47 MiB file -> ~140 MiB live scratch
+        let mut manifest = vec![ManifestEntry {
+            key: CLOCK_SYSVAR_KEY,
+            roles: 1,
+            max_data_len: 64,
+            presence_policy: PresencePolicy::MustPresent,
+            source_class: SourceClass::ProgramAndRuntime,
+        }];
+        for idx in 0u8..4 {
+            manifest.push(ManifestEntry {
+                key: [0x10 + idx; 32],
+                roles: 1,
+                max_data_len: acct_len as u64,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: SourceClass::AmmState,
+            });
+        }
+        sorted_manifest(&mut manifest);
+
+        producer.observe_callback(97);
+        let ack = register_epoch(&producer, manifest.clone(), 0, Limits::hard_limits());
+        let t0 = now_ns();
+        complete_bank_events(
+            &producer,
+            98,
+            98,
+            97,
+            [98u8; 32],
+            [97u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            t0,
+        );
+        complete_bank_events(
+            &producer,
+            99,
+            99,
+            98,
+            [99u8; 32],
+            [98u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            t0 + 5_000,
+        );
+
+        let payload = vec![0x3cu8; acct_len];
+        for (i, entry) in manifest.iter().enumerate() {
+            let val = if entry.key == CLOCK_SYSVAR_KEY {
+                Some((SYSVAR_OWNER, 1, false, 0, clock_data(99)))
+            } else {
+                Some(([0x22; 32], 500, false, 1, payload.clone()))
+            };
+            let batch = make_rpc_baseline_batch(
+                ack.coverage.ack_digest,
+                i as u64,
+                99,
+                99,
+                98,
+                i as u32,
+                std::slice::from_ref(entry),
+                &[val],
+            );
+            producer
+                .submit_baseline(batch)
+                .expect("submit baseline batch");
+        }
+
+        let active = producer.active_epoch().expect("active epoch");
+        assert_eq!(
+            active.budgets.publisher_scratch_bytes.limit(),
+            yellowstone_grpc_geyser::publication::budget::derived_publisher_scratch_bytes(
+                Limits::hard_limits().publication_file_bytes,
+                Limits::hard_limits().manifest_keys,
+            )
+        );
+        assert_eq!(active.budgets.publisher_scratch_bytes.limit(), 421_005_312);
+        producer
+            .finish_baseline()
+            .expect("BootstrapRoot with ~140 MiB live scratch must succeed under derived cap");
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").latest_generation,
+            1
+        );
+        assert_eq!(
+            active.budgets.publisher_scratch_bytes.used(),
+            0,
+            "scratch budget must refund cleanly after BootstrapRoot"
+        );
+    }
+
+    // 2. BootstrapRoot whose live_copies_bytes exceeds the per-epoch derived cap must still fail
+    //    closed with ResourceLimit and first-cause trigger `bootstrap_scratch_budget_exhausted`.
+    {
+        let td = TestDir::new("rw3-scratch-above-derived-fail");
+        let mut small_limits = Limits::hard_limits();
+        small_limits.publication_file_bytes = 4 * 1024 * 1024; // 4 MiB -> derived cap = 29,365,248 B
+        small_limits.manifest_keys = 8;
+
+        let producer = start_producer(
+            &td,
+            143,
+            Limits::hard_limits(),
+            ExtraBudgetCaps::hard_caps(),
+            ProducerTimingConfig::default(),
+            false,
+        );
+        let acct_len: usize = 3 * 1024 * 1024; // 3 MiB x 2 = 6 MiB raw -> ~14 MiB file -> ~42 MiB live > 29.36 MiB
+        let mut manifest = vec![
+            ManifestEntry {
+                key: CLOCK_SYSVAR_KEY,
+                roles: 1,
+                max_data_len: 64,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: SourceClass::ProgramAndRuntime,
+            },
+            ManifestEntry {
+                key: [0x20; 32],
+                roles: 1,
+                max_data_len: acct_len as u64,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: SourceClass::AmmState,
+            },
+            ManifestEntry {
+                key: [0x21; 32],
+                roles: 1,
+                max_data_len: acct_len as u64,
+                presence_policy: PresencePolicy::MustPresent,
+                source_class: SourceClass::AmmState,
+            },
+        ];
+        sorted_manifest(&mut manifest);
+
+        producer.observe_callback(97);
+        let ack = register_epoch(&producer, manifest.clone(), 0, small_limits);
+        let t0 = now_ns();
+        complete_bank_events(
+            &producer,
+            98,
+            98,
+            97,
+            [98u8; 32],
+            [97u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            t0,
+        );
+        complete_bank_events(
+            &producer,
+            99,
+            99,
+            98,
+            [99u8; 32],
+            [98u8; 32],
+            &[],
+            0,
+            0,
+            true,
+            t0 + 5_000,
+        );
+
+        let payload = vec![0x4du8; acct_len];
+        for (i, entry) in manifest.iter().enumerate() {
+            let val = if entry.key == CLOCK_SYSVAR_KEY {
+                Some((SYSVAR_OWNER, 1, false, 0, clock_data(99)))
+            } else {
+                Some(([0x22; 32], 500, false, 1, payload.clone()))
+            };
+            let batch = make_rpc_baseline_batch(
+                ack.coverage.ack_digest,
+                i as u64,
+                99,
+                99,
+                98,
+                i as u32,
+                std::slice::from_ref(entry),
+                &[val],
+            );
+            producer
+                .submit_baseline(batch)
+                .expect("single 3 MiB batch decode scratch fits 29.36 MiB derived cap");
+        }
+
+        let active = producer.active_epoch().expect("active epoch");
+        assert_eq!(
+            active.budgets.publisher_scratch_bytes.limit(),
+            yellowstone_grpc_geyser::publication::budget::derived_publisher_scratch_bytes(
+                small_limits.publication_file_bytes,
+                small_limits.manifest_keys,
+            )
+        );
+        assert_eq!(active.budgets.publisher_scratch_bytes.limit(), 29_365_248);
+        let err = producer
+            .finish_baseline()
+            .expect_err("BootstrapRoot exceeding derived scratch cap must fail closed");
+        assert!(matches!(
+            err,
+            PublicationError::ResourceLimit { .. }
+                | PublicationError::Revoked {
+                    reason: Invalidation::ResourceLimit,
+                    ..
+                }
+        ));
+        assert_eq!(active.fatal_reason(), Some(Invalidation::ResourceLimit));
+        assert_eq!(
+            active.fatal_trigger(),
+            Some("bootstrap_scratch_budget_exhausted")
+        );
+        assert_eq!(
+            producer.control_snapshot().expect("ctrl").fatal_code,
+            Invalidation::ResourceLimit.code()
+        );
+    }
 }

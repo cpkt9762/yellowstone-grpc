@@ -8,20 +8,49 @@ use std::sync::{
     Arc,
 };
 
+pub use solana_shm_accounts::publication::layout::PUBLISHER_SCRATCH_FIXED_SLACK;
+use solana_shm_accounts::publication::layout::{
+    HARD_LIMIT_MANIFEST_KEYS, HARD_LIMIT_PUBLICATION_FILE_BYTES,
+};
 use solana_shm_accounts::publication::{Limits, PublicationError};
 
 /// Fixed per-bank delta retention cap (64 MiB, §2.1.6).
 pub const FIXED_PER_BANK_DELTA_BYTES: u64 = 64 * 1024 * 1024;
 /// Fixed LS metadata & index budget (64 MiB, §2.1.6).
 pub const FIXED_METADATA_INDEX_BYTES: u64 = 64 * 1024 * 1024;
-/// Fixed publisher scratch budget (128 MiB, §2.1.6).
-pub const FIXED_PUBLISHER_SCRATCH_BYTES: u64 = 128 * 1024 * 1024;
 /// Fixed control queue byte budget (1 MiB, §2.1.6 — independent reserve, data cannot borrow).
 pub const FIXED_CONTROL_QUEUE_BYTES: u64 = 1024 * 1024;
 /// Fixed control queue job count cap (128 jobs, §2.1.6).
 pub const FIXED_CONTROL_QUEUE_JOBS: u64 = 128;
 /// Fixed root/retired identity index cap (16,384 entries, §2.1.6).
 pub const FIXED_ROOT_RETIRED_ENTRIES: u64 = 16_384;
+
+/// Derives the per-epoch publisher scratch budget from the negotiated
+/// `publication_file_bytes` and `manifest_keys` limits (spec §2.1.6).
+///
+/// Delegates to the shared definition in
+/// [`solana_shm_accounts::publication::layout::derived_publisher_scratch_bytes`]:
+/// `3 * publication_file_bytes + manifest_keys * (64 + 256 + 64) + 2048 + PUBLISHER_SCRATCH_FIXED_SLACK`.
+///
+/// Why `3 * publication_file_bytes`: during `BootstrapRoot` assembly and verification
+/// (`baseline.rs:724-795`), the live set simultaneously holds two copies of
+/// `(accounts + baselines + path_proof)` plus the encoded file, and each copy is bounded by
+/// `publication_file_bytes`. `PUBLISHER_SCRATCH_FIXED_SLACK` (16 MiB) covers batch tables,
+/// path proof metadata, and alignment.
+#[must_use]
+pub const fn derived_publisher_scratch_bytes(
+    publication_file_bytes: u64,
+    manifest_keys: u64,
+) -> u64 {
+    solana_shm_accounts::publication::layout::derived_publisher_scratch_bytes(
+        publication_file_bytes,
+        manifest_keys,
+    )
+}
+
+/// Maximum derived publisher scratch budget at §2.1.6 hard limits (421,005,312 bytes, ~401.50 MiB).
+const HARD_MAX_PUBLISHER_SCRATCH_BYTES: u64 =
+    derived_publisher_scratch_bytes(HARD_LIMIT_PUBLICATION_FILE_BYTES, HARD_LIMIT_MANIFEST_KEYS);
 
 /// Fixed node overhead charged per retained map/queue entry in addition to payload bytes.
 pub const FIXED_ENTRY_OVERHEAD_BYTES: u64 = 256;
@@ -150,7 +179,10 @@ impl Drop for BudgetTicket {
     }
 }
 
-/// Optional tighter overrides for the fixed secondary budgets (primarily for deterministic limit tests).
+/// Optional tighter overrides for secondary budgets (primarily for deterministic limit tests).
+///
+/// For `publisher_scratch_bytes`, the per-epoch effective cap is `min(override, derived)` where
+/// `derived = derived_publisher_scratch_bytes(limits.publication_file_bytes, limits.manifest_keys)`.
 #[derive(Debug, Clone, Copy)]
 pub struct ExtraBudgetCaps {
     pub per_bank_delta_bytes: u64,
@@ -173,7 +205,7 @@ impl ExtraBudgetCaps {
         Self {
             per_bank_delta_bytes: FIXED_PER_BANK_DELTA_BYTES,
             metadata_index_bytes: FIXED_METADATA_INDEX_BYTES,
-            publisher_scratch_bytes: FIXED_PUBLISHER_SCRATCH_BYTES,
+            publisher_scratch_bytes: HARD_MAX_PUBLISHER_SCRATCH_BYTES,
             control_queue_bytes: FIXED_CONTROL_QUEUE_BYTES,
             control_queue_jobs: FIXED_CONTROL_QUEUE_JOBS,
             root_retired_entries: FIXED_ROOT_RETIRED_ENTRIES,
@@ -195,7 +227,7 @@ impl ExtraBudgetCaps {
             (
                 "publisher_scratch_bytes",
                 self.publisher_scratch_bytes,
-                FIXED_PUBLISHER_SCRATCH_BYTES,
+                HARD_MAX_PUBLISHER_SCRATCH_BYTES,
             ),
             (
                 "control_queue_bytes",
@@ -249,6 +281,9 @@ impl LsBudgets {
     pub fn new(limits: Limits, extra: ExtraBudgetCaps) -> Result<Self, PublicationError> {
         limits.validate()?;
         extra.validate()?;
+        let derived_scratch =
+            derived_publisher_scratch_bytes(limits.publication_file_bytes, limits.manifest_keys);
+        let effective_scratch = extra.publisher_scratch_bytes.min(derived_scratch);
         Ok(Self {
             intake_bytes: Arc::new(BudgetPool::new("intake_bytes", limits.intake_bytes)),
             intake_jobs: Arc::new(BudgetPool::new("intake_jobs", limits.intake_jobs)),
@@ -263,7 +298,7 @@ impl LsBudgets {
             )),
             publisher_scratch_bytes: Arc::new(BudgetPool::new(
                 "publisher_scratch_bytes",
-                extra.publisher_scratch_bytes,
+                effective_scratch,
             )),
             control_queue_bytes: Arc::new(BudgetPool::new(
                 "control_queue_bytes",
@@ -307,4 +342,91 @@ pub fn vec_capacity_charge(cap: usize, extra_overhead: u64) -> Result<u64, Publi
         .ok_or(PublicationError::ArithmeticOverflow {
             context: "vec_capacity_charge",
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    fn derived_publisher_scratch_matches_shared_formula_and_hard_limit_value() {
+        const EXPECTED_HARD_LIMIT_SCRATCH_BYTES: u64 = 421_005_312;
+        let hard = Limits::hard_limits();
+        assert_eq!(
+            derived_publisher_scratch_bytes(hard.publication_file_bytes, hard.manifest_keys),
+            EXPECTED_HARD_LIMIT_SCRATCH_BYTES
+        );
+        assert_eq!(
+            derived_publisher_scratch_bytes(hard.publication_file_bytes, hard.manifest_keys),
+            solana_shm_accounts::publication::layout::derived_publisher_scratch_bytes(
+                hard.publication_file_bytes,
+                hard.manifest_keys,
+            )
+        );
+    }
+
+    #[rstest]
+    fn extra_budget_caps_validates_against_derived_hard_max() {
+        let mut above_128m = ExtraBudgetCaps::hard_caps();
+        above_128m.publisher_scratch_bytes = 128 * 1024 * 1024 + 1;
+        above_128m
+            .validate()
+            .expect("override above 128 MiB but within derived hard max must be accepted");
+
+        let mut at_max = ExtraBudgetCaps::hard_caps();
+        at_max.publisher_scratch_bytes = 421_005_312;
+        at_max
+            .validate()
+            .expect("override equal to derived hard max must be accepted");
+
+        let mut zero = ExtraBudgetCaps::hard_caps();
+        zero.publisher_scratch_bytes = 0;
+        assert!(matches!(
+            zero.validate(),
+            Err(PublicationError::InvalidLimits {
+                field: "publisher_scratch_bytes",
+                value: 0,
+                max: 421_005_312,
+            })
+        ));
+
+        let mut over_max = ExtraBudgetCaps::hard_caps();
+        over_max.publisher_scratch_bytes = 421_005_313;
+        assert!(matches!(
+            over_max.validate(),
+            Err(PublicationError::InvalidLimits {
+                field: "publisher_scratch_bytes",
+                value: 421_005_313,
+                max: 421_005_312,
+            })
+        ));
+    }
+
+    #[rstest]
+    fn ls_budgets_derives_per_epoch_scratch_cap_and_respects_tighter_override() {
+        let hard = Limits::hard_limits();
+        let budgets_hard =
+            LsBudgets::new(hard, ExtraBudgetCaps::hard_caps()).expect("hard budgets");
+        assert_eq!(budgets_hard.publisher_scratch_bytes.limit(), 421_005_312);
+
+        let mut smaller = Limits::hard_limits();
+        smaller.publication_file_bytes = 16 * 1024 * 1024;
+        smaller.manifest_keys = 64;
+        let expected_small = derived_publisher_scratch_bytes(16 * 1024 * 1024, 64);
+        let budgets_small =
+            LsBudgets::new(smaller, ExtraBudgetCaps::hard_caps()).expect("smaller budgets");
+        assert_eq!(
+            budgets_small.publisher_scratch_bytes.limit(),
+            expected_small
+        );
+
+        let mut tighter = ExtraBudgetCaps::hard_caps();
+        tighter.publisher_scratch_bytes = 2 * 1024 * 1024;
+        let budgets_tighter = LsBudgets::new(smaller, tighter).expect("tighter budgets");
+        assert_eq!(
+            budgets_tighter.publisher_scratch_bytes.limit(),
+            2 * 1024 * 1024
+        );
+    }
 }
