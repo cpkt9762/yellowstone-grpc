@@ -8219,6 +8219,11 @@ fn large_manifest_c9_timing_and_equivalence() {
     // Verify last descendant page decodes cleanly, has expected mutations, and re-encodes
     // byte-identically via the independent reference `VerifiedPublication::verify`.
     let last_gen = 1 + NUM_DESCENDANTS;
+    let prev_raw = read_generation_bytes(&producer, 1, last_gen - 1);
+    let prev_page = PublicationCodec::decode(&prev_raw).expect("decode previous descendant");
+    let prev_parent_binding = prev_page
+        .parent_binding()
+        .expect("extract parent binding from previous published page");
     let last_raw = read_generation_bytes(&producer, 1, last_gen);
     let last_page = PublicationCodec::decode(&last_raw).expect("decode last descendant");
     assert_eq!(last_page.identity().generation, last_gen);
@@ -8288,6 +8293,7 @@ fn large_manifest_c9_timing_and_equivalence() {
         key_counts: last_page.key_counts().to_vec(),
         baselines: last_page.baselines().to_vec(),
         path_proof: None,
+        parent: Some(prev_parent_binding),
         published_mono_ns: last_page.publication().published_mono_ns,
         publish_ingress_high_seq: last_page.publication().publish_ingress_high_seq,
         revocation_epoch: last_page.publication().revocation_epoch,
@@ -13143,4 +13149,332 @@ fn rev_rw3_scratch_long_path_and_event_peak_duplicate_callbacks_share_payload_at
     let page2 = read_generation_page(&producer, ep.coverage_epoch, 2);
     assert_eq!(page2.completion().duplicate_account_callbacks, 19);
     assert_eq!(ep.budgets.publisher_scratch_bytes.used(), 0);
+}
+
+#[cfg(feature = "lsb-test-hooks")]
+#[rstest::rstest]
+fn rev_rw4_descendant_unchanged_account_mismatch_rejected_fail_closed() {
+    // N1-01: Replacing an unchanged non-Clock account in PublishedHeadState.accounts with a
+    // different valid BudgetedAccountEncoding while keeping head.parent_binding bound to gen 1
+    // must be rejected by the plugin Descendant path before any generation file is written or
+    // published (fail-closed).
+    let td = TestDir::new("rev-rw4-n1-01-unchanged-mismatch");
+    let producer = start_producer(
+        &td,
+        155,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let (_ack, _manifest) = bootstrap_ready_at_slot_100(&producer, Limits::hard_limits());
+    let ep = producer.active_epoch().expect("active epoch");
+
+    let page1 = read_generation_page(&producer, ep.coverage_epoch, 1);
+    let binding_charge = page1
+        .parent_binding()
+        .expect("gen 1 parent binding")
+        .metadata_bytes_charge();
+    assert!(
+        ep.budgets.metadata_index_bytes.used() >= binding_charge,
+        "PublishedHeadState must charge parent_binding to metadata_index_bytes"
+    );
+
+    // Mutate only the cached account certificate for [0x01; 32] (present from bank 99) without
+    // modifying head.parent_binding.
+    producer
+        .replace_published_head_account_for_test([0x01; 32], 999_999, vec![0xaa, 0xbb, 0xcc])
+        .expect("replace cached head account for test");
+
+    // Feed a complete Descendant at slot 101 that leaves [0x01; 32] unchanged (only Clock writes).
+    complete_bank_events(
+        &producer,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        now_ns() + 40_000,
+    );
+    producer.flush().expect("flush mismatched descendant");
+
+    let snap = producer.control_snapshot().expect("ctrl snapshot");
+    assert_eq!(snap.state, Some(ControlState::Invalid));
+    assert_eq!(
+        snap.latest_generation, 1,
+        "mismatched unchanged Descendant must never publish generation 2"
+    );
+    assert!(
+        !ep.generation_path(2).exists(),
+        "generation 2 file must not be written when verify_shared rejects parent mismatch"
+    );
+    assert_eq!(ep.fatal_reason(), Some(Invalidation::SourceConflict));
+    assert_eq!(ep.fatal_trigger(), Some("descendant_verified_publication"));
+    assert_eq!(ep.budgets.publisher_scratch_bytes.used(), 0);
+
+    producer.shutdown();
+    assert_eq!(
+        ep.budgets.metadata_index_bytes.used(),
+        0,
+        "parent_binding metadata ticket must refund to 0 on shutdown"
+    );
+}
+
+#[rstest::rstest]
+fn rev_rw4_parent_binding_metadata_budget_and_exhaustion_fail_closed() {
+    // N1-01: Verify parent_binding is charged to metadata_index_bytes across BootstrapRoot and
+    // Descendant swaps without leaks, refunded on drop, and that exhausting metadata_index_bytes
+    // on either BootstrapRoot or simultaneous old+new Descendant binding fails closed BEFORE
+    // publishing any generation.
+    const NUM_KEYS: usize = 256;
+    let mut manifest = Vec::with_capacity(NUM_KEYS);
+    manifest.push(ManifestEntry {
+        key: CLOCK_SYSVAR_KEY,
+        roles: 1,
+        max_data_len: 64,
+        presence_policy: PresencePolicy::MustPresent,
+        source_class: SourceClass::ProgramAndRuntime,
+    });
+    for i in 1..NUM_KEYS {
+        let mut key = [0u8; 32];
+        key[0] = 0x55;
+        key[1..5].copy_from_slice(&(i as u32).to_le_bytes());
+        manifest.push(ManifestEntry {
+            key,
+            roles: 1,
+            max_data_len: 64,
+            presence_policy: PresencePolicy::AllowProvenAbsent,
+            source_class: SourceClass::AmmState,
+        });
+    }
+    sorted_manifest(&mut manifest);
+
+    // 1. Baseline measurement & multi-generation steady-state refund check.
+    let td1 = TestDir::new("rev-rw4-n1-01-budget-steady");
+    let p1 = start_producer(
+        &td1,
+        156,
+        Limits::hard_limits(),
+        ExtraBudgetCaps::hard_caps(),
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let _ack1 = bootstrap_ready_at_slot_100_for_manifest(&p1, &manifest, 16, Limits::hard_limits());
+    let ep1 = p1.active_epoch().expect("ep1");
+    let page1 = read_generation_page(&p1, ep1.coverage_epoch, 1);
+    let binding_charge = page1
+        .parent_binding()
+        .expect("page1 parent binding")
+        .metadata_bytes_charge();
+    let used_after_boot = ep1.budgets.metadata_index_bytes.used();
+    assert!(
+        used_after_boot >= binding_charge,
+        "metadata_index_bytes ({used_after_boot}) must include parent_binding ({binding_charge})"
+    );
+
+    let t0 = now_ns() + 50_000;
+    complete_bank_events(
+        &p1,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        t0 + 5_000,
+    );
+    p1.flush().expect("flush p1 gen 2");
+    assert_eq!(
+        p1.control_snapshot().expect("p1 snap gen 2").latest_generation,
+        2
+    );
+    let used_after_gen2 = ep1.budgets.metadata_index_bytes.used();
+    let per_desc_bank_delta = used_after_gen2.saturating_sub(used_after_boot);
+    assert!(
+        per_desc_bank_delta < binding_charge,
+        "old parent_binding must be refunded on Descendant swap: delta ({per_desc_bank_delta}) must be strictly less than one binding_charge ({binding_charge}) (boot={used_after_boot}, gen2={used_after_gen2})"
+    );
+
+    complete_bank_events(
+        &p1,
+        102,
+        102,
+        101,
+        [102u8; 32],
+        [101u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        t0 + 10_000,
+    );
+    p1.flush().expect("flush p1 gen 3");
+    assert_eq!(
+        p1.control_snapshot().expect("p1 snap gen 3").latest_generation,
+        3
+    );
+    let used_after_gen3 = ep1.budgets.metadata_index_bytes.used();
+    assert!(
+        used_after_gen3.saturating_sub(used_after_gen2) < binding_charge,
+        "second Descendant swap must also refund previous parent_binding (gen2={used_after_gen2}, gen3={used_after_gen3}, binding={binding_charge})"
+    );
+    p1.shutdown();
+    assert_eq!(ep1.budgets.metadata_index_bytes.used(), 0);
+
+    // 2. Descendant simultaneous old+new parent_binding exhaustion fails closed before publish.
+    let td2 = TestDir::new("rev-rw4-n1-01-budget-desc-exhaust");
+    let mut caps2 = ExtraBudgetCaps::hard_caps();
+    caps2.metadata_index_bytes = used_after_boot + per_desc_bank_delta + binding_charge / 2;
+    let p2 = start_producer(
+        &td2,
+        157,
+        Limits::hard_limits(),
+        caps2,
+        ProducerTimingConfig::default(),
+        false,
+    );
+    let _ack2 = bootstrap_ready_at_slot_100_for_manifest(&p2, &manifest, 16, Limits::hard_limits());
+    let ep2 = p2.active_epoch().expect("ep2");
+    assert_eq!(
+        p2.control_snapshot().expect("p2 boot snap").latest_generation,
+        1
+    );
+    complete_bank_events(
+        &p2,
+        101,
+        101,
+        100,
+        [101u8; 32],
+        [100u8; 32],
+        &[],
+        0,
+        0,
+        false,
+        now_ns() + 80_000,
+    );
+    p2.flush().expect("flush p2 descendant");
+    let snap2 = p2.control_snapshot().expect("p2 desc snap");
+    assert_eq!(snap2.state, Some(ControlState::Invalid));
+    assert_eq!(
+        snap2.latest_generation, 1,
+        "Descendant parent_binding budget exhaustion must fail closed before publish"
+    );
+    assert!(!ep2.generation_path(2).exists());
+    assert_eq!(ep2.fatal_reason(), Some(Invalidation::ResourceLimit));
+    assert_eq!(
+        ep2.fatal_trigger(),
+        Some("descendant_parent_binding_metadata_budget_exhausted")
+    );
+    assert_eq!(ep2.budgets.publisher_scratch_bytes.used(), 0);
+    p2.shutdown();
+    assert_eq!(ep2.budgets.metadata_index_bytes.used(), 0);
+
+    // 3. BootstrapRoot parent_binding exhaustion fails closed before publish.
+    let td3 = TestDir::new("rev-rw4-n1-01-budget-boot-exhaust");
+    let mut caps3 = ExtraBudgetCaps::hard_caps();
+    caps3.metadata_index_bytes = used_after_boot - binding_charge / 2;
+    let p3 = start_producer(
+        &td3,
+        158,
+        Limits::hard_limits(),
+        caps3,
+        ProducerTimingConfig::default(),
+        false,
+    );
+    p3.observe_callback(97);
+    let ack3 = register_epoch(&p3, manifest.clone(), 0, Limits::hard_limits());
+    let ep3 = p3.active_epoch().expect("ep3");
+    let t3 = now_ns() + 100_000;
+    complete_bank_events(
+        &p3,
+        98,
+        98,
+        97,
+        [98u8; 32],
+        [97u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t3,
+    );
+    complete_bank_events(
+        &p3,
+        99,
+        99,
+        98,
+        [99u8; 32],
+        [98u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t3 + 5_000,
+    );
+    complete_bank_events(
+        &p3,
+        100,
+        100,
+        99,
+        [100u8; 32],
+        [99u8; 32],
+        &[],
+        0,
+        0,
+        true,
+        t3 + 10_000,
+    );
+    let base_vals: Vec<_> = manifest
+        .iter()
+        .map(|entry| {
+            if entry.key == CLOCK_SYSVAR_KEY {
+                Some((SYSVAR_OWNER, 1, false, 0, clock_data(98)))
+            } else {
+                Some(([0x02; 32], 100, false, 0, vec![0x11; 16]))
+            }
+        })
+        .collect();
+    let b0 = make_rpc_baseline_batch(
+        ack3.coverage.ack_digest,
+        0,
+        98,
+        98,
+        98,
+        0,
+        &manifest,
+        &base_vals,
+    );
+    p3.submit_baseline(b0).expect("submit b0");
+    let err = p3
+        .finish_baseline()
+        .expect_err("BootstrapRoot parent_binding budget exhaustion must fail closed");
+    assert!(
+        matches!(
+            err,
+            PublicationError::Revoked {
+                reason: Invalidation::ResourceLimit,
+                ..
+            } | PublicationError::ResourceLimit { .. }
+        ),
+        "expected ResourceLimit error, got {err:?}"
+    );
+    let snap3 = p3.control_snapshot().expect("p3 snap");
+    assert_eq!(snap3.state, Some(ControlState::Invalid));
+    assert_eq!(snap3.latest_generation, 0);
+    assert!(!ep3.generation_path(1).exists());
+    assert_eq!(ep3.fatal_reason(), Some(Invalidation::ResourceLimit));
+    assert_eq!(
+        ep3.fatal_trigger(),
+        Some("bootstrap_parent_binding_metadata_budget_exhausted")
+    );
+    assert_eq!(ep3.budgets.publisher_scratch_bytes.used(), 0);
+    p3.shutdown();
+    assert_eq!(ep3.budgets.metadata_index_bytes.used(), 0);
 }

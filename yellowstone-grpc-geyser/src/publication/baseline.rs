@@ -1076,6 +1076,7 @@ impl BaselineStore {
             key_counts: f_delta.key_counts.clone(),
             baselines: owned_batches,
             path_proof: Some(PathProof { nodes: path_nodes }),
+            parent: None,
             published_mono_ns: now_mono_ns,
             publish_ingress_high_seq,
             revocation_epoch: snap.revocation_epoch,

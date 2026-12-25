@@ -12,14 +12,14 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender};
 use solana_shm_accounts::publication::codec::{
     CompletionFacts, EpochKey, SharedPublicationInputs, VerifiedAccountEncoding,
-    VerifiedCompletion, VerifiedPublication,
+    VerifiedCompletion, VerifiedParentBinding, VerifiedPublication,
 };
 use solana_shm_accounts::publication::control::{monotonic_now_ns, ControlSnapshot};
 use solana_shm_accounts::publication::identity::{
     CompletionRecord, KeyCountRecord, OwnedAccountRecord, PublicationIdentity,
 };
 use solana_shm_accounts::publication::layout::{
-    align4096, CompletionKind, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
+    align4096, CompletionKind, ACCOUNT_STRIDE, COVERAGE_FLAG_FULL_MANIFEST_PRE_DROP,
 };
 use solana_shm_accounts::publication::{Invalidation, IpcErrorCode, PublicationError};
 
@@ -265,6 +265,13 @@ enum WorkerCommand {
         sink: Option<Sender<PublicationTimingRecord>>,
         reply: Sender<()>,
     },
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    ReplacePublishedHeadAccountForTest {
+        key: [u8; 32],
+        lamports: u64,
+        data: Vec<u8>,
+        reply: Sender<Result<(), PublicationError>>,
+    },
     Shutdown,
 }
 
@@ -274,12 +281,15 @@ struct PublishedHeadState {
     publication_id: [u8; 32],
     epoch_key: EpochKey,
     accounts: Vec<Arc<BudgetedAccountEncoding>>,
+    parent_binding: VerifiedParentBinding,
     anchor_slot: u64,
     anchor_bank_id: u64,
     anchor_last_blockhash: [u8; 32],
     ready_ack: ReadyAck,
-    // Ticket drops LAST, after `accounts` Vec (and any unshared Arc elements) are freed (P1-07).
+    // Tickets drop LAST, after `accounts` Vec (and any unshared Arc elements) and
+    // `parent_binding` are freed (P1-07 / N1-01).
     _head_vec_ticket: BudgetTicket,
+    _parent_binding_ticket: BudgetTicket,
 }
 
 struct WorkerEpochState {
@@ -830,6 +840,34 @@ impl PublicationProducer {
             .map_err(|_| PublicationError::SourceUnhealthy {
                 reason: "producer worker dropped timing sink reply",
             })
+    }
+
+    /// Replaces one cached account certificate in `PublishedHeadState.accounts` while keeping
+    /// `PublishedHeadState.parent_binding` unchanged (N1-01 testing; compiled only under `test`
+    /// or `lsb-test-hooks`).
+    #[cfg(any(test, feature = "lsb-test-hooks"))]
+    pub fn replace_published_head_account_for_test(
+        &self,
+        key: [u8; 32],
+        lamports: u64,
+        data: Vec<u8>,
+    ) -> Result<(), PublicationError> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .send(WorkerCommand::ReplacePublishedHeadAccountForTest {
+                key,
+                lamports,
+                data,
+                reply: reply_tx,
+            })
+            .map_err(|_| PublicationError::SourceUnhealthy {
+                reason: "producer worker stopped",
+            })?;
+        reply_rx
+            .recv()
+            .map_err(|_| PublicationError::SourceUnhealthy {
+                reason: "producer worker dropped head-account test reply",
+            })?
     }
 
     /// Stops IPC server, invalidates active epoch (`SourceChanged`), and joins worker thread.
@@ -1561,8 +1599,96 @@ fn handle_worker_command(
             let _ = reply.send(());
             true
         }
+        #[cfg(any(test, feature = "lsb-test-hooks"))]
+        WorkerCommand::ReplacePublishedHeadAccountForTest {
+            key,
+            lamports,
+            data,
+            reply,
+        } => {
+            let res = (|| -> Result<(), PublicationError> {
+                let Some(st) = state.as_mut() else {
+                    return Err(PublicationError::NotReady { state: 0 });
+                };
+                let Some(head) = st.published.as_mut() else {
+                    return Err(PublicationError::NotReady { state: 1 });
+                };
+                let idx = st
+                    .epoch
+                    .manifest
+                    .binary_search_by_key(&key, |m| m.key)
+                    .map_err(|_| PublicationError::MissingManifestKey { key })?;
+                let mut rec = *head.accounts[idx].encoding().record();
+                rec.lamports = lamports;
+                rec.data_len = u64::try_from(data.len()).map_err(|_| {
+                    PublicationError::ArithmeticOverflow {
+                        context: "test_account_data_len",
+                    }
+                })?;
+                rec.data_sha256 =
+                    solana_shm_accounts::publication::identity::raw_sha256(&data);
+                rec.data_offset = 0;
+                let replacement = BudgetedAccountEncoding::from_borrowed_data(
+                    &st.epoch,
+                    head.epoch_key,
+                    &st.epoch.manifest[idx],
+                    rec,
+                    &data,
+                )?;
+                head.accounts[idx] = replacement;
+                Ok(())
+            })();
+            let _ = reply.send(res);
+            true
+        }
         WorkerCommand::Shutdown => false,
     }
+}
+
+/// Reserves `metadata_index_bytes` before extracting [`VerifiedParentBinding`] from a verified
+/// publication, then reconciles the ticket to [`VerifiedParentBinding::metadata_bytes_charge`].
+///
+/// Returns `(ticket, binding)` so destructuring `let (ticket, binding) = ...` guarantees
+/// `binding` drops BEFORE `ticket` on every early exit or retry path (P1-07 / N1-01).
+fn extract_budgeted_parent_binding(
+    epoch: &ActiveEpoch,
+    verified: &VerifiedPublication,
+    exhaust_trigger: &'static str,
+    extract_trigger: &'static str,
+) -> Result<(BudgetTicket, VerifiedParentBinding), PublicationError> {
+    let key_count = verified.validated().accounts().len() as u64;
+    let pre_charge = key_count
+        .checked_mul(ACCOUNT_STRIDE as u64)
+        .and_then(|v| v.checked_add(std::mem::size_of::<VerifiedParentBinding>() as u64))
+        .ok_or_else(|| {
+            epoch.invalidate_with_cause(Invalidation::ResourceLimit, exhaust_trigger);
+            PublicationError::ResourceLimit {
+                resource: "metadata_index_bytes",
+                current: u64::MAX,
+                limit: epoch.budgets.metadata_index_bytes.limit(),
+            }
+        })?;
+    let mut ticket = epoch
+        .budgets
+        .metadata_index_bytes
+        .reserve(pre_charge)
+        .inspect_err(|_| {
+            epoch.invalidate_with_cause(Invalidation::ResourceLimit, exhaust_trigger);
+        })?;
+    let binding = verified.parent_binding().inspect_err(|err| {
+        epoch.invalidate_with_cause(invalidation_for_pub_err(err), extract_trigger);
+    })?;
+    let actual_charge = binding.metadata_bytes_charge();
+    if actual_charge > ticket.amount() {
+        if let Err(err) = ticket.grow(actual_charge - ticket.amount()) {
+            drop(binding);
+            epoch.invalidate_with_cause(Invalidation::ResourceLimit, exhaust_trigger);
+            return Err(err);
+        }
+    } else if actual_charge < ticket.amount() {
+        ticket.shrink(ticket.amount() - actual_charge);
+    }
+    Ok((ticket, binding))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1711,6 +1837,16 @@ fn finish_baseline_in_worker(
         }
 
         let coverage = *verified.validated().coverage();
+        // N1-01: extract and budget the direct-parent binding BEFORE publish consumes `verified`.
+        // Bind `parent_binding_ticket` before `parent_binding` so reverse local drop order always
+        // drops `parent_binding` before refunding `metadata_index_bytes`.
+        let (parent_binding_ticket, parent_binding) = extract_budgeted_parent_binding(
+            &st.epoch,
+            &verified,
+            "bootstrap_parent_binding_metadata_budget_exhausted",
+            "bootstrap_parent_binding_extract",
+        )
+        .map_err(map_pub_err_to_ipc)?;
         let mut reg_timing = timing
             .diagnostic_timing
             .then(PublishRegistryTimings::default);
@@ -1726,9 +1862,14 @@ fn finish_baseline_in_worker(
             Ok(id) => id,
             Err(PublishAttemptError::RevocationObligationPending) => {
                 // N0-01 / P0-01: a revocation arrived during build/write/pre-commit. Discard this
-                // prepared generation (dropping tickets cleanly), drain bounded intake, and retry
-                // up to `MAX_REVOCATION_PUBLISH_RETRIES` before returning non-fatal `NotReady` so
-                // a continuous revocation stream cannot livelock the worker.
+                // prepared generation (dropping payloads before tickets cleanly), drain bounded
+                // intake, and retry up to `MAX_REVOCATION_PUBLISH_RETRIES` before returning
+                // non-fatal `NotReady` so a continuous revocation stream cannot livelock the worker.
+                drop(parent_binding);
+                drop(parent_binding_ticket);
+                drop(normalized_accounts);
+                drop(head_vec_ticket);
+                drop(baseline_meta_ticket);
                 revocation_retries += 1;
                 if revocation_retries >= MAX_REVOCATION_PUBLISH_RETRIES {
                     let _ = drain_intake_bounded(st, timing, INTAKE_BOUNDED_MAX_EVENTS);
@@ -1792,11 +1933,13 @@ fn finish_baseline_in_worker(
             publication_id: identity.publication_id,
             epoch_key,
             accounts: normalized_accounts,
+            parent_binding,
             anchor_slot: coverage.anchor_slot,
             anchor_bank_id: coverage.anchor_bank_id,
             anchor_last_blockhash: coverage.anchor_last_blockhash,
             ready_ack,
             _head_vec_ticket: head_vec_ticket,
+            _parent_binding_ticket: parent_binding_ticket,
         });
 
         if let (Some(bt), Some(rt)) = (build_timing, reg_timing) {
@@ -2165,6 +2308,9 @@ fn try_publish_descendants(
         };
         let account_refs: Vec<&VerifiedAccountEncoding> =
             next_shared_accounts.iter().map(|a| a.encoding()).collect();
+        let Some(head_for_parent) = st.published.as_ref() else {
+            return published_any;
+        };
         let source = *registry.source();
         let shared_inputs = SharedPublicationInputs {
             generation: next_gen,
@@ -2186,6 +2332,7 @@ fn try_publish_descendants(
             baselines: frozen_baselines,
             expected_baseline_digest,
             path_proof: None,
+            parent: Some(&head_for_parent.parent_binding),
             published_mono_ns: now_mono_ns,
             publish_ingress_high_seq: registry.current_ingress_seq(),
             revocation_epoch: snap.revocation_epoch,
@@ -2206,6 +2353,20 @@ fn try_publish_descendants(
         } else {
             None
         };
+        // N1-01: extract and budget the next direct-parent binding BEFORE publish consumes
+        // `verified`, while the previous head's binding is still live (simultaneous accounting).
+        // Bind `next_parent_binding_ticket` before `next_parent_binding` so reverse local drop
+        // order always drops the binding before refunding `metadata_index_bytes`.
+        let Ok((next_parent_binding_ticket, next_parent_binding)) =
+            extract_budgeted_parent_binding(
+                &st.epoch,
+                &verified,
+                "descendant_parent_binding_metadata_budget_exhausted",
+                "descendant_parent_binding_extract",
+            )
+        else {
+            return published_any;
+        };
         let mut reg_timing = timing
             .diagnostic_timing
             .then(PublishRegistryTimings::default);
@@ -2220,6 +2381,8 @@ fn try_publish_descendants(
                 // Discard prepared generation & temporary tickets without invalidating, drain a
                 // bounded intake slice, refresh heartbeat on progress, and retry up to
                 // `MAX_REVOCATION_PUBLISH_RETRIES` before yielding to the outer worker loop.
+                drop(next_parent_binding);
+                drop(next_parent_binding_ticket);
                 drop(next_shared_accounts);
                 drop(next_head_vec_ticket);
                 drop(_scratch);
@@ -2252,15 +2415,22 @@ fn try_publish_descendants(
 
         st.bank_mgr.mark_published_bank(child_key);
         if let Some(ref mut head_mut) = st.published {
-            // Infallible head swap: all new per-account tickets and next_head_vec_ticket were
-            // reserved before publish_verified. Dropping `old_accounts` frees only replaced
-            // accounts (unchanged Arc owners remain alive with their tickets intact), followed
-            // by refunding `old_vec_ticket`.
+            // Infallible head swap: all new per-account tickets, next_head_vec_ticket, and
+            // next_parent_binding_ticket were reserved before publish_verified. Drop old payloads
+            // (`old_accounts`, `old_parent_binding`) strictly BEFORE refunding their tickets.
             let old_accounts = std::mem::replace(&mut head_mut.accounts, next_shared_accounts);
+            let old_parent_binding =
+                std::mem::replace(&mut head_mut.parent_binding, next_parent_binding);
             let old_vec_ticket =
                 std::mem::replace(&mut head_mut._head_vec_ticket, next_head_vec_ticket);
+            let old_parent_binding_ticket = std::mem::replace(
+                &mut head_mut._parent_binding_ticket,
+                next_parent_binding_ticket,
+            );
             drop(old_accounts);
+            drop(old_parent_binding);
             drop(old_vec_ticket);
+            drop(old_parent_binding_ticket);
             head_mut.bank_key = child_key;
             head_mut.generation = identity.generation;
             head_mut.publication_id = identity.publication_id;
